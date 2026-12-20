@@ -248,6 +248,31 @@ describe("the built-in table", () => {
     });
   });
 
+  it("pairs gemini-helium task sizes with the matching live speeds at each effort", () => {
+    const sizes = {
+      xhigh: 165826,
+      high: 96988,
+      medium: 44277,
+      low: 13916,
+      minimal: 10838,
+    } as const;
+    const rows = Object.keys(sizes).map((effort, index) =>
+      row(effort === "xhigh" ? "gemini-helium" : `gemini-helium-${effort}`, {
+        name: `Gemini Helium (${effort})`,
+        intelligenceIndex: 55,
+        outputTokensPerSecond: 220 + index,
+      }),
+    );
+    const matched = benchmarkFeedRowsFor(MODEL_BENCHMARKS, ["antigravity/gemini-helium"], rows);
+    const next = applyBenchmarkFeed(MODEL_BENCHMARKS, feed(matched));
+    Object.entries(sizes).forEach(([effort, size], index) => {
+      expect(benchmarkFor("gemini-helium", benchmarksAtEffort(next, effort))).toMatchObject({
+        outputTokensPerTask: size,
+        outputTokensPerSecond: 220 + index,
+      });
+    });
+  });
+
   it.each([
     ["gemini-3.8-flash", "gemini-3-8-flash", "high", 98940],
     ["gemini-4-argon", "gemini-4-argon", "high", 116368],
@@ -270,6 +295,9 @@ describe("the built-in table", () => {
     ["step-5-preview", "step-5-preview", "high", 113473],
     ["muse-ember-1.1", "muse-ember-1-1", "max", 95920],
     ["gpt-6-3-astra-medium", "gpt-6-3-astra-medium", "medium", 7939],
+    ["mistral-5-0-flash", "mistral-5-0-flash", "max", 135458],
+    ["mistral-5-0-nano", "mistral-5-0-nano", "max", 134369],
+    ["gemini-helium-medium", "gemini-helium-medium", "medium", 44277],
   ] as const)("pairs %s with its published task size and live speed", (id, slug, effort, size) => {
     const rows = benchmarkFeedRowsFor(
       MODEL_BENCHMARKS,

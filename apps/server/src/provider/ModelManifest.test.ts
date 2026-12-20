@@ -47,6 +47,7 @@ describe("resolveProviderCatalog", () => {
             {
               slug: "model-next",
               name: "Model Next",
+              releasedAt: "2026-10-05",
               aliases: ["next"],
               status: "current",
               badge: "new",
@@ -64,6 +65,7 @@ describe("resolveProviderCatalog", () => {
     assert.deepStrictEqual(catalog?.models[0], {
       slug: "model-next",
       name: "Model Next",
+      releasedAt: "2026-10-05",
       aliases: ["next"],
       badge: "new",
       status: "current",

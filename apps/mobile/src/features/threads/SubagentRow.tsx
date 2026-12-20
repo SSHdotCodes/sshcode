@@ -5,6 +5,7 @@ import {
   subagentSeenLine,
   subagentSpeed,
 } from "@t3tools/client-runtime/state/subagent-display";
+import { modelIconSource, type ModelIconSource } from "@t3tools/client-runtime/model-makers";
 import type {
   EnvironmentId,
   OrchestrationV2Subagent,
@@ -46,6 +47,40 @@ type SubagentRowSubagent = Pick<
   | "seen"
 >;
 
+type SubagentIdentity = Pick<
+  SubagentRowSubagent,
+  "remote" | "driver" | "model" | "modelSelection" | "providerInstanceId"
+>;
+
+function useSubagentProvider(environmentId: EnvironmentId, subagent: SubagentIdentity) {
+  const config = useEnvironmentServerConfig(subagent.remote?.environmentId ?? environmentId);
+  return config?.providers.find((provider) => provider.instanceId === subagent.providerInstanceId);
+}
+
+function SubagentAvatar(props: {
+  readonly model: ModelIconSource | undefined;
+  readonly driver: ProviderDriverKind;
+  readonly iconUrl?: string | null | undefined;
+  readonly tone: SubagentRowPresentation["tone"];
+  readonly speed?: SubagentSpeed | null | undefined;
+  readonly alignTop?: boolean;
+}) {
+  return (
+    <View
+      className={cn(
+        "relative size-[28px] shrink-0 items-center justify-center rounded-full bg-subtle",
+        props.alignTop && "mt-0.5 self-start",
+      )}
+    >
+      <ProviderIcon model={props.model} provider={props.driver} iconUrl={props.iconUrl} size={15} />
+      <View className="absolute -right-px -bottom-px rounded-full border-2 border-subtle">
+        <SubagentStatusDot tone={props.tone} placement="sheet" />
+      </View>
+      {props.speed ? <SubagentSpeedBadge speed={props.speed} /> : null}
+    </View>
+  );
+}
+
 /** Same frame for live, completed, and created-chat rows in the transcript. */
 export const SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME =
   "min-h-[44px] rounded-xl border-continuous border border-border-subtle bg-card px-2.5 py-1.5 active:bg-subtle";
@@ -56,17 +91,19 @@ export function SubagentRow(props: {
   readonly subagent: SubagentRowSubagent;
   readonly elapsed: ReactNode;
   readonly statusLabel?: string;
+  readonly needsYou?: boolean;
   readonly grade?: ReactNode;
   readonly inlineExpanded?: boolean | undefined;
 }) {
   const childEnvironmentId = props.subagent.remote?.environmentId ?? props.environmentId;
   const connection = useRemoteEnvironmentRuntime(childEnvironmentId);
-  const config = useEnvironmentServerConfig(childEnvironmentId);
-  const provider = config?.providers.find(
-    (candidate) => candidate.instanceId === props.subagent.providerInstanceId,
-  );
+  const provider = useSubagentProvider(props.environmentId, props.subagent);
   const original = resolveSubagentRowPresentation(props.subagent);
-  const presentation = resolveSubagentRowPresentation(props.subagent, connection?.connectionState);
+  const presentation = resolveSubagentRowPresentation(
+    props.subagent,
+    connection?.connectionState,
+    props.needsYou,
+  );
   const paused = original.live && !presentation.live;
   // A subagent leading its own subagents says so; otherwise they show only inside its chat.
   const childShell = useThreadShell(
@@ -84,6 +121,10 @@ export function SubagentRow(props: {
       presentation={
         props.statusLabel ? { ...presentation, statusLabel: props.statusLabel } : presentation
       }
+      model={modelIconSource(
+        props.subagent.model ?? props.subagent.modelSelection?.model,
+        provider,
+      )}
       driver={provider?.driver ?? props.subagent.driver}
       iconUrl={provider?.iconUrl}
       speed={subagentSpeed(props.subagent.modelSelection)}
@@ -105,6 +146,7 @@ export function SubagentRow(props: {
 /** Shared card body; callers supply their own live state and press target. */
 export function SubagentCardRow(props: {
   readonly presentation: SubagentRowPresentation;
+  readonly model: ModelIconSource | undefined;
   readonly driver: ProviderDriverKind;
   readonly iconUrl?: string | null | undefined;
   readonly speed?: SubagentSpeed | null | undefined;
@@ -120,20 +162,22 @@ export function SubagentCardRow(props: {
   const { presentation } = props;
   const detail = subagentCardDetail(presentation.detail);
   const preview = subagentCardDetail(props.preview ?? null);
+  const accessibilityLabel = [presentation.title, presentation.statusLabel, detail, preview]
+    .filter((part): part is string => part !== null)
+    .join(", ");
   return (
-    <View className="min-h-[44px] flex-row items-center gap-[10px]">
-      <View
-        className={cn(
-          "relative size-[28px] shrink-0 items-center justify-center rounded-full bg-subtle",
-          (detail || preview || props.progress) && "mt-0.5 self-start",
-        )}
-      >
-        <ProviderIcon provider={props.driver} iconUrl={props.iconUrl} size={15} />
-        <View className="absolute -right-px -bottom-px rounded-full border-2 border-subtle">
-          <SubagentStatusDot tone={presentation.tone} placement="sheet" />
-        </View>
-        {props.speed ? <SubagentSpeedBadge speed={props.speed} /> : null}
-      </View>
+    <View
+      accessibilityLabel={accessibilityLabel}
+      className="min-h-[44px] flex-row items-center gap-[10px]"
+    >
+      <SubagentAvatar
+        model={props.model}
+        driver={props.driver}
+        iconUrl={props.iconUrl}
+        tone={presentation.tone}
+        speed={props.speed}
+        alignTop={Boolean(detail || preview || props.progress)}
+      />
       <View className="min-w-0 flex-1 gap-0.5">
         {/* The time shares the title's line and the status sits with the model:
             beside a cut-off title the status read as part of the time. */}
@@ -149,12 +193,12 @@ export function SubagentCardRow(props: {
             className={cn(
               "max-w-[55%] shrink text-xs text-foreground-muted",
               presentation.tone === "working" && SUBAGENT_TONE_TEXT_CLASS.working,
+              presentation.tone === "needs-you" && SUBAGENT_TONE_TEXT_CLASS["needs-you"],
               presentation.tone === "failed" && SUBAGENT_TONE_TEXT_CLASS.failed,
             )}
           >
             {presentation.statusLabel}
           </Text>
-          <Text className="shrink-0 text-xs text-foreground-tertiary">·</Text>
           <View className="min-w-0 flex-1">{props.metadata}</View>
           {props.grade}
         </View>
@@ -212,40 +256,41 @@ export function SubagentMetadata(props: {
     provider,
   });
   const speed = subagentSpeed(subagent.modelSelection);
-  return (
+  const detail = [
+    props.createdChat ? "Chat" : null,
+    subagent.model?.trim() ? modelLabel : null,
+    props.effort,
+    speed ? SUBAGENT_SPEED_LABELS[speed] : null,
+    subagentSeenLine(subagent),
+    props.nestedRunning
+      ? `${props.nestedRunning} ${props.nestedRunning === 1 ? "subagent" : "subagents"}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return detail ? (
     <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-      {props.createdChat ? "Chat · " : ""}
-      {[
-        // An unknown model says nothing here; "Not reported" read as the subagent not reporting.
-        subagent.model?.trim() ? modelLabel : null,
-        props.effort,
-        speed ? SUBAGENT_SPEED_LABELS[speed] : null,
-        subagentSeenLine(subagent),
-        props.nestedRunning
-          ? `${props.nestedRunning} ${props.nestedRunning === 1 ? "subagent" : "subagents"}`
-          : null,
-      ]
-        .filter(Boolean)
-        .join(" · ")}
+      <Text className="text-foreground-tertiary">· </Text>
+      {detail}
     </Text>
-  );
+  ) : null;
 }
 
 /** agy's built-in image generator: the picture is its result, so the card shows it. */
 export const IMAGE_GENERATOR_NATIVE_TYPE = "image-generator";
 
-/**
- * Header for a subagent that only paints: a photo mark instead of the provider
- * logo, and a status about the picture. The picture itself sits under the card
- * (see ImageGenerationPictures) so tapping it opens the image, not the chat.
- */
+/** Pictures sit below the header so they open independently of the chat. */
 export function ImageGenerationRow(props: {
+  readonly environmentId: EnvironmentId;
+  readonly subagent: SubagentIdentity;
   readonly title: string;
   readonly status: OrchestrationV2Subagent["status"];
   readonly imageCount: number;
   readonly elapsed: ReactNode;
   readonly canOpenThread: boolean;
 }) {
+  const { subagent } = props;
+  const provider = useSubagentProvider(props.environmentId, subagent);
   const working =
     props.status === "pending" || props.status === "running" || props.status === "waiting";
   const tone = working
@@ -266,12 +311,12 @@ export function ImageGenerationRow(props: {
           : "No image";
   return (
     <View className="min-h-[44px] flex-row items-center gap-[10px]">
-      <View className="relative size-[28px] shrink-0 items-center justify-center rounded-full bg-subtle">
-        <SymbolView name="photo" size={14} tintColorClassName="accent-icon-subtle" />
-        <View className="absolute -right-px -bottom-px rounded-full border-2 border-subtle">
-          <SubagentStatusDot tone={tone} placement="sheet" />
-        </View>
-      </View>
+      <SubagentAvatar
+        model={modelIconSource(subagent.model ?? subagent.modelSelection?.model, provider)}
+        driver={provider?.driver ?? subagent.driver}
+        iconUrl={provider?.iconUrl}
+        tone={tone}
+      />
       <View className="min-w-0 flex-1 gap-0.5">
         <View className="min-w-0 flex-row items-baseline gap-2">
           <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-sm text-foreground">
@@ -317,17 +362,10 @@ export function ImageGenerationPictures(props: {
   );
 }
 
-/**
- * Header for a subagent that finds things out: binoculars instead of the provider logo
- * and a status about the research. The report's opening and its sites sit under the
- * card (see ResearchReport), so tapping a site opens it rather than the chat.
- */
+/** ResearchReport below the header keeps each source link independently tappable. */
 export function ResearchRow(props: {
   readonly environmentId: EnvironmentId;
-  readonly subagent: Pick<
-    SubagentRowSubagent,
-    "remote" | "model" | "providerInstanceId" | "modelSelection"
-  >;
+  readonly subagent: SubagentIdentity;
   readonly title: string;
   readonly status: OrchestrationV2Subagent["status"];
   readonly pages: number;
@@ -335,10 +373,7 @@ export function ResearchRow(props: {
   readonly canOpenThread: boolean;
 }) {
   const { subagent } = props;
-  const config = useEnvironmentServerConfig(subagent.remote?.environmentId ?? props.environmentId);
-  const provider = config?.providers.find(
-    (candidate) => candidate.instanceId === subagent.providerInstanceId,
-  );
+  const provider = useSubagentProvider(props.environmentId, subagent);
   const { modelLabel } = resolveSubagentMetadata({
     model: subagent.model,
     modelOptions: subagent.modelSelection?.options,
@@ -372,12 +407,12 @@ export function ResearchRow(props: {
     .join(" · ");
   return (
     <View className="min-h-[44px] flex-row items-center gap-[10px]">
-      <View className="relative size-[28px] shrink-0 items-center justify-center rounded-full bg-subtle">
-        <SymbolView name="binoculars" size={14} tintColorClassName="accent-icon-subtle" />
-        <View className="absolute -right-px -bottom-px rounded-full border-2 border-subtle">
-          <SubagentStatusDot tone={tone} placement="sheet" />
-        </View>
-      </View>
+      <SubagentAvatar
+        model={modelIconSource(subagent.model ?? subagent.modelSelection?.model, provider)}
+        driver={provider?.driver ?? subagent.driver}
+        iconUrl={provider?.iconUrl}
+        tone={tone}
+      />
       <View className="min-w-0 flex-1 gap-0.5">
         <View className="min-w-0 flex-row items-baseline gap-2">
           <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-sm text-foreground">

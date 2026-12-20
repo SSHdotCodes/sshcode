@@ -6,7 +6,10 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Cache from "effect/Cache";
-import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenance";
+import type {
+  ProviderMaintenanceCapabilities,
+  ProviderSourceCheck,
+} from "@t3tools/provider-core/server/maintenance";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -31,6 +34,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import { verifyMacNativeIdentity } from "./MacHarnessIdentity.ts";
 import { selectManagedRelease } from "./managedRelease.ts";
 import * as ServerConfig from "../config.ts";
 import { openZipArchive } from "../zipArchive.ts";
@@ -44,7 +48,7 @@ import {
 } from "./antigravityAuthSupport.ts";
 import {
   resolveAntigravityReleaseAsset,
-  fetchAntigravityReleaseAsset,
+  checkAntigravityRelease,
   type AntigravityReleaseAsset,
 } from "./antigravityRelease.ts";
 
@@ -63,7 +67,7 @@ const InstalledRelease = Schema.Struct({
   releaseId: ReleaseId,
   version: Schema.String,
   executable: Schema.Struct({ name: Schema.String, bytes: Schema.Number }),
-  harness: Schema.Struct({ name: Schema.String, bytes: Schema.Number }),
+  harness: Schema.NullOr(Schema.Struct({ name: Schema.String, bytes: Schema.Number })),
 });
 type InstalledRelease = typeof InstalledRelease.Type;
 const encodeActiveRelease = Schema.encodeEffect(Schema.fromJsonString(ActiveRelease));
@@ -137,6 +141,12 @@ export class AntigravityInstallation extends Context.Service<
 export interface AntigravityInstallationOptions {
   readonly baseDir: string;
   readonly releaseAsset?: AntigravityReleaseAsset | null;
+  /** Mac code signature and Team ID continuity; `verifyMacNativeIdentity` outside tests. */
+  readonly verifyMacIdentity?: (
+    installedPath: string,
+    candidatePath: string,
+    signal: AbortSignal,
+  ) => Promise<"team" | "adhoc">;
   readonly validate?: (
     executable: AntigravityExecutable,
     expectedVersion: string,
@@ -261,15 +271,19 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     const record = yield* readRecord(path.join(directory, RELEASE_RECORD), InstalledRelease);
     if (
       record.releaseId !== releaseId ||
-      record.executable.name !== names.executable ||
-      record.harness.name !== names.harness ||
+      record.executable.name !== (record.harness === null ? "agy" : names.executable) ||
       !Number.isSafeInteger(record.executable.bytes) ||
       record.executable.bytes <= 0 ||
-      !Number.isSafeInteger(record.harness.bytes) ||
-      record.harness.bytes <= 0 ||
       !record.version.trim() ||
-      !(yield* executableFile(path.join(directory, names.executable), record.executable.bytes)) ||
-      !(yield* executableFile(path.join(directory, names.harness), record.harness.bytes))
+      !(yield* executableFile(
+        path.join(directory, record.executable.name),
+        record.executable.bytes,
+      )) ||
+      (record.harness !== null &&
+        (record.harness.name !== names.harness ||
+          !Number.isSafeInteger(record.harness.bytes) ||
+          record.harness.bytes <= 0 ||
+          !(yield* executableFile(path.join(directory, names.harness), record.harness.bytes))))
     ) {
       return yield* installationError(
         "resolve",
@@ -277,8 +291,8 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       );
     }
     return {
-      executablePath: path.join(directory, names.executable),
-      harnessPath: path.join(directory, names.harness),
+      executablePath: path.join(directory, record.executable.name),
+      harnessPath: record.harness === null ? null : path.join(directory, names.harness),
       source: "managed",
       version: record.version,
       managedVersionDirectory: directory,
@@ -510,7 +524,8 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         });
         const initialized = yield* runtime.initialize();
         if (
-          initialized.agentInfo?.name !== "antigravity-acp" ||
+          initialized.agentInfo?.name !==
+            (executable.harnessPath === null ? "Antigravity ACP Server" : "antigravity-acp") ||
           initialized.agentInfo.version !== expectedVersion ||
           // Antigravity 1.1.1 can report 2 with the legacy ACP response shape.
           // The ACP client chooses the session wire format from that shape.
@@ -542,6 +557,41 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       }),
     );
 
+  const verifyMacIdentity = options.verifyMacIdentity ?? verifyMacNativeIdentity;
+  /**
+   * Before a Mac candidate ever runs, each native file keeps the active release's signer
+   * and Team ID (`verifyMacNativeIdentity`). A first install has nothing to compare.
+   */
+  const macContinuity = Effect.fn("AntigravityInstallation.macContinuity")(function* (
+    candidate: { readonly executablePath: string; readonly harnessPath: string | null },
+    releaseId: string,
+  ) {
+    if (platform !== "darwin") return [] as ReadonlyArray<ProviderSourceCheck>;
+    const active = yield* readRecord(activePath, ActiveRelease).pipe(Effect.option);
+    if (Option.isNone(active) || active.value.releaseId === releaseId)
+      return [] as ReadonlyArray<ProviderSourceCheck>;
+    const installed = yield* completedRelease(active.value.releaseId);
+    const pairs: Array<readonly [string, string]> = [
+      [installed.executablePath, candidate.executablePath],
+    ];
+    if (installed.harnessPath && candidate.harnessPath)
+      pairs.push([installed.harnessPath, candidate.harnessPath]);
+    const kinds: Array<"team" | "adhoc"> = [];
+    for (const [before, after] of pairs)
+      kinds.push(
+        yield* Effect.tryPromise({
+          try: (signal) => verifyMacIdentity(before, after, signal),
+          catch: (cause) =>
+            installationError(
+              "verify",
+              "The Antigravity update changed its Mac code signature or Team ID. The current runtime is unchanged.",
+              cause,
+            ),
+        }),
+      );
+    return [kinds.includes("adhoc") ? "adhoc" : "team"] as ReadonlyArray<ProviderSourceCheck>;
+  });
+
   const install = Effect.fn("AntigravityInstallation.install")(
     function* (asset: AntigravityReleaseAsset) {
       yield* resolveNodeExecutable("Antigravity", environment).pipe(
@@ -552,7 +602,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           installationError("verify", nodeRuntimeUnavailableMessage("Antigravity"), cause),
         ),
       );
-      if (platform === "linux" && arch === "arm64") {
+      if (asset.harness && platform === "linux" && arch === "arm64") {
         const pageSize = yield* spawner
           .string(ChildProcess.make("getconf", ["PAGESIZE"], { stdin: "ignore", stderr: "ignore" }))
           .pipe(
@@ -617,7 +667,24 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         Effect.uninterruptible,
       );
 
-      if (yield* fs.exists(destination)) {
+      const sha256File = (file: string) =>
+        Effect.gen(function* () {
+          const hash = NodeCrypto.createHash("sha256");
+          yield* fs.stream(file).pipe(
+            Stream.runForEach((chunk) =>
+              Effect.sync(() => {
+                hash.update(chunk);
+              }),
+            ),
+          );
+          return hash.digest("hex");
+        });
+      /**
+       * Activates a release folder an earlier run left behind. Its record holds no vendor
+       * digest, so a unified CLI must first match `verified`, a fresh vendor-checked copy.
+       * Then it passes the Mac signer check before it runs.
+       */
+      const reuse = Effect.fn("AntigravityInstallation.reuse")(function* (verified: string | null) {
         yield* Effect.acquireRelease(retention.withLock(retention.lease(destination)), (release) =>
           release(),
         );
@@ -629,13 +696,25 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           );
         }
         yield* report("verifying", "Checking the installed runtime.");
+        if (
+          verified !== null &&
+          (yield* sha256File(existing.executablePath)) !== (yield* sha256File(verified))
+        )
+          return yield* installationError(
+            "verify",
+            "The previously staged executable does not match the verified download.",
+          );
+        const identity = yield* macContinuity(existing, asset.sha256);
         yield* validate(existing, asset.version).pipe(
           Effect.scoped,
           Effect.timeout(VALIDATION_TIMEOUT),
         );
         yield* activate(Effect.void);
-        return;
-      }
+        return identity;
+      });
+      // A pinned two-file release has no vendor file digest. It is published only after the
+      // pinned archive SHA-256, and Intel Macs re-sign it, so it cannot be compared to the zip.
+      if (!asset.vendorSha512 && (yield* fs.exists(destination))) return yield* reuse(null);
 
       const available = yield* Effect.tryPromise(() =>
         NodeFSP.statfs(versionsDirectory, { bigint: true }),
@@ -643,7 +722,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       const required =
         (asset.archiveBytes ?? 1024 ** 3) +
         (asset.executable.bytes ?? 2 * 1024 ** 3) +
-        (asset.harness.bytes ?? 2 * 1024 ** 3) +
+        (asset.harness === null ? 0 : (asset.harness.bytes ?? 2 * 1024 ** 3)) +
         FREE_SPACE_MARGIN;
       if (
         Option.isSome(available) &&
@@ -658,10 +737,14 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         directory: versionsDirectory,
         prefix: ".install-",
       });
-      const archivePath = path.join(staging, "download.zip");
+      const archivePath = path.join(
+        staging,
+        asset.harness === null ? "download.tar.gz" : "download.zip",
+      );
       const pairDirectory = path.join(staging, "runtime");
       yield* fs.makeDirectory(pairDirectory);
       const hash = NodeCrypto.createHash("sha256");
+      const vendorHash = asset.vendorSha512 ? NodeCrypto.createHash("sha512") : null;
       let downloadedBytes = 0;
       let lastProgressAt = yield* Clock.currentTimeMillis;
       yield* Effect.gen(function* () {
@@ -696,6 +779,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                 );
               }
               hash.update(chunk);
+              vendorHash?.update(chunk);
               const now = yield* Clock.currentTimeMillis;
               if (now - lastProgressAt >= 250 || downloadedBytes === asset.archiveBytes) {
                 lastProgressAt = now;
@@ -729,87 +813,130 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           "The Antigravity download failed its size or SHA-256 check. Nothing was installed.",
         );
       }
+      if (vendorHash && vendorHash.digest("hex") !== asset.vendorSha512) {
+        return yield* installationError(
+          "download",
+          "The Antigravity download does not match Google's published SHA-512. Nothing was installed.",
+        );
+      }
 
       yield* report("extracting", "Extracting the verified runtime.");
-      yield* Effect.gen(function* () {
-        const archive = yield* openZipArchive(archivePath, (detail, cause) =>
-          installationError("extract", detail, cause),
-        );
-        if (archive.entryCount !== 2) {
-          return yield* installationError(
-            "extract",
-            "The archive must contain exactly the Antigravity executable and its harness.",
+      const harness = asset.harness;
+      if (harness === null) {
+        // Only stream the pinned member's bytes, never materialize any name
+        // from the tarball. The child sees neither credentials nor TAR_OPTIONS.
+        yield* Effect.gen(function* () {
+          const child = yield* spawner.spawn(
+            ChildProcess.make("/usr/bin/tar", ["-xOzf", archivePath, "antigravity"], {
+              stdin: "ignore",
+              stderr: "ignore",
+              env: { PATH: "/usr/bin:/bin" },
+              extendEnv: false,
+            }),
           );
-        }
-        const seen = new Set<string>();
-        for (;;) {
-          const entry = yield* archive.next;
-          if (!entry) break;
-          const expected = [asset.executable, asset.harness].find(
-            (file) => file.name === entry.fileName,
+          let size = 0;
+          yield* child.stdout.pipe(
+            Stream.tap((chunk) => {
+              size += chunk.byteLength;
+              return size > 1024 ** 3
+                ? installationError("extract", "Antigravity CLI is too large.")
+                : Effect.void;
+            }),
+            Stream.run(
+              fs.sink(path.join(pairDirectory, asset.executable.name), { flag: "wx", mode: 0o700 }),
+            ),
           );
-          const unixType = (entry.externalFileAttributes >>> 16) & 0o170000;
-          if (
-            !expected ||
-            seen.has(entry.fileName) ||
-            entry.fileName.includes("/") ||
-            entry.fileName.includes("\\") ||
-            (unixType !== 0 && unixType !== 0o100000) ||
-            (entry.externalFileAttributes & 0x10) !== 0 ||
-            (entry.generalPurposeBitFlag & 1) !== 0 ||
-            ![0, 8].includes(entry.compressionMethod) ||
-            (expected.bytes !== null && entry.uncompressedSize !== expected.bytes) ||
-            entry.uncompressedSize <= 0 ||
-            entry.uncompressedSize > 2 * 1024 ** 3
-          ) {
+          if (size === 0 || (yield* child.exitCode) !== 0)
             return yield* installationError(
               "extract",
-              "The archive contains an unexpected, unsafe, or incorrectly sized member.",
+              "Cannot extract the verified Antigravity CLI.",
+            );
+        }).pipe(Effect.timeout("2 minutes"), Effect.scoped);
+      } else
+        yield* Effect.gen(function* () {
+          const archive = yield* openZipArchive(archivePath, (detail, cause) =>
+            installationError("extract", detail, cause),
+          );
+          if (archive.entryCount !== 2) {
+            return yield* installationError(
+              "extract",
+              "The archive must contain exactly the Antigravity executable and its harness.",
             );
           }
-          seen.add(entry.fileName);
-          yield* Effect.gen(function* () {
-            const readable = yield* archive.streamEntry(entry);
-            let extractedBytes = 0;
-            yield* EffectNodeStream.fromReadable<Uint8Array, AntigravityInstallationError>({
-              evaluate: () => readable,
-              onError: wrapFailure("extract", "Could not extract the Antigravity runtime."),
-            }).pipe(
-              Stream.tap((chunk) =>
-                Effect.gen(function* () {
-                  extractedBytes += chunk.byteLength;
-                  if (extractedBytes > entry.uncompressedSize) {
-                    return yield* installationError(
-                      "extract",
-                      "An archive member exceeded its pinned size.",
-                    );
-                  }
-                }),
-              ),
-              Stream.run(
-                fs.sink(path.join(pairDirectory, entry.fileName), { flag: "wx", mode: 0o700 }),
-              ),
+          const seen = new Set<string>();
+          for (;;) {
+            const entry = yield* archive.next;
+            if (!entry) break;
+            const expected = [asset.executable, harness].find(
+              (file) => file.name === entry.fileName,
             );
-            if (extractedBytes !== entry.uncompressedSize) {
-              return yield* installationError("extract", "An archive member was truncated.");
+            const unixType = (entry.externalFileAttributes >>> 16) & 0o170000;
+            if (
+              !expected ||
+              seen.has(entry.fileName) ||
+              entry.fileName.includes("/") ||
+              entry.fileName.includes("\\") ||
+              (unixType !== 0 && unixType !== 0o100000) ||
+              (entry.externalFileAttributes & 0x10) !== 0 ||
+              (entry.generalPurposeBitFlag & 1) !== 0 ||
+              ![0, 8].includes(entry.compressionMethod) ||
+              (expected.bytes !== null && entry.uncompressedSize !== expected.bytes) ||
+              entry.uncompressedSize <= 0 ||
+              entry.uncompressedSize > 2 * 1024 ** 3
+            ) {
+              return yield* installationError(
+                "extract",
+                "The archive contains an unexpected, unsafe, or incorrectly sized member.",
+              );
             }
-          }).pipe(Effect.scoped);
-        }
-        if (!seen.has(asset.executable.name) || !seen.has(asset.harness.name)) {
-          return yield* installationError(
-            "extract",
-            "The archive is missing the Antigravity executable or its harness.",
-          );
-        }
-      }).pipe(Effect.scoped);
+            seen.add(entry.fileName);
+            yield* Effect.gen(function* () {
+              const readable = yield* archive.streamEntry(entry);
+              let extractedBytes = 0;
+              yield* EffectNodeStream.fromReadable<Uint8Array, AntigravityInstallationError>({
+                evaluate: () => readable,
+                onError: wrapFailure("extract", "Could not extract the Antigravity runtime."),
+              }).pipe(
+                Stream.tap((chunk) =>
+                  Effect.gen(function* () {
+                    extractedBytes += chunk.byteLength;
+                    if (extractedBytes > entry.uncompressedSize) {
+                      return yield* installationError(
+                        "extract",
+                        "An archive member exceeded its pinned size.",
+                      );
+                    }
+                  }),
+                ),
+                Stream.run(
+                  fs.sink(path.join(pairDirectory, entry.fileName), { flag: "wx", mode: 0o700 }),
+                ),
+              );
+              if (extractedBytes !== entry.uncompressedSize) {
+                return yield* installationError("extract", "An archive member was truncated.");
+              }
+            }).pipe(Effect.scoped);
+          }
+          if (!seen.has(asset.executable.name) || !seen.has(harness.name)) {
+            return yield* installationError(
+              "extract",
+              "The archive is missing the Antigravity executable or its harness.",
+            );
+          }
+        }).pipe(Effect.scoped);
       yield* fs.remove(archivePath);
       const executablePath = path.join(pairDirectory, asset.executable.name);
-      const harnessPath = path.join(pairDirectory, asset.harness.name);
+      const harnessPath = harness === null ? null : path.join(pairDirectory, harness.name);
       if (platform !== "win32") {
         yield* fs.chmod(executablePath, 0o755);
-        yield* fs.chmod(harnessPath, 0o755);
+        if (harnessPath) yield* fs.chmod(harnessPath, 0o755);
       }
-      if (platform === "darwin" && arch === "x64") {
+      // On every platform, only the earlier copy runs, once it matches these vendor-checked bytes.
+      if (asset.vendorSha512 && (yield* fs.exists(destination)))
+        return ["digest", ...(yield* reuse(executablePath))] as ReadonlyArray<ProviderSourceCheck>;
+      // Checked before the Intel re-sign below and before anything runs the candidate.
+      const identity = yield* macContinuity({ executablePath, harnessPath }, asset.sha256);
+      if (harnessPath && platform === "darwin" && arch === "x64") {
         // Google signs the Intel build with the hardened runtime but no JIT entitlement, so
         // libffi's writable+executable trampolines spin forever. Re-sign ad hoc after the hash check.
         const exitCode = yield* spawner
@@ -849,10 +976,13 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           name: asset.executable.name,
           bytes: Number((yield* fs.stat(path.join(pairDirectory, asset.executable.name))).size),
         },
-        harness: {
-          name: asset.harness.name,
-          bytes: Number((yield* fs.stat(path.join(pairDirectory, asset.harness.name))).size),
-        },
+        harness:
+          harness === null
+            ? null
+            : {
+                name: harness.name,
+                bytes: Number((yield* fs.stat(path.join(pairDirectory, harness.name))).size),
+              },
       };
       yield* fs.writeFileString(
         path.join(pairDirectory, RELEASE_RECORD),
@@ -865,10 +995,22 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
             completedRelease(asset.sha256).pipe(
               Effect.flatMap((existing) =>
                 existing.version === asset.version
-                  ? validate(existing, asset.version).pipe(
-                      Effect.scoped,
-                      Effect.timeout(VALIDATION_TIMEOUT),
-                    )
+                  ? Effect.gen(function* () {
+                      if (
+                        asset.vendorSha512 &&
+                        (yield* sha256File(existing.executablePath)) !==
+                          (yield* sha256File(executablePath))
+                      )
+                        return yield* installationError(
+                          "verify",
+                          "The previously staged executable does not match the verified download.",
+                        );
+                      yield* macContinuity(existing, asset.sha256);
+                      yield* validate(existing, asset.version).pipe(
+                        Effect.scoped,
+                        Effect.timeout(VALIDATION_TIMEOUT),
+                      );
+                    })
                   : Effect.fail(
                       installationError(
                         "activate",
@@ -887,6 +1029,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           ),
         ),
       );
+      return ["digest", ...identity] as ReadonlyArray<ProviderSourceCheck>;
     },
     Effect.scoped,
     Effect.mapError(
@@ -964,7 +1107,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
             : "Checking Antigravity.",
         };
         yield* SubscriptionRef.set(state, next);
-        const work = (release ? install(release) : reverify).pipe(
+        const work = (release ? Effect.asVoid(install(release)) : reverify).pipe(
           Effect.onExit((exit) =>
             Exit.isFailure(exit)
               ? SubscriptionRef.update(state, (value) => {
@@ -1002,7 +1145,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     capacity: 1,
     timeToLive: "1 hour",
     lookup: () =>
-      fetchAntigravityReleaseAsset(platform, arch).pipe(
+      checkAntigravityRelease(platform, arch).pipe(
         Effect.provideService(HttpClient.HttpClient, http),
       ),
   });
@@ -1012,6 +1155,8 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     options,
   ) =>
     Effect.gen(function* () {
+      // What this rollout's installer verified, once its update has run.
+      let checks: ReadonlyArray<ProviderSourceCheck> = [];
       const manual: ProviderMaintenanceCapabilities = {
         provider: DRIVER,
         packageName: null,
@@ -1024,15 +1169,37 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       const latest = yield* Cache.get(latestReleaseCache, undefined);
       if (!latest) return manual;
       if (installed.value.source !== "managed" || binaryPath?.trim())
-        return {
-          ...manual,
-          latestVersion: latest.version,
-          manualUpdateCommand: "https://antigravity.google/docs/ide/extensions",
-        };
+        return "refusal" in latest
+          ? manual
+          : {
+              ...manual,
+              latestVersion: latest.version,
+              manualUpdateCommand: "https://antigravity.google/docs/ide/extensions",
+            };
       return {
         ...manual,
         latestVersion: latest.version,
+        installedVersion: installed.value.version,
         update: {
+          ...(platform !== "win32"
+            ? {
+                allowDuringUse: true,
+                installation: {
+                  key: "antigravity",
+                  entry: activePath,
+                  root: path.join(managedDirectory, ".checked"),
+                  sourceChecks: () => checks,
+                  check: async (_path: string, version: string, signal: AbortSignal) => {
+                    await Effect.runPromise(gate.withPermit(reverify), { signal });
+                    const selected = await Effect.runPromise(SubscriptionRef.get(state), {
+                      signal,
+                    });
+                    if (selected.installedVersion !== version)
+                      throw new Error("Selected Antigravity release changed.");
+                  },
+                },
+              }
+            : {}),
           command: "Update Antigravity from Google's official registry",
           executable: "Antigravity",
           args: [],
@@ -1046,7 +1213,25 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                 );
               // install validates ACP initialize before atomically replacing active.json.
               // Existing sessions retain their leases and previous version directories.
-              yield* install(latest);
+              const current = yield* resolve(binaryPath, processEnvironment);
+              if (
+                current.source !== "managed" ||
+                !selectManagedRelease(current.version, latest, null)
+              )
+                return;
+              // Disagreeing Google sources fail here, before any download, so the rollout
+              // records a source refusal and keeps the active release.
+              if ("refusal" in latest) return yield* installationError("verify", latest.refusal);
+              // A refused update keeps the active release and must not look like it is still running.
+              checks = yield* install(latest).pipe(
+                Effect.tapError((error) =>
+                  SubscriptionRef.update(state, (current): ProviderInstallState =>
+                    isRunning(current)
+                      ? { ...current, phase: "failed", message: error.detail }
+                      : current,
+                  ),
+                ),
+              );
             }),
           ),
         },

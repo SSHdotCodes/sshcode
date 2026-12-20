@@ -5,9 +5,13 @@ import {
   inferUserInputSelectedOptionLabels,
   normalizeUserInputWhenLabel,
   OrchestrationV2UserInputQuestion,
+  pickedUserInputImages,
   shownUserInputQuestions,
+  userInputQuestionsForAgent,
   userInputWhenIsValid,
 } from "./orchestrationV2.ts";
+import { OrchestratorMcpAskUserInput } from "./orchestratorMcp.ts";
+import { UserInputAttachmentAnswerPayload } from "./providerPolicy.ts";
 import { UserInputQuestion } from "./providerRuntime.ts";
 
 const question = { id: "editor", header: "Message", question: "Edit message", options: [] };
@@ -101,5 +105,95 @@ describe("conditional user input questions", () => {
     expect(inferUserInputSelectedOptionLabels(literal, "")).toEqual([]);
     expect(inferUserInputSelectedOptionLabels(literal, "   ")).toEqual([]);
     expect(inferUserInputSelectedOptionLabels(literal, "(Recommended)")).toEqual(["(Recommended)"]);
+  });
+});
+
+const decodeAnswerPayload = Schema.decodeUnknownSync(UserInputAttachmentAnswerPayload);
+const decodeAskUserInput = Schema.decodeUnknownSync(OrchestratorMcpAskUserInput);
+
+describe("question pictures", () => {
+  const image = (name: string) => ({
+    attachmentId: `thread-${name.replace(".", "-")}`,
+    name,
+    mimeType: "image/png",
+    width: 1200,
+    height: 750,
+  });
+  const card = {
+    id: "q1",
+    header: "Design",
+    question: "Which looks better?",
+    image: image("current.png"),
+    options: [
+      { label: "A (Recommended)", description: "Dense", image: image("a.png") },
+      { label: "B", description: "Airy", image: image("b.png") },
+      { label: "Neither", description: "Neither" },
+    ],
+  };
+
+  it("decodes pictures on a question and its options, and cards saved before them", () => {
+    for (const schema of [UserInputQuestion, OrchestrationV2UserInputQuestion]) {
+      const decode = Schema.decodeUnknownSync(schema);
+      const decoded = decode(card);
+      expect(decoded.image).toEqual(image("current.png"));
+      expect(decoded.options.map((option) => option.image?.name)).toEqual([
+        "a.png",
+        "b.png",
+        undefined,
+      ]);
+      const { image: _image, ...old } = card;
+      const legacy = decode({ ...old, options: [{ label: "A", description: "Dense" }] });
+      expect(legacy.image).toBeUndefined();
+      expect(legacy.options[0]?.image).toBeUndefined();
+      expect(() =>
+        decode({ ...card, image: { ...image("x.txt"), mimeType: "text/plain" } }),
+      ).toThrow();
+    }
+  });
+
+  it("takes a path per picture in ask_user input", () => {
+    const input = decodeAskUserInput({
+      questions: [
+        {
+          question: "Which looks better?",
+          image: "/tmp/current.png",
+          options: [{ label: "A", image: "/tmp/a.png" }, { label: "B" }],
+        },
+      ],
+    });
+    expect(input.questions[0]?.image).toBe("/tmp/current.png");
+    expect(input.questions[0]?.options?.map((option) => option.image)).toEqual([
+      "/tmp/a.png",
+      undefined,
+    ]);
+  });
+
+  it("keeps the pictures of picked options for the answer's history", () => {
+    expect(pickedUserInputImages([card], { q1: "B" })).toEqual({ q1: [image("b.png")] });
+    expect(pickedUserInputImages([card], { q1: ["A", "B"] })).toEqual({
+      q1: [image("a.png"), image("b.png")],
+    });
+    expect(pickedUserInputImages([card], { q1: "Neither" })).toBeUndefined();
+    expect(pickedUserInputImages([card], { q1: "Something else" })).toBeUndefined();
+    const answer = { requestId: "r", answers: { q1: "B" }, attachmentsByQuestionId: {} };
+    expect(decodeAnswerPayload(answer).pickedImagesByQuestionId).toBeUndefined();
+    expect(
+      decodeAnswerPayload({ ...answer, pickedImagesByQuestionId: { q1: [image("b.png")] } })
+        .pickedImagesByQuestionId,
+    ).toEqual({ q1: [image("b.png")] });
+  });
+
+  it("shows agents each picture as its file name", () => {
+    expect(userInputQuestionsForAgent([card])).toEqual([
+      {
+        ...card,
+        image: "current.png",
+        options: [
+          { label: "A (Recommended)", description: "Dense", image: "a.png" },
+          { label: "B", description: "Airy", image: "b.png" },
+          { label: "Neither", description: "Neither" },
+        ],
+      },
+    ]);
   });
 });

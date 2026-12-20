@@ -9,7 +9,8 @@
  * session is open or closed under 120 s ago, it has an open socket or was used
  * under 60 s ago, and it is under 12 hours old. Revocation (device removal,
  * identity reset, the web device's origin removed, `channel-end`) also closes
- * its open sockets; expiry only refuses new ones.
+ * its open sockets. For an owner phone the login replaces enrollment. Revoking
+ * the login or losing its main socket past grace closes all its viewers.
  *
  * @module E2eChannels
  */
@@ -30,6 +31,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpServerRequest } from "effect/http";
 
+import { isDirectOwnerProof, requestProvenance } from "../requestProvenance.ts";
 import { innerRouteMatch } from "../http/routeRegistry.ts";
 import * as Devices from "./E2eDeviceStore.ts";
 import { innerPathProblem } from "./E2eHttp.ts";
@@ -38,6 +40,7 @@ import {
   type ChannelGrant,
   type ChannelTarget,
   type E2eSessionContext,
+  type SessionLogin,
 } from "./E2eSocket.ts";
 
 export const GRANT_IDLE_MS = 60_000;
@@ -148,7 +151,15 @@ export const channelRequestAllowed = (
     return entry.operate !== true;
   });
 
+// There is no direct route behind a grant. Only the proof of a trusted phone
+// inside the encrypted login can authorize a session-mode viewer.
+const noRoute = requestProvenance({ headers: {}, hostname: undefined, remoteAddress: undefined });
+const trustedPhone = ({ session }: SessionLogin) =>
+  session.subject === "cloud-connect" && isDirectOwnerProof(session, noRoute, { encrypted: true });
+
 interface GrantRecord {
+  readonly login?: SessionLogin;
+  readonly holder: string;
   readonly key: Uint8Array;
   readonly deviceId: string;
   readonly target: ChannelTarget;
@@ -178,8 +189,10 @@ const expiresIn = (grant: GrantRecord, now: number) =>
 export const make = Effect.gen(function* () {
   const store = yield* Devices.E2eDeviceStore;
   const grants = new Map<string, GrantRecord>();
+  const scope = yield* Effect.scope;
 
   const revoke = (grant: GrantRecord) => {
+    if (grants.get(hex(grant.key)) !== grant) return;
     grants.delete(hex(grant.key));
     Deferred.doneUnsafe(grant.revoked, Effect.void);
   };
@@ -189,8 +202,13 @@ export const make = Effect.gen(function* () {
       if (grant.openSockets === 0 && !usable(grant, now)) revoke(grant);
     }
   };
-  const deviceGrants = (deviceId: string) =>
-    [...grants.values()].filter((grant) => grant.deviceId === deviceId);
+  const heldBy = (holder: string) =>
+    [...grants.values()].filter((grant) => grant.holder === holder);
+  // Reconnecting with a second login never buys another set of socket slots.
+  const holderOf = (context: E2eSessionContext) =>
+    context.session ? `phone:${context.session.proofKeyThumbprint}` : `device:${context.deviceId}`;
+  const owns = (grant: GrantRecord, context: E2eSessionContext) =>
+    grant.holder === holderOf(context) && grant.deviceId === context.deviceId;
 
   // A stream subscribes on its first pull, which this loop makes as soon as it
   // runs; the service exists before any socket is served, so no grant can miss a
@@ -204,13 +222,13 @@ export const make = Effect.gen(function* () {
             if (change.change === "reset") {
               for (const grant of grants.values()) revoke(grant);
             } else if (change.change === "removed" && change.deviceId !== undefined) {
-              for (const grant of deviceGrants(change.deviceId)) revoke(grant);
+              for (const grant of heldBy(`device:${change.deviceId}`)) revoke(grant);
             } else if (change.change === "web-origin-removed") {
               const state = yield* store.state;
               if (state.status === "locked") continue;
               for (const device of state.document.devices) {
                 if (device.kind !== "web" || device.codeOrigin !== change.label) continue;
-                for (const grant of deviceGrants(device.id)) revoke(grant);
+                for (const grant of heldBy(`device:${device.id}`)) revoke(grant);
               }
             }
           }
@@ -225,12 +243,13 @@ export const make = Effect.gen(function* () {
     reason,
   });
 
-  const mint = (context: E2eSessionContext, message: ControlMessage) =>
+  const mint = (context: E2eSessionContext, message: ControlMessage, login?: SessionLogin) =>
     Effect.gen(function* (): Effect.fn.Return<ControlMessage> {
       const key = decodeKey(message.key);
       if (key === undefined) return refused(message.key, "key");
       const target = Option.getOrUndefined(decodeTarget(message.target));
       if (target === undefined) return refused(message.key, "target");
+      if (login && target.kind !== "preview") return refused(message.key, "target");
       const scopes = scopesFor(target);
       if (!scopes.every((scope) => context.scopes.includes(scope))) {
         return refused(message.key, "scope");
@@ -248,7 +267,7 @@ export const make = Effect.gen(function* () {
       const existing = grants.get(hex(key));
       if (existing !== undefined) {
         // Renew: same device, same key, same target (A-E15a.4).
-        if (existing.deviceId !== context.deviceId || existing.targetKey !== targetKey) {
+        if (!owns(existing, context) || existing.targetKey !== targetKey) {
           return refused(message.key, "key");
         }
         if (!usable(existing, now)) existing.createdAt = now;
@@ -257,12 +276,14 @@ export const make = Effect.gen(function* () {
         existing.lastUsedAt = now;
         return { t: "channel-ok", key: message.key, expiresIn: expiresIn(existing, now) };
       }
-      if (deviceGrants(context.deviceId).length >= MAX_GRANTS_PER_DEVICE) {
+      if (heldBy(holderOf(context)).length >= MAX_GRANTS_PER_DEVICE) {
         return refused(message.key, "limit");
       }
       const grant: GrantRecord = {
         key,
         deviceId: context.deviceId,
+        holder: holderOf(context),
+        ...(login ? { login } : {}),
         target,
         targetKey,
         scopes,
@@ -274,6 +295,15 @@ export const make = Effect.gen(function* () {
         openSockets: 0,
       };
       grants.set(hex(key), grant);
+      if (login) {
+        // The login can be revoked during reconnect grace, with no main
+        // socket left to observe it. Stop watching when this grant ends.
+        yield* login.invalidated.pipe(
+          Effect.andThen(Effect.sync(() => revoke(grant))),
+          Effect.raceFirst(Deferred.await(grant.revoked)),
+          Effect.forkIn(scope),
+        );
+      }
       return { t: "channel-ok", key: message.key, expiresIn: expiresIn(grant, now) };
     });
 
@@ -288,11 +318,12 @@ export const make = Effect.gen(function* () {
           if (grant.openSockets === 0) revoke(grant);
           return { kind: "refused", reason: "grant-expired" } as const;
         }
-        const deviceSockets = deviceGrants(grant.deviceId).reduce(
-          (sum, each) => sum + each.openSockets,
-          0,
-        );
-        if (grant.openSockets >= MAX_SOCKETS_PER_GRANT || deviceSockets >= MAX_SOCKETS_PER_DEVICE) {
+        if (grant.login && !trustedPhone(grant.login)) {
+          revoke(grant);
+          return { kind: "refused", reason: "grant-expired" } as const;
+        }
+        const holderSockets = heldBy(grant.holder).reduce((sum, each) => sum + each.openSockets, 0);
+        if (grant.openSockets >= MAX_SOCKETS_PER_GRANT || holderSockets >= MAX_SOCKETS_PER_DEVICE) {
           return { kind: "refused", reason: "server-error" } as const;
         }
         grant.openSockets++;
@@ -305,6 +336,7 @@ export const make = Effect.gen(function* () {
         );
         const view: ChannelGrant = {
           deviceId: grant.deviceId,
+          ...(grant.login ? { login: grant.login } : {}),
           scopes: grant.scopes,
           channelTarget: grant.target.kind,
           revoked: Deferred.await(grant.revoked),
@@ -312,22 +344,43 @@ export const make = Effect.gen(function* () {
         };
         return { kind: "open", grant: view } as const;
       }),
-    request: (context, message) => {
-      if (message.t === "channel") return mint(context, message);
+    request: (context, message, login) => {
+      // Only AUTHORIZE can supply the transcript-bound login and its revocation.
+      const authorized = login
+        ? context.session === login.session &&
+          context.deviceId === login.session.sessionId &&
+          trustedPhone(login)
+        : context.device !== undefined && context.session === undefined;
+      if (!authorized || context.channelTarget !== undefined) {
+        return Effect.succeed(message.t === "channel" ? refused(message.key, "target") : undefined);
+      }
+      if (message.t === "channel") return mint(context, message, login);
       if (message.t !== "channel-end") return Effect.succeed(undefined);
       return Effect.sync(() => {
         // The device's view unmounted: close its sockets (A-E15a.5).
         const key = decodeKey(message.key);
         const grant = key === undefined ? undefined : grants.get(hex(key));
-        if (grant !== undefined && grant.deviceId === context.deviceId) revoke(grant);
+        if (grant !== undefined && owns(grant, context)) revoke(grant);
         return undefined;
       });
     },
     sessionClosed: (socketId) =>
-      Effect.map(Clock.currentTimeMillis, (now) => {
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
         for (const grant of grants.values()) {
           if (grant.mintedBy === socketId && grant.mintedClosedAt === undefined) {
             grant.mintedClosedAt = now;
+            if (grant.login) {
+              yield* Effect.sleep(MINTING_SESSION_GRACE_MS).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    if (grant.mintedBy === socketId) revoke(grant);
+                  }),
+                ),
+                Effect.raceFirst(Deferred.await(grant.revoked)),
+                Effect.forkIn(scope),
+              );
+            }
           }
         }
       }),

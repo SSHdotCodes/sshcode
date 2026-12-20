@@ -31,6 +31,7 @@ const [Start, Projection, Run, Sessions, Policy, Id, Sink, Handoff, Git, Project
     app("provider/ProviderAuthService"),
     app("orchestration-v2/TerminalHandoffState"),
   ]);
+const BackgroundCompaction = await app("orchestration-v2/BackgroundCompactionService");
 let current;
 let fullReads = 0;
 let threadReads = 0;
@@ -53,6 +54,7 @@ const session = {
 };
 const dependencies = Layer.mergeAll(
   Terminal.layer,
+  BackgroundCompaction.layer,
   Layer.mock(Handoff.ContextHandoffServiceV2)({}),
   Id.layer,
   FileSystem.layerNoop({}),

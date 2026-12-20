@@ -114,13 +114,48 @@ export interface SelectableModelOption {
   aliases?: ReadonlyArray<string> | undefined;
 }
 
+/** Never borrow a sibling's context. In particular an output limit isn't a window. */
+export function reportedContextWindow(model: unknown): number | undefined {
+  if (typeof model !== "object" || model === null) return undefined;
+  const m = model as Record<string, unknown>;
+  const meta = (value: unknown, key: string) =>
+    typeof value === "object" && value !== null ? (Reflect.get(value, key) as unknown) : undefined;
+  for (const key of [
+    "contextWindow",
+    "context_window",
+    "contextWindowTokens",
+    "contextLength",
+    "maxContextTokens",
+    "maxContextWindow",
+    "context_window_tokens",
+    "max_context_tokens",
+    "context_length",
+  ]) {
+    for (const v of [m[key], meta(m._meta, key), meta(m.capabilities, key)]) {
+      if (typeof v === "number" && Number.isSafeInteger(v) && v >= 256 && v <= 1_000_000_000)
+        return v;
+    }
+  }
+  const limit = meta(m.limit, "context") ?? meta(m.limits, "context");
+  return typeof limit === "number" &&
+    Number.isSafeInteger(limit) &&
+    limit >= 256 &&
+    limit <= 1_000_000_000
+    ? limit
+    : undefined;
+}
+
 export function createModelCapabilities(input: {
+  contextWindow?: number | undefined;
   optionDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
   imageInput?: boolean | undefined;
+  audioInput?: boolean | undefined;
 }): ModelCapabilities {
   return {
     optionDescriptors: input.optionDescriptors.map(cloneDescriptor),
+    ...(input.contextWindow === undefined ? {} : { contextWindow: input.contextWindow }),
     ...(input.imageInput === undefined ? {} : { imageInput: input.imageInput }),
+    ...(input.audioInput === undefined ? {} : { audioInput: input.audioInput }),
   };
 }
 
@@ -308,7 +343,17 @@ export function getProviderOptionCurrentValue(
     return undefined;
   }
   // Reported values are display-only; callers that build dispatch options omit this context.
-  const reportedValue = getReportedOptionValue(descriptor.id, selection, reportedSelection);
+  // A previous turn can report the old effort even after a reset or Settings change.
+  // The projected Codex and Claude defaults describe what the next turn will use.
+  const projectedEffort =
+    descriptor.type === "select" &&
+    (descriptor.effortSource !== undefined ||
+      descriptor.id === "reasoningEffort" ||
+      descriptor.id === "effort") &&
+    (descriptor.nativeValue !== undefined || descriptor.options.some((choice) => choice.isDefault));
+  const reportedValue = projectedEffort
+    ? undefined
+    : getReportedOptionValue(descriptor.id, selection, reportedSelection);
   if (reportedValue !== undefined) {
     // OpenCode reports "default" for the base model. Only a named choice can select a stop.
     if (
@@ -698,6 +743,8 @@ interface ModelVersionLine {
 const MODEL_ID_SEPARATOR = /([-_/:,@ ])/;
 const LETTER_PREFIXED_VERSION = /^([a-z]+)(\d+(?:\.\d+)*)$/;
 const NUMBER = /^\d+(?:\.\d+)*$/;
+/** A parameter count: `30b`, `1.5b`. */
+const PARAMETER_SIZE = /^\d+(?:\.\d+)?b$/;
 /**
  * How a release runs, not a different product: `grok-4.20-multi-agent` is a Grok 4.20, and
  * Devin's `swe-1-7-medium` is SWE-1.7 at medium effort. `max` stays: it names tiers too.
@@ -722,8 +769,9 @@ function pushVersionParts(version: number[], parts: ReadonlyArray<string>): void
  * date or snapshot number (four digits or more, no dot) is not a version, so
  * a dated snapshot shares its alias's version. A release mode (reasoning,
  * thinking, multi-agent, preview) stays in its release's line; tiers and
- * sizes (mini, pro, fast, 7b) are lines of their own. Null when the id has
- * no version.
+ * sizes (mini, pro, fast, 7b) are lines of their own. A sized id with no
+ * version is version 1 of its line (`muse-glimmer-30b`); otherwise null when
+ * the id has no version.
  */
 function modelVersionLine(id: string): ModelVersionLine | null {
   const line: string[] = [];
@@ -731,7 +779,9 @@ function modelVersionLine(id: string): ModelVersionLine | null {
   let separator = "";
   let inVersion = false;
   let inDate = false;
-  for (const part of id.trim().toLowerCase().replace(RELEASE_MODE, "").split(MODEL_ID_SEPARATOR)) {
+  const normalized = id.trim().toLowerCase().replace(RELEASE_MODE, "");
+  const deepseekId = /(?:^|[-_/:,@ ])deepseek(?:[-_/:,@ ]|$)/.test(normalized);
+  for (const part of normalized.split(MODEL_ID_SEPARATOR)) {
     if (part === "") continue;
     if (part.length === 1 && MODEL_ID_SEPARATOR.test(part)) {
       separator += part;
@@ -753,7 +803,12 @@ function modelVersionLine(id: string): ModelVersionLine | null {
     const prefixed = inVersion ? null : LETTER_PREFIXED_VERSION.exec(part);
     if (prefixed) {
       line.push(separator, `${prefixed[1]}#`);
-      pushVersionParts(version, prefixed[2]!.split("."));
+      // DeepSeek's compact `v41` is V4.1; other two-digit versions stay whole.
+      const parts =
+        deepseekId && prefixed[1] === "v" && prefixed[2] === "41"
+          ? ["4", "1"]
+          : prefixed[2]!.split(".");
+      pushVersionParts(version, parts);
       inVersion = true;
     } else {
       line.push(separator, part);
@@ -761,7 +816,15 @@ function modelVersionLine(id: string): ModelVersionLine | null {
     }
     separator = "";
   }
-  return version.length === 0 ? null : { line: line.join(""), version };
+  if (version.length === 0) {
+    // A sized open-weights id without a version is its line's first release:
+    // `muse-glimmer-30b` is 1 of `muse-glimmer-#-30b`, which 1.5 replaces.
+    const size = line.findIndex((part, index) => index > 1 && PARAMETER_SIZE.test(part));
+    if (size === -1) return null;
+    line.splice(size, 0, "#", line[size - 1]!);
+    version.push(1);
+  }
+  return { line: line.join(""), version };
 }
 
 function compareVersions(left: ReadonlyArray<number>, right: ReadonlyArray<number>): number {

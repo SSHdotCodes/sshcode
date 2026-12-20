@@ -273,7 +273,11 @@ export const vibeUsageReader: ProviderUsageReader<AcpRegistrySettings, never> = 
   kind: "transcripts",
   provider: "vibe",
   format: vibeUsageFormat,
-  directories: Effect.fn("vibeUsageReader.directories")(function* ({ config, environment }) {
+  directories: Effect.fn("vibeUsageReader.directories")(function* ({
+    instanceId,
+    config,
+    environment,
+  }) {
     if (config?.agentId !== "mistral-vibe") return [];
     const home = yield* HostProcess.HomeDirectory;
     const vibeHome = environment.VIBE_HOME?.trim();

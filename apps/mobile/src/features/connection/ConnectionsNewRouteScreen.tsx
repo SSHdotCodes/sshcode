@@ -63,6 +63,7 @@ export function ConnectionsNewRouteScreen({
   route,
 }: StaticScreenProps<ConnectionsNewRouteParams | undefined>) {
   const {
+    connectedEnvironments,
     connectionPairingUrl,
     onChangeConnectionPairingUrl,
     onConnectPress,
@@ -78,6 +79,12 @@ export function ConnectionsNewRouteScreen({
     __DEV__ &&
     routePairingUrl.length > 0 &&
     (params.autoConnect === "1" || params.autoConnect === "true");
+  // Only bind a route-addition target when it names a saved environment on this device.
+  const verifiedRouteFor =
+    params.routeFor !== undefined &&
+    connectedEnvironments.some((entry) => entry.environmentId === params.routeFor)
+      ? params.routeFor
+      : undefined;
   const insets = useSafeAreaInsets();
   const [hostInput, setHostInput] = useState("");
   const [codeInput, setCodeInput] = useState("");
@@ -201,7 +208,7 @@ export function ConnectionsNewRouteScreen({
       setIsSubmitting(true);
       onChangeConnectionPairingUrl(pairingUrl);
       try {
-        const result = await onConnectPress(pairingUrl, params.routeFor);
+        const result = await onConnectPress(pairingUrl, verifiedRouteFor);
         void Haptics.notificationAsync(
           AsyncResult.isSuccess(result)
             ? Haptics.NotificationFeedbackType.Success
@@ -225,7 +232,7 @@ export function ConnectionsNewRouteScreen({
         setIsSubmitting(false);
       }
     },
-    [navigation, onChangeConnectionPairingUrl, onConnectPress, params.routeFor],
+    [navigation, onChangeConnectionPairingUrl, onConnectPress, verifiedRouteFor],
   );
 
   const handleSubmit = useCallback(async () => {

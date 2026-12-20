@@ -4,7 +4,6 @@ import * as Cause from "effect/Cause";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert } from "react-native";
 import { subscribeNetworkRecovery } from "../connection/network-recovery";
-import { scopedThreadKey } from "../lib/scopedEntities";
 import {
   acknowledgedSideChatsAtom,
   acknowledgedUserInputKeysAtom,
@@ -14,6 +13,7 @@ import {
   isClosedRuntimeRequestError,
   isClosedRuntimeRequestMessage,
   pendingSendKey,
+  pendingThreadKey,
 } from "./pending-send-model";
 import { appAtomRegistry } from "./atom-registry";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "./session";
@@ -117,6 +117,9 @@ export function usePendingSendDrain(): void {
                       : {}),
                   },
                 });
+          // An answer can arrive after the owner forgot this computer. It
+          // cannot clear a new send or repopulate the old chat's overlay.
+          if (!appAtomRegistry.get(pendingSends.sendsAtom).includes(send)) return;
           if (result._tag === "Failure") {
             const cause: Cause.Cause<unknown> = result.cause;
             const error = Cause.squash(cause);
@@ -153,7 +156,7 @@ export function usePendingSendDrain(): void {
             );
           }
           if (send.kind === "side-question" && "sideChatId" in result.value) {
-            const key = scopedThreadKey(send.environmentId, send.threadId);
+            const key = pendingThreadKey(send.environmentId, send.threadId);
             appAtomRegistry.set(acknowledgedSideChatsAtom, {
               ...appAtomRegistry.get(acknowledgedSideChatsAtom),
               [key]: result.value,

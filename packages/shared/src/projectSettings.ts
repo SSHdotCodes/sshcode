@@ -24,7 +24,14 @@ import {
 } from "@t3tools/contracts";
 import { pickAccountForNewSession } from "./accountBalance.ts";
 import { harnessStrengthRank } from "./continueOnModel.ts";
-import { defaultModelOptions, startableHarnesses } from "./harnessDefaults.ts";
+import {
+  defaultModelOptions,
+  startableHarnesses,
+  supportsDefaultChoice,
+  turnEffortOptionId,
+  configuredModelEffort,
+  effortModelKey,
+} from "./harnessDefaults.ts";
 import { normalizeProjectPathForComparison } from "./path.ts";
 import { fallbackTextGenerationModelSelection } from "./serverSettings.ts";
 
@@ -394,7 +401,14 @@ export function nativeHarnessModelSelection(
     provider?.models.find((entry) => entry.isDefault) ??
     (provider?.isHarnessDefault || provider === signedIn ? provider?.models[0] : undefined);
   if (!provider || !model) return selection ?? null;
-  const options = defaultModelOptions(model);
+  // A selection borrowed from another computer can carry an explicit effort.
+  const options = defaultModelOptions(
+    model,
+    provider.driver,
+    selection?.instanceId === provider.instanceId && selection.model === model.slug
+      ? selection.options
+      : undefined,
+  );
   return {
     instanceId: provider.instanceId,
     model: model.slug,
@@ -449,9 +463,16 @@ export function resolveNewChatModelSelection(input: {
     | undefined;
 }): ModelSelection | null {
   const available = startableHarnesses(input.providers);
-  const onRoomierAccount = (selection: ModelSelection | null): ModelSelection | null => {
+  const onRoomierAccount = (
+    selection: ModelSelection | null,
+    defaultEffort?: ProviderOptionSelection,
+  ): ModelSelection | null => {
     if (!input.balanceAccounts || !selection) return selection;
-    const pick = pickAccountForNewSession(input.providers, selection, {
+    // The destination must offer the requested level even when it won't be pinned to the chat.
+    const requested = defaultEffort
+      ? { ...selection, options: [...(selection.options ?? []), defaultEffort] }
+      : selection;
+    const pick = pickAccountForNewSession(input.providers, requested, {
       now: input.balanceAccounts.now,
       accepts: (candidate) =>
         available.some((entry) => entry.instanceId === candidate.instanceId) &&
@@ -469,6 +490,9 @@ export function resolveNewChatModelSelection(input: {
   const stickyProvider = available.find(
     (provider) => provider.instanceId === input.stickyActiveProvider,
   );
+  const stickyChoice = input.stickyActiveProvider
+    ? input.stickyModelSelectionByProvider?.[input.stickyActiveProvider]
+    : undefined;
   const fallback = nativeHarnessModelSelection(input.providers, input.fallbackSelection);
   let provider =
     explicitProvider ??
@@ -522,8 +546,12 @@ export function resolveNewChatModelSelection(input: {
     input.stickyOptionsByModelByProvider?.[provider.instanceId]?.[model.slug] ??
     (sticky?.model === model.slug ? sticky.options : undefined);
   const descriptors = model.capabilities?.optionDescriptors ?? [];
+  const saved =
+    fallback?.instanceId === provider.instanceId && fallback.model === model.slug
+      ? fallback.options
+      : undefined;
   const options = new Map<string, ProviderOptionSelection>(
-    defaultModelOptions(model).map((option) => [option.id, option]),
+    defaultModelOptions(model, provider.driver, saved).map((option) => [option.id, option]),
   );
   for (const option of remembered ?? []) {
     const descriptor = descriptors.find((descriptor) => descriptor.id === option.id);
@@ -535,15 +563,34 @@ export function resolveNewChatModelSelection(input: {
       options.set(option.id, option);
     }
   }
+  const effortId = provider.driver && turnEffortOptionId(provider.driver, model);
+  const configured =
+    provider.driver &&
+    input.harnessDefaults &&
+    configuredModelEffort(model, provider.instanceId, input.harnessDefaults);
+  let defaultEffort;
   for (const [id, value] of Object.entries(explicit?.options ?? {})) {
     const descriptor = descriptors.find((descriptor) => descriptor.id === id);
-    if (descriptor?.type === "select" && descriptor.options.some((choice) => choice.id === value)) {
-      options.set(id, { id, value });
+    if (supportsDefaultChoice(descriptor, value)) {
+      // A pinned default outranks remembered effort but stays live after this chat starts.
+      if (id === effortId) defaultEffort = { id, value };
+      else options.set(id, { id, value });
     }
   }
-  return onRoomierAccount({
-    instanceId: provider.instanceId,
-    model: model.slug,
-    ...(options.size > 0 ? { options: [...options.values()] } : {}),
-  });
+  // A stale sticky level is not an explicit choice for this new chat.
+  const projected = descriptors.find((option) => option.type === "select" && option.effortSource);
+  if (configured) defaultEffort = { id: configured.id, value: configured.value };
+  else if (projected?.type === "select" && projected.currentValue)
+    defaultEffort = { id: projected.id, value: projected.currentValue };
+  if (defaultEffort) options.delete(defaultEffort.id);
+  else if (effortId && (projected || input.harnessDefaults?.modelEfforts?.[effortModelKey(model)]))
+    options.delete(effortId);
+  return onRoomierAccount(
+    {
+      instanceId: provider.instanceId,
+      model: model.slug,
+      ...(options.size > 0 ? { options: [...options.values()] } : {}),
+    },
+    defaultEffort,
+  );
 }

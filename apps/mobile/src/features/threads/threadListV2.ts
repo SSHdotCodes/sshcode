@@ -198,24 +198,38 @@ function longRunningRowFacts(thread: EnvironmentThreadShell, nowMs: number) {
   });
 }
 
-function threadRowWaitingLine(thread: EnvironmentThreadShell, nowMs: number): string | null {
+/**
+ * What a chat has out, for the line under its title. Live progress ("2 subagents running ·
+ * longest 12m", "Command quiet for 5 min") says how long on its own, so its row draws no
+ * second time beside the title.
+ */
+function threadRowWaitingLine(
+  thread: EnvironmentThreadShell,
+  nowMs: number,
+): Pick<ThreadListV2Item, "longRunningStatus" | "longRunningProgress"> | null {
   const facts = longRunningRowFacts(thread, nowMs);
   if (facts.needsYou || thread.runtime?.status === "failed") return null;
   const quietMinutes = antigravityCommandWaitMinutes(
     thread.source.antigravityCommandQuietSince,
     nowMs,
   );
-  if (quietMinutes !== null) return `Command quiet for ${quietMinutes} min`;
+  if (quietMinutes !== null) {
+    return {
+      longRunningStatus: `Command quiet for ${quietMinutes} min`,
+      longRunningProgress: true,
+    };
+  }
   if (facts.working) return null;
-  return (
-    (thread.runtime?.activeRunId == null
+  const progress =
+    thread.runtime?.activeRunId == null
       ? waitingChatProgress(thread.pendingBackgroundTasks, nowMs)?.line
-      : null) ??
+      : undefined;
+  if (progress) return { longRunningStatus: progress, longRunningProgress: true };
+  const line =
     (thread.runtime?.status === "idle"
       ? presentBackgroundWaitInThreadRow(thread.pendingBackgroundTasks)
-      : null) ??
-    pinnedWaitingLine(facts)
-  );
+      : null) ?? pinnedWaitingLine(facts);
+  return line === null ? null : { longRunningStatus: line };
 }
 
 /** Most recently active first. The shell's activity instant leads the row's updated time. */
@@ -389,6 +403,8 @@ export interface ThreadListV2Item {
   readonly pinned: boolean;
   /** One-line status for work the chat is waiting on or its next scheduled run. */
   readonly longRunningStatus?: string;
+  /** The status reports live progress with its own age, which stands in for the row's time. */
+  readonly longRunningProgress?: true;
 }
 
 export interface ThreadListV2Layout {
@@ -414,6 +430,9 @@ export interface ThreadListV2Layout {
       a timeout at this boundary so the list re-partitions the moment a
       snooze expires instead of on the next minute tick. */
   readonly nextSnoozeWakeAt: string | null;
+  /** Full non-archived, non-subagent threads before search or shelf
+      collapsing, so topic paintings stay stable across filters and shelves. */
+  readonly faceThreads?: ReadonlyArray<EnvironmentThreadShell>;
 }
 
 export interface ThreadListV2ThreadListItem {
@@ -581,18 +600,19 @@ export function threadListV2ListItemsAreEqual(
   }
 }
 
-/** The time a row shows above its agent mark: its latest activity, whatever its state (the
-    state's words sit on the row's second line). Blank for a snoozed row's wake countdown and,
-    while searching, for rows whose status takes the time's place: those never draw a time, so
-    their minute tick must not invalidate the cell. */
+/** A working row owns its elapsed clock, and a progress line its own age. Showing a second
+ * "1m" for the last event looks like a restart and invalidates the entire cell every minute. */
 function resolveThreadListV2ItemTimeLabel(
   item: ThreadListV2Item,
   showSnoozeWakeLabel: boolean,
   searching: boolean,
 ): string {
   if (showSnoozeWakeLabel) return "";
+  const status = resolveThreadListV2Status(item.thread);
+  // One elapsed time per row: a working chat's timer, or a progress line's own age.
+  if (status === "working" || item.longRunningProgress) return "";
   if (searching) {
-    if (item.longRunningStatus || resolveThreadListV2Status(item.thread) !== "ready") return "";
+    if (item.longRunningStatus || status !== "ready") return "";
     return relativeTime(resolveThreadSearchActivityAt(item.thread) ?? item.thread.createdAt);
   }
   // The Settled shelf orders by when each thread settled; label it the same way.
@@ -622,11 +642,16 @@ export function buildThreadListV2ListItems(input: {
   /** True while the shelf expansion preference is still loading; stamped
       onto the shelf header so the disabled state reaches recycled cells. */
   readonly shelfPreferencesLoading?: boolean;
+  /** Full chat set before machine/tab/search narrowing, so topic paintings
+      stay identical across list, search, tabs, and machines. */
+  readonly faceThreads?: ReadonlyArray<EnvironmentThreadShell>;
 }): ThreadListV2ListItem[] {
   const { layout } = input;
   // An empty set is treated as absent so `?.` skips building the key.
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
-  const faces = sessionBoxFacesFor(layout.items.map((item) => item.thread));
+  const faces = sessionBoxFacesFor(
+    input.faceThreads ?? layout.faceThreads ?? layout.items.map((item) => item.thread),
+  );
   const threadItems = layout.items.map((item): ThreadListV2ListItem => {
     const snoozeWakeLabelText =
       item.snoozed && item.thread.snoozedUntil != null && input.snoozeLabelNow !== undefined
@@ -779,11 +804,13 @@ export function buildThreadListV2Items(input: {
   const rest: EnvironmentThreadShell[] = [];
   const snoozed: EnvironmentThreadShell[] = [];
   const settled: EnvironmentThreadShell[] = [];
+  const faceThreads: EnvironmentThreadShell[] = [];
   let nextSnoozeWakeAt: string | null = null;
   // An empty set is treated as absent so `?.` skips building the key.
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
   for (const thread of groupComparisonThreads(input.threads)) {
     if (thread.archivedAt !== null || thread.lineage.relationshipToParent === "subagent") continue;
+    faceThreads.push(thread);
     if (query.length > 0) {
       const match = input.matches?.get(
         threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
@@ -860,7 +887,7 @@ export function buildThreadListV2Items(input: {
           ("settled" in item && item.settled) || item.snoozed
             ? null
             : threadRowWaitingLine(item.thread, nowMs);
-        return line === null ? item : { ...item, longRunningStatus: line };
+        return line === null ? item : { ...item, ...line };
       });
     return {
       items,
@@ -873,6 +900,7 @@ export function buildThreadListV2Items(input: {
       snoozedShelfSearchExpanded: true,
       snoozedShelfHeaderIndex: null,
       nextSnoozeWakeAt,
+      faceThreads,
     };
   }
 
@@ -889,10 +917,7 @@ export function buildThreadListV2Items(input: {
         );
 
   // Pinned and main-list rows say what they have out (monitors, subagents, a next run).
-  const waiting = (thread: EnvironmentThreadShell) => {
-    const line = threadRowWaitingLine(thread, nowMs);
-    return line === null ? {} : { longRunningStatus: line };
-  };
+  const waiting = (thread: EnvironmentThreadShell) => threadRowWaitingLine(thread, nowMs) ?? {};
   const items: ThreadListV2Item[] = [];
   for (const thread of applyPendingThreadOrder(
     sortPinnedThreadsByOrderKey(pinned),
@@ -958,5 +983,6 @@ export function buildThreadListV2Items(input: {
     snoozedShelfSearchExpanded: query.length > 0,
     snoozedShelfHeaderIndex,
     nextSnoozeWakeAt,
+    faceThreads,
   };
 }

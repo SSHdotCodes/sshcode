@@ -144,4 +144,45 @@ describe("boot-snapshot", () => {
     resetBootSnapshotMemoryCacheForTests();
     expect(readBootSnapshotSync()).toBeNull();
   });
+
+  it("strips removed environment Frame-1 shells, projects, and favicons and flushes immediately", () => {
+    updateBootSnapshot({
+      syncCursors: { "env-1": { shellSequence: 5 }, "env-2": { shellSequence: 9 } },
+      homeFirstScreen: {
+        shells: [
+          { environmentId: "env-1", id: "t-1", title: "Private thread" },
+          { environmentId: "env-2", id: "t-2", title: "Kept thread" },
+        ],
+        projects: [
+          { environmentId: "env-1", id: "p-1", title: "Removed project" },
+          { environmentId: "env-2", id: "p-2", title: "Kept project" },
+        ],
+        settlementEnvironmentIds: ["env-1", "env-2"],
+        snoozeEnvironmentIds: ["env-1"],
+        pinningEnvironmentIds: ["env-1", "env-2"],
+        favicons: {
+          "p-1": "data:image/png;base64,removed",
+          "env-1:p-1": "data:image/png;base64,removed2",
+          "p-2": "data:image/png;base64,kept",
+        },
+      },
+    });
+    flushBootSnapshotSync();
+
+    // Clearing must flush synchronously without waiting for the debounce timer.
+    clearBootSnapshotEnvironment("env-1");
+    resetBootSnapshotMemoryCacheForTests();
+
+    expect(readBootSnapshotSync()).toEqual({
+      syncCursors: { "env-2": { shellSequence: 9 } },
+      homeFirstScreen: {
+        shells: [{ environmentId: "env-2", id: "t-2", title: "Kept thread" }],
+        projects: [{ environmentId: "env-2", id: "p-2", title: "Kept project" }],
+        settlementEnvironmentIds: ["env-2"],
+        snoozeEnvironmentIds: [],
+        pinningEnvironmentIds: ["env-2"],
+        favicons: { "p-2": "data:image/png;base64,kept" },
+      },
+    });
+  });
 });

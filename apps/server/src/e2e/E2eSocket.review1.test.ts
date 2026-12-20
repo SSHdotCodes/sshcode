@@ -37,6 +37,7 @@ import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReview
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentTokenCost from "../provider/AgentTokenCost.ts";
+import * as ProviderMaintenanceRunner from "../provider/providerMaintenanceRunner.ts";
 import * as ThreadUsageService from "../usage/ThreadUsageService.ts";
 import * as Devices from "./E2eDeviceStore.ts";
 import * as Enrollment from "./E2eEnrollment.ts";
@@ -763,6 +764,7 @@ it.live(
           Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
           Layer.mock(ThreadUsageService.ThreadUsageService)({}),
           Layer.mock(AgentTokenCost.AgentTokenCost)({}),
+          Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
           Layer.succeed(SqlClient.SqlClient, {} as SqlClient.SqlClient),
           Layer.mock(Devices.E2eDeviceStore)({}),
           Layer.mock(Enrollment.E2eEnrollment)({}),

@@ -1,11 +1,37 @@
 import type { PendingRemoteLinkInviteStore } from "@t3tools/client-runtime/thread-links";
 
+const APP_LINK_SCHEME = /^(?:sshcode(?:-dev|-preview)?|exps?|exp\+[a-z\d+.-]+):\/\//i;
+const SCHEME_ONLY_APP_LINK = /^sshcode(?:-dev|-preview)?:\/*$/i;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+// Internal confirmation and clone-destination screens require in-app context; an external URL must
+// never drop directly into them with attacker-supplied repository URLs or confirmation params.
+const BLOCKED_EXTERNAL_APP_LINK_PATH =
+  /^(?:new\/add-project(?:\/|$)|threads\/[^/?#]+\/[^/?#]+\/git-confirm(?:\/|$))/i;
+
+function appLinkRoutePath(url: string): string | null {
+  if (hasControlChars(url)) return null;
+  const trimmed = url.trim();
+  if (!trimmed || !APP_LINK_SCHEME.test(trimmed)) return null;
+  const withoutScheme = trimmed.slice(trimmed.indexOf("://") + 3);
+  const pathPart = withoutScheme.split(/[?#]/, 1)[0] ?? "";
+  return pathPart.replace(/^\/+/, "");
+}
+
 /**
  * `<scheme>://link/<host>#v=1&s=<secret>`, opened from another computer's Link invite page.
  * Matches malformed ones too, so no invite secret ever lands in navigation params.
  */
 export function isRemoteLinkInviteAppLink(url: string): boolean {
-  return /^[a-z][a-z\d+.-]*:\/\/link(?:[/?#]|$)/i.test(url.trim());
+  const trimmed = url.trim();
+  if (!APP_LINK_SCHEME.test(trimmed)) return false;
+  return /^[a-z][a-z\d+.-]*:\/\/link(?:[/?#]|$)/i.test(trimmed);
 }
 
 /**
@@ -20,12 +46,23 @@ export function isRemoteLinkInviteAppLink(url: string): boolean {
  * Link invites go to the invite store instead (see takeAppLink).
  */
 export function shouldHandleAppLink(url: string): boolean {
-  return (
-    !url.includes("expo-development-client") &&
-    !url.includes("://expo-sharing") &&
-    !/^sshcode(-dev|-preview)?:\/*$/.test(url) &&
-    !isRemoteLinkInviteAppLink(url)
-  );
+  if (hasControlChars(url)) return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (!APP_LINK_SCHEME.test(trimmed)) return false;
+  if (
+    trimmed.includes("expo-development-client") ||
+    trimmed.includes("://expo-sharing") ||
+    SCHEME_ONLY_APP_LINK.test(trimmed) ||
+    isRemoteLinkInviteAppLink(trimmed)
+  ) {
+    return false;
+  }
+  const routePath = appLinkRoutePath(trimmed);
+  if (routePath === null || BLOCKED_EXTERNAL_APP_LINK_PATH.test(routePath)) {
+    return false;
+  }
+  return true;
 }
 
 /**

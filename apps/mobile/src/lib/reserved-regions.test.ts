@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   deriveBottomControlInsets,
+  compactColumnPadding,
+  insetColumnMetrics,
   hasFloatingBottomControls,
   sheetSearchPlacement,
   usableHorizontalWidth,
@@ -190,5 +192,41 @@ describe("Duo workspace sizing", () => {
         auxiliaryPanePreferredVisible: false,
       }).contentPaneWidth,
     ).toBe(951);
+  });
+});
+describe("Duo chat navigation", () => {
+  it.each(["left", "right"] as const)(
+    "reserves the %s strip exactly once during the push",
+    (edge) => {
+      const compact = {
+        ...innerDisplay,
+        width: 466,
+        height: 678,
+        verticalBarEdge: edge,
+        horizontalSizeClass: "compact" as const,
+        safeArea: { left: 0, right: 0, top: 82, bottom: 34, [edge]: 84 },
+      };
+      const padding = compactColumnPadding(compact)!;
+      const width = compact.width - padding.paddingLeft - padding.paddingRight;
+      for (const reported of [84, 0, 84, 0]) {
+        const incoming = { ...compact, width, safeArea: { ...compact.safeArea, [edge]: reported } };
+        const body = insetColumnMetrics(incoming)!;
+        expect(usableHorizontalWidth(body.width, body.safeArea)).toBe(382);
+        expect(deriveBottomControlInsets(body)).toEqual({ left: 0, right: 0, bottom: 0 });
+        expect(body.safeArea.top).toBe(82);
+      }
+    },
+  );
+  it("leaves split columns, missing metrics and phones without a side bar to UIKit", () => {
+    expect(compactColumnPadding(innerDisplay)).toBeUndefined();
+    expect(compactColumnPadding(null)).toBeUndefined();
+    expect(
+      compactColumnPadding({
+        ...innerDisplay,
+        horizontalSizeClass: "compact",
+        verticalBarEdge: "none",
+      }),
+    ).toBeUndefined();
+    expect(insetColumnMetrics(null)).toBeNull();
   });
 });

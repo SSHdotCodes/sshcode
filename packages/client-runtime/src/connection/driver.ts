@@ -1,6 +1,7 @@
 import {
   ConnectionTimings,
   INITIAL_SYNCHRONIZATION_MAX_MS,
+  ROUTE_PREFERENCE_GRACE_MS,
   ROUTE_SYNCHRONIZATION_TIMEOUT,
 } from "./timings.ts";
 import * as Context from "effect/Context";
@@ -27,6 +28,7 @@ import type {
 } from "./model.ts";
 import {
   ConnectionTransientError,
+  displayBaseUrl,
   isIdentityRefusal,
   plainConnection,
   withPlaintextOffer,
@@ -333,7 +335,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
         } else if (preferenceGrace === "unused") {
           preferenceGrace = "waiting";
           workers.push(
-            yield* Effect.sleep("200 millis").pipe(
+            yield* Effect.sleep(ROUTE_PREFERENCE_GRACE_MS).pipe(
               Effect.andThen(Queue.offer(completed, { stage: "preference-expired" })),
               Effect.forkChild({ startImmediately: true }),
             ),
@@ -819,19 +821,25 @@ export const make = Effect.gen(function* () {
       Effect.fnUntraced(function* (route) {
         let { prepared, opened } = yield* openRoute(route);
         // Session mode is this route's own login inside an encrypted socket. A socket that
-        // cannot be made lets the login connect without it only where its user chose that:
-        // every other reason to connect without it arrives through whoever carries the
-        // connection. A changed server key stops here either way.
+        // cannot be made lets the login connect without it only where its user chose that, or
+        // on a direct route whose server this device has never reached encrypted: every other
+        // reason to connect without it may come from whoever carries the connection. A changed
+        // server key stops here either way.
         const next =
           Result.isFailure(opened) && prepared.session !== undefined && Option.isSome(e2e)
-            ? e2e.value.sessionMode.next(prepared.environmentId)
+            ? e2e.value.sessionMode.next(prepared.environmentId, displayBaseUrl(prepared))
             : "stop";
-        const encryptedOnly = next !== "stop" && prepared.plaintextChosen !== true;
+        const encryptedOnly =
+          next !== "stop" &&
+          prepared.plaintextChosen !== true &&
+          prepared.plaintextFallback !== true;
         let plaintext = false;
         if (next !== "stop" && !encryptedOnly && Option.isSome(e2e)) {
           plaintext = true;
           ({ prepared, opened } = yield* openRoute(route, true));
-          if (next === "plaintext-counted" && Result.isSuccess(opened)) {
+          // Counted only when the retry really went without encryption: the server's key may
+          // have been remembered meanwhile, and then the retry is encrypted again.
+          if (next === "plaintext-counted" && Result.isSuccess(opened) && prepared.e2e !== true) {
             e2e.value.sessionMode.failed(prepared.environmentId);
           }
         }
@@ -879,7 +887,7 @@ export const make = Effect.gen(function* () {
           const stillEncryptedOnly =
             encryptedOnly &&
             Option.isSome(e2e) &&
-            e2e.value.sessionMode.next(prepared.environmentId) !== "stop";
+            e2e.value.sessionMode.next(prepared.environmentId, displayBaseUrl(prepared)) !== "stop";
           return yield* stillEncryptedOnly && (yield* checkHost(prepared)) === "answered"
             ? withPlaintextOffer(opened.failure)
             : opened.failure;

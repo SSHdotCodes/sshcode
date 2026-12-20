@@ -61,6 +61,7 @@ import { ThreadNavigationSidebar } from "../threads/ThreadNavigationSidebar";
 import { RenderErrorBoundary, RenderFailureView } from "../../components/RenderErrorBoundary";
 import { WORKSPACE_PANE_TIMING } from "./workspace-pane-animation";
 import { WorkspaceInspectorPane } from "./workspace-inspector-pane";
+import type { RingAccount } from "../usage/limitsGlance";
 import { WorkspaceContentWidthContext } from "./workspace-content-width";
 import {
   NativeWorkspaceModeContext,
@@ -422,12 +423,22 @@ export function AdaptiveWorkspaceLayout(props: {
   // The wide sidebar renders inside its own navigation tree, so its shortcuts open screens here.
   const handleOpenOverview = useCallback(() => navigation.navigate("Overview"), [navigation]);
   const handleOpenWorkflows = useCallback(() => navigation.navigate("Workflows"), [navigation]);
-  const handleOpenUsage = useCallback(() => {
-    navigation.navigate("SettingsSheet", {
-      screen: "SettingsContent",
-      params: { screen: "SettingsUsage", initial: false },
-    });
-  }, [navigation]);
+  const handleOpenUsage = useCallback(
+    (account?: RingAccount) => {
+      if (account) {
+        navigation.navigate("SettingsSheet", {
+          screen: "SettingsContent",
+          params: { screen: "SettingsUsageAccount", initial: false, params: account },
+        });
+        return;
+      }
+      navigation.navigate("SettingsSheet", {
+        screen: "SettingsContent",
+        params: { screen: "SettingsUsage", initial: false },
+      });
+    },
+    [navigation],
+  );
   const handleOpenStatusSettings = useCallback(() => {
     navigation.navigate("SettingsSheet", {
       screen: "SettingsContent",

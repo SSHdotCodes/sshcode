@@ -6,7 +6,8 @@ import {
   type RunId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { useContext, useEffect, useRef, useState } from "react";
+import { ArrowUpRightIcon } from "lucide-react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 
 import { newMessageId } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
@@ -97,6 +98,7 @@ function ReplaceCredentialDialog(props: {
   const [error, setError] = useState<string | null>(null);
   const inFlight = useRef(false);
   const active = useRef(true);
+  const inputId = useId();
   useEffect(() => {
     active.current = true;
     return () => {
@@ -170,7 +172,10 @@ function ReplaceCredentialDialog(props: {
       }}
     >
       <DialogPopup>
+        {/* The popup lays out header, panel and footer as a column; the form
+            must keep that column, or the footer slips out of the card. */}
         <form
+          className="flex min-h-0 flex-col"
           onSubmit={(event) => {
             event.preventDefault();
             void submit();
@@ -181,25 +186,26 @@ function ReplaceCredentialDialog(props: {
             <DialogDescription>{props.recovery.label}</DialogDescription>
           </DialogHeader>
           <DialogPanel>
-            {props.recovery.consoleUrl ? (
-              <Button
-                variant="link"
-                render={
-                  <a href={props.recovery.consoleUrl} target="_blank" rel="noopener noreferrer" />
-                }
-              >
-                Get API key
-              </Button>
-            ) : null}
-            {props.recovery.alsoUsedBy.length > 0 ? (
-              <p className="text-sm text-muted-foreground">
-                Also used by: {props.recovery.alsoUsedBy.join(", ")}
-              </p>
-            ) : null}
             {!saved ? (
-              <label className="block space-y-2 text-sm">
-                <span>New API key</span>
+              <div className="space-y-2">
+                <div className="flex items-baseline justify-between gap-3">
+                  <label htmlFor={inputId} className="text-sm font-medium">
+                    New API key
+                  </label>
+                  {props.recovery.consoleUrl ? (
+                    <a
+                      href={props.recovery.consoleUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-0.5 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                    >
+                      Get API key
+                      <ArrowUpRightIcon aria-hidden="true" className="size-3.5" />
+                    </a>
+                  ) : null}
+                </div>
                 <Input
+                  id={inputId}
                   type="password"
                   autoComplete="off"
                   autoCapitalize="none"
@@ -209,7 +215,12 @@ function ReplaceCredentialDialog(props: {
                   disabled={busy}
                   autoFocus
                 />
-              </label>
+                {props.recovery.alsoUsedBy.length > 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    Also used by: {props.recovery.alsoUsedBy.join(", ")}
+                  </p>
+                ) : null}
+              </div>
             ) : (
               <p className="text-sm text-muted-foreground">API key saved.</p>
             )}

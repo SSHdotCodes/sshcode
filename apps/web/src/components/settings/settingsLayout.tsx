@@ -321,6 +321,7 @@ export function SettingsRow({
   onResetOverride,
   control,
   compactControl = false,
+  wideControl = false,
   serverScoped = false,
   settingKeys = EMPTY_SETTING_KEYS,
   mixed: mixedOverride,
@@ -337,6 +338,8 @@ export function SettingsRow({
   control?: ReactNode;
   /** Keeps compact controls (such as switches) right-aligned in narrower panes like Providers. */
   compactControl?: boolean;
+  /** Stacks multi-control forms until the row has room for both the title and every control. */
+  wideControl?: boolean;
   serverScoped?: boolean;
   settingKeys?: readonly (keyof ServerSettings)[];
   mixed?: boolean;
@@ -527,7 +530,9 @@ export function SettingsRow({
           "flex flex-col gap-3",
           compactControl
             ? "@min-[20rem]/settings-row:grid @min-[20rem]/settings-row:grid-cols-[minmax(0,1fr)_auto] @min-[20rem]/settings-row:items-center @min-[20rem]/settings-row:gap-6"
-            : "@min-[32rem]/settings-row:grid @min-[32rem]/settings-row:grid-cols-[minmax(0,1fr)_minmax(10rem,auto)] @min-[32rem]/settings-row:items-center @min-[32rem]/settings-row:gap-8",
+            : wideControl
+              ? "@min-[44rem]/settings-row:grid @min-[44rem]/settings-row:grid-cols-[minmax(0,1fr)_minmax(10rem,auto)] @min-[44rem]/settings-row:items-center @min-[44rem]/settings-row:gap-8"
+              : "@min-[32rem]/settings-row:grid @min-[32rem]/settings-row:grid-cols-[minmax(0,1fr)_minmax(10rem,auto)] @min-[32rem]/settings-row:items-center @min-[32rem]/settings-row:gap-8",
         )}
       >
         <div className="min-w-0 flex-1 space-y-1">
@@ -564,7 +569,9 @@ export function SettingsRow({
               "flex w-full min-w-0 shrink-0 items-center gap-2",
               compactControl
                 ? "@min-[20rem]/settings-row:w-auto @min-[20rem]/settings-row:justify-end"
-                : "@min-[32rem]/settings-row:w-auto @min-[32rem]/settings-row:justify-end",
+                : wideControl
+                  ? "@min-[44rem]/settings-row:w-auto @min-[44rem]/settings-row:justify-end"
+                  : "@min-[32rem]/settings-row:w-auto @min-[32rem]/settings-row:justify-end",
             )}
           >
             {renderedControl}

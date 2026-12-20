@@ -1,6 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
+  DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -16,6 +20,8 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { PROVIDER_STAT_CACHE_MAX_AGE_MS } from "@t3tools/provider-core/server/snapshotProbe";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
@@ -301,6 +307,143 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
       const error = yield* Fiber.join(probe);
       assert.equal(error._tag, "ProviderDriverError");
       assert.include(error.detail, "workspace commands");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "caches inventory across refreshes while binary and agent files are unchanged",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-stat-cache-" });
+        const agentDir = `${root}/agent`;
+        const binaryPath = `${root}/pi`;
+        yield* fs.makeDirectory(agentDir, { recursive: true });
+        yield* fs.writeFileString(binaryPath, "#!/bin/sh\n");
+        yield* fs.chmod(binaryPath, 0o755);
+        yield* fs.writeFileString(`${agentDir}/models.json`, "{}");
+        yield* fs.writeFileString(`${agentDir}/auth.json`, "{}");
+        const { spawner, launches } = yield* makePiSpawner();
+        const host = yield* ProviderHost.ProviderHost;
+        const instance = yield* PiDriver.create({
+          instanceId: ProviderInstanceId.make("pi-cache-test"),
+          displayName: "My Pi",
+          enabled: true,
+          environment: [{ name: "PI_CODING_AGENT_DIR", value: agentDir, sensitive: false }],
+          config: { ...PiDriver.defaultConfig(), binaryPath },
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            initialProbeReady: Effect.never,
+            shouldRunBackgroundWork: () => Effect.succeed(true),
+          }),
+        );
+
+        const initial = yield* instance.snapshot.refresh;
+        assert.equal(initial.status, "ready");
+        const afterFirst = launches.length;
+        assert.equal(afterFirst, 2); // --version + --mode rpc
+
+        // A refresh before max age reuses the stat cache.
+        yield* TestClock.adjust(`${PROVIDER_STAT_CACHE_MAX_AGE_MS - 1_000} millis`);
+        assert.equal(launches.length, afterFirst);
+        yield* instance.snapshot.refresh;
+        assert.equal(launches.length, afterFirst);
+
+        // Editing auth.json invalidates the stat cache immediately.
+        yield* fs.writeFileString(`${agentDir}/auth.json`, '{"updated":true}');
+        yield* instance.snapshot.refresh;
+        assert.equal(launches.length, afterFirst + 2);
+
+        // Advancing past max age with unchanged files re-verifies once on refresh.
+        yield* TestClock.adjust(`${PROVIDER_STAT_CACHE_MAX_AGE_MS} millis`);
+        yield* instance.snapshot.refresh;
+        assert.equal(launches.length, afterFirst + 4);
+      }).pipe(Effect.scoped),
+  );
+  it.effect("re-probes a ready Pi on its periodic timer so an upgraded binary is noticed", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-periodic-" });
+      const agentDir = `${root}/agent`;
+      const binaryPath = `${root}/pi`;
+      yield* fs.makeDirectory(agentDir, { recursive: true });
+      yield* fs.writeFileString(binaryPath, "#!/bin/sh\n");
+      yield* fs.chmod(binaryPath, 0o755);
+      const { spawner: baseSpawner, launches } = yield* makePiSpawner();
+      const periodicProbe = yield* Deferred.make<void>();
+      let armed = false;
+      const spawner = ChildProcessSpawner.make((command) =>
+        baseSpawner.spawn(command).pipe(
+          Effect.tap(() => (armed ? Deferred.succeed(periodicProbe, undefined) : Effect.void)),
+        ),
+      );
+      const host = yield* ProviderHost.ProviderHost;
+      const instance = yield* PiDriver.create({
+        instanceId: ProviderInstanceId.make("pi-periodic-test"),
+        displayName: "My Pi",
+        enabled: true,
+        environment: [{ name: "PI_CODING_AGENT_DIR", value: agentDir, sensitive: false }],
+        config: { ...PiDriver.defaultConfig(), binaryPath },
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          initialProbeReady: Effect.never,
+          shouldRunBackgroundWork: () => Effect.succeed(true),
+        }),
+      );
+
+      const initial = yield* instance.snapshot.refresh;
+      assert.equal(initial.status, "ready");
+      const afterFirst = launches.length;
+
+      // The upgrade replaces the binary and touches none of the watched agent files.
+      yield* fs.writeFileString(binaryPath, "#!/bin/sh\n# upgraded\n");
+      armed = true;
+      yield* TestClock.adjust(DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL);
+      // Real IO runs the probe, so wait on its launch rather than on the clock.
+      yield* Deferred.await(periodicProbe).pipe(Effect.timeout("3 seconds"), TestClock.withLive);
+      assert.isAbove(launches.length, afterFirst);
+    }).pipe(Effect.scoped),
+  );
+  it.effect("re-probes after invalidateCaches even though nothing changed on disk", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-invalidate-" });
+      const agentDir = `${root}/agent`;
+      const binaryPath = `${root}/pi`;
+      yield* fs.makeDirectory(agentDir, { recursive: true });
+      yield* fs.writeFileString(binaryPath, "#!/bin/sh\n");
+      yield* fs.chmod(binaryPath, 0o755);
+      const { spawner, launches } = yield* makePiSpawner();
+      const host = yield* ProviderHost.ProviderHost;
+      const instance = yield* PiDriver.create({
+        instanceId: ProviderInstanceId.make("pi-invalidate-test"),
+        displayName: "My Pi",
+        enabled: true,
+        environment: [{ name: "PI_CODING_AGENT_DIR", value: agentDir, sensitive: false }],
+        config: { ...PiDriver.defaultConfig(), binaryPath },
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          initialProbeReady: Effect.never,
+          shouldRunBackgroundWork: () => Effect.succeed(false),
+        }),
+      );
+
+      yield* instance.snapshot.refresh;
+      const afterFirst = launches.length;
+      yield* instance.snapshot.refresh;
+      assert.equal(launches.length, afterFirst);
+
+      // Forced refreshes (model picker, a sign-in failure) call this before they refresh.
+      assert.isDefined(instance.invalidateCaches);
+      yield* instance.invalidateCaches!;
+      yield* instance.snapshot.refresh;
+      assert.isAbove(launches.length, afterFirst);
     }).pipe(Effect.scoped),
   );
 });

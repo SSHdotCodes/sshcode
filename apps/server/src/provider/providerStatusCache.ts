@@ -138,6 +138,12 @@ export const hydrateCachedProvider = (input: {
     ...(input.cachedProvider.updateRequiredModels === undefined
       ? {}
       : { updateRequiredModels: input.cachedProvider.updateRequiredModels }),
+    ...(input.cachedProvider.nativeAutoCompactTokens === undefined
+      ? {}
+      : { nativeAutoCompactTokens: input.cachedProvider.nativeAutoCompactTokens }),
+    ...(input.cachedProvider.homeInstructions === undefined
+      ? {}
+      : { homeInstructions: input.cachedProvider.homeInstructions }),
     ...(input.cachedProvider.nativeModelDefaults === undefined
       ? {}
       : { nativeModelDefaults: input.cachedProvider.nativeModelDefaults }),
@@ -223,7 +229,12 @@ export const writeProviderStatusCache = (input: {
           usageLimits: {
             ...savedLimits,
             windows: usageLimits.windows.map(
-              ({ recentPercentPerHour: _pace, ...window }) => window,
+              ({
+                recentPercentPerHour: _pace,
+                recentUsageFlat: _flat,
+                recentPaceComparison: _comparison,
+                ...window
+              }) => window,
             ),
           },
         }

@@ -6,6 +6,7 @@ import * as Ref from "effect/Ref";
 
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { WEB_LINK_OPEN_CHANNEL } from "../ipc/channels.ts";
+import { isDesktopApplicationUrl } from "../ipc/trustedOrigin.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopState from "./DesktopState.ts";
 
@@ -56,9 +57,13 @@ const make = Effect.gen(function* () {
 
   const flush = Effect.gen(function* () {
     if (listening === null || pending.length === 0) return;
-    const window = yield* electronWindow.currentMainOrFirst;
+    const window = yield* electronWindow.main;
     if (Option.isNone(window) || window.value.webContents !== listening) return;
     if (listening.isDestroyed()) {
+      stopListening();
+      return;
+    }
+    if (!isDesktopApplicationUrl(listening.getURL())) {
       stopListening();
       return;
     }
@@ -67,9 +72,10 @@ const make = Effect.gen(function* () {
   });
 
   const startListening = Effect.gen(function* () {
-    const window = yield* electronWindow.currentMainOrFirst;
+    const window = yield* electronWindow.main;
     if (Option.isNone(window) || window.value.webContents.isDestroyed()) return;
     const webContents = window.value.webContents;
+    if (!isDesktopApplicationUrl(webContents.getURL())) return;
     if (listening === webContents) return;
     stopListening();
     listening = webContents;
@@ -96,7 +102,7 @@ const make = Effect.gen(function* () {
         yield* flush;
         if (options?.activate === false || pending.length === 0) return;
         if (yield* Ref.get(desktopState.quitting)) return;
-        const window = yield* electronWindow.currentMainOrFirst;
+        const window = yield* electronWindow.main;
         if (Option.isSome(window)) return;
         yield* desktopWindow.activate.pipe(
           Effect.catchCause((cause) =>

@@ -54,6 +54,14 @@ vi.mock("../../state/orchestration", async () => {
         label: "environment-data:orchestration:stop-workflow",
         permissionAtom: () => granted,
       },
+      subagentTakeoverSources: {
+        label: "environment-data:orchestration:subagent-takeover-sources",
+        permissionAtom: () => granted,
+      },
+      takeOverSubagents: {
+        label: "environment-data:orchestration:take-over-subagents",
+        permissionAtom: () => granted,
+      },
     },
   };
 });
@@ -65,6 +73,7 @@ vi.mock("../ui/tooltip", () => ({
 }));
 
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
+import { useThreadDetailsFolds } from "./threadDetailsFolds";
 import {
   completeConfirmDialogClose,
   readConfirmDialogState,
@@ -77,6 +86,8 @@ let renderer: ReactTestRenderer;
 
 afterEach(async () => {
   await act(async () => renderer?.unmount());
+  // The Previous agents fold is remembered across chats; each test starts with it closed.
+  useThreadDetailsFolds.setState({ open: {} });
   vi.unstubAllGlobals();
   state.shells = [];
   state.projects = [];

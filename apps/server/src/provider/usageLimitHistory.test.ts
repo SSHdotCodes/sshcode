@@ -23,6 +23,21 @@ const reading = (
 });
 
 describe("usage limit history", () => {
+  it("compares adjacent half hours and requires fresh anchors after a reset or a gap", () => {
+    const history = makeUsageLimitHistory();
+    const pace = (minute: number, percent: number) =>
+      history.record(instanceId, reading(minute, percent)).windows[0]?.recentPaceComparison;
+    expect(pace(0, 12)).toBeUndefined();
+    expect(pace(30, 14)).toBeUndefined();
+    expect(pace(60, 22)).toEqual({ previous: 4, latest: 16 });
+    expect(pace(90, 22)).toEqual({ previous: 16, latest: 0 });
+    expect(pace(102, 22)).toBeUndefined();
+    expect(pace(120, 1)).toBeUndefined();
+    expect(pace(150, 7)).toBeUndefined();
+    expect(pace(175, 12)).toEqual({ previous: 12, latest: 12 });
+    expect(pace(240, 30)).toBeUndefined();
+  });
+
   it("measures the recent rise using the span nearest an hour", () => {
     const history = makeUsageLimitHistory();
     history.record(instanceId, reading(0, 60));
@@ -241,6 +256,39 @@ describe("usage limit history", () => {
     expect(history.samples[0]?.checkedAt).toBe(MINUTE);
     history = recordUsageSample(history, window, 244 * MINUTE);
     expect(history.samples.map((sample) => sample.checkedAt)).toEqual([64 * MINUTE, 244 * MINUTE]);
+  });
+
+  it("retires a finished burst after 30 flat minutes and does not revive it on the next tick", () => {
+    const history = makeUsageLimitHistory();
+    const sample = (minute: number, used: number) =>
+      history.record(instanceId, reading(minute, used)).windows[0]!;
+    sample(0, 60);
+    sample(30, 87);
+    expect(sample(59, 87).recentPercentPerHour).toBeGreaterThan(0);
+    const stopped = sample(60, 87);
+    expect(stopped.recentPercentPerHour).toBeUndefined();
+    expect(stopped.recentUsageFlat).toBe(true);
+    const resumed = sample(61, 88);
+    expect(resumed.recentUsageFlat).toBeUndefined();
+    expect(resumed.recentPercentPerHour ?? 0).toBeLessThan(3);
+    expect(sample(91, 90).recentPercentPerHour).toBeCloseTo((3 * 60) / 61);
+    expect(sample(100, 1).recentUsageFlat).toBeUndefined();
+  });
+
+  it("does not infer an idle account from a long sampling gap or a saved reading", () => {
+    const history = makeUsageLimitHistory();
+    expect(
+      history.record(instanceId, reading(0, 87, { recentUsageFlat: true })).windows[0]
+        ?.recentUsageFlat,
+    ).toBeUndefined();
+    expect(
+      history.record(instanceId, reading(120, 87)).windows[0]?.recentUsageFlat,
+    ).toBeUndefined();
+    expect(history.record(instanceId, reading(150, 87)).windows[0]?.recentUsageFlat).toBe(true);
+    expect(
+      history.record(instanceId, { ...reading(151, 87), credentialFingerprint: "changed" })
+        .windows[0]?.recentUsageFlat,
+    ).toBeUndefined();
   });
 
   it("does not restore a supplied pace without measured history", () => {

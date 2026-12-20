@@ -11,6 +11,9 @@ const rejectedEffort = process.env.T3_GROK_MOCK_REJECT_EFFORT;
 const models = {
   "grok-4.6": { efforts: ["xhigh", "high", "medium", "low"], defaultEffort: "xhigh" },
   "grok-4.6-fast": { efforts: ["high", "low"], defaultEffort: "high" },
+  ...(process.env.T3_GROK_MOCK_NEW
+    ? { "grok-88.9": { efforts: ["high", "low"], defaultEffort: "low" } }
+    : {}),
 };
 let currentModelId = "grok-4.6";
 let currentEffort = models[currentModelId].defaultEffort;

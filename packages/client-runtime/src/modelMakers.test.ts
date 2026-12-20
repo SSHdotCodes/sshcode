@@ -7,6 +7,7 @@ import {
   groupModelsByMaker,
   modelRouteLabel,
   modelVendorFamily,
+  resolveModelIcon,
   OTHER_MAKER_ID,
   makerUsesOf,
   orderMakerModelsByUse,
@@ -18,6 +19,46 @@ import {
   type MakerModel,
   type ModelRouteSource,
 } from "./modelMakers.ts";
+
+describe("resolveModelIcon", () => {
+  it.each([
+    ["custom:local:mistral-5-nano", "mistral-vibe"],
+    ["mistral-5-0-nano", "mistral-vibe"],
+    ["openrouter/mistralai/codestral-latest", "mistral-vibe"],
+    ["local-qwen4-35b-a3b/qwen4-35b-a3b", "qwen-code"],
+    ['["local","qwen3.5-27b"]', "qwen-code"],
+    ["custom:local:gemma-4-31b", "gemini"],
+  ])("uses the maker's registry mark for %s", (slug, agent) => {
+    expect(resolveModelIcon(slug)).toMatchObject({
+      driver: "acpRegistry",
+      iconUrl: `https://cdn.agentclientprotocol.com/registry/v1/latest/${agent}.svg`,
+    });
+  });
+
+  it.each([
+    "muse-glimmer-1.5-30b-nvfp4",
+    "meta-llama/muse-glimmer",
+    "meta-llama/llama-4-scout",
+  ])("uses Meta's mark for %s", (slug) => {
+    expect(resolveModelIcon(slug)?.driver).toBe("muse");
+  });
+
+  it("resolves a catalog family, target or name when the route hides the model", () => {
+    expect(resolveModelIcon({ slug: "opus", family: "qwen" })).toEqual(resolveModelIcon("qwen4"));
+    expect(resolveModelIcon({ slug: "default", aliasFor: "deepseek-v4" })?.logo).toBeDefined();
+    expect(resolveModelIcon({ slug: "local", name: "Gemma 4" })).toEqual(
+      resolveModelIcon("gemini"),
+    );
+  });
+
+  it("leaves unknown models and provider-only icons alone", () => {
+    expect(resolveModelIcon("custom:local:unknown-model")).toBeUndefined();
+    expect(resolveModelIcon(null)).toBeUndefined();
+    expect(resolveModelIcon({ slug: "mistral-5-nano", family: "instance:local" })).toEqual(
+      resolveModelIcon("mistral"),
+    );
+  });
+});
 
 const instances = {
   claudeAgent: { driver: "claudeAgent", instanceName: "Claude" },
@@ -225,26 +266,23 @@ describe("groupModelsByMaker", () => {
       ),
     ).toBe(true);
     // Claude Code on another endpoint runs a model Anthropic didn't make.
-    expect(labels(model("other", "nanbeige4.3-33b"))).toEqual(["Home · Claude Code"]);
+    expect(labels(model("other", "Nanbeige4.3 33B"))).toEqual(["Home · Claude Code"]);
   });
 
-  it("keeps checkpoints apart and folds effort variants into their model", () => {
+  it("folds checkpoints and efforts without merging quantizations", () => {
     const deepseek = groups.find((group) => group.maker.id === "deepseek")!;
     expect(deepseek.models.map((entry) => entry.name)).toEqual([
       "DeepSeek V4.1 Flash",
-      "DeepSeek V4.1 Flash 1017",
       "DeepSeek V4.1 Flash 1017 3-bit",
       "Home · DeepSeek default",
     ]);
-    expect(labels(model("deepseek", "DeepSeek V4.1 Flash 1017"))).toEqual([
-      "Home · Hermes",
-      "Home · blackwell-ds41",
-      "Home",
-    ]);
     expect(labels(model("deepseek", "DeepSeek V4.1 Flash"))).toEqual([
       "Hermes · OpenRouter",
+      "Home · Hermes",
       "Pi · OpenCode Go",
       "Mistral Vibe",
+      "Home · blackwell-ds41",
+      "Home",
     ]);
     const homeGlm = model("zai", "GLM-5.3 Flash").routes.find(
       (route) => route.source.instanceId === "home_opencode",
@@ -284,20 +322,20 @@ describe("Muse models with a Muse Code plan", () => {
     source("muse", "muse-spark-1.3", "Muse Spark 1.3"),
   ]).find((group) => group.maker.id === "muse")!;
 
-  it("lists them in Muse Code's order and opens each on Muse Code", () => {
+  it("lists newer releases first and opens each on Muse Code", () => {
     expect(
       muse.models.map((entry) => [entry.name, defaultModelRoute(entry)?.source.instanceId]),
     ).toEqual([
+      ["Muse Spark 1.3", "muse"],
       ["Muse Wonder", "muse"],
       ["Muse Wonder Full 1.0", "muse"],
       ["Muse Ember 1.0", "muse"],
-      ["Muse Spark 1.3", "muse"],
     ]);
   });
 
   it("remembers only a route chosen over the default", () => {
     const ember = muse.models.find((entry) => entry.name === "Muse Ember 1.0")!;
-    const wonder = muse.models[0]!;
+    const wonder = muse.models.find((entry) => entry.name === "Muse Wonder")!;
     const viaOpenCode = { instanceId: "opencode", slug: "opencode/muse-wonder-1.0" };
     const viaMuse = { instanceId: "muse", slug: "muse-wonder-1.0" };
     // Picking the default leaves nothing behind, and clears an older entry.
@@ -316,7 +354,7 @@ describe("Muse models with a Muse Code plan", () => {
   });
 
   it("holds a pick only while the default it was made over stands", () => {
-    const wonder = muse.models[0]!;
+    const wonder = muse.models.find((entry) => entry.name === "Muse Wonder")!;
     const viaOpenCode = { instanceId: "opencode", slug: "opencode/muse-wonder-1.0" };
     const viaMuse = { instanceId: "muse", slug: "muse-wonder-1.0" };
     const opensOn = (lastUsed: Parameters<typeof defaultModelRoute>[1]) =>
@@ -356,7 +394,7 @@ describe("Muse models with a Muse Code plan", () => {
   });
 
   it("falls back to another route while Muse Code can't run", () => {
-    const wonder = muse.models[0]!;
+    const wonder = muse.models.find((entry) => entry.name === "Muse Wonder")!;
     expect(
       defaultModelRoute(wonder, { isAvailable: (route) => route.source.driver !== "muse" })?.source
         .instanceId,
@@ -460,16 +498,16 @@ describe("the Meta group", () => {
     expect(
       meta[0]!.models.map((entry) => [entry.name, defaultModelRoute(entry)?.source.instanceId]),
     ).toEqual([
-      ["Muse Ember", "muse"],
       ["Muse Spark 1.3", "muse"],
-      ["Muse Spark", "opencode"],
       ["Muse Spark 1.2", "opencode"],
+      ["Muse Ember", "muse"],
+      ["Muse Spark", "opencode"],
       ["Llama 4 Scout", "opencode"],
     ]);
   });
 
   it("folds a gateway's unversioned alias into the line's only release", () => {
-    const ember = meta[0]!.models[0]!;
+    const ember = meta[0]!.models.find((entry) => entry.name === "Muse Ember")!;
     expect(ember.routes.map((route) => route.source.slug)).toEqual([
       "muse-ember-1.0",
       "meta/muse-ember-1.0",
@@ -548,7 +586,7 @@ describe("orderMakerModelsByUse", () => {
   const now = Date.parse("2026-11-13T07:00:00.000Z");
   const daysAgo = (days: number) => now - days * 86_400_000;
 
-  it("orders a maker's models by recent chat starts while keeping legacy models last", () => {
+  it("keeps larger tiers first despite recent use and legacy models last", () => {
     const allSources = [
       source("claudeAgent", "claude-sonnet-5-5", "Claude Sonnet 5.5"),
       source("claudeAgent", "claude-haiku-5-5", "Claude Haiku 5.5"),
@@ -572,8 +610,8 @@ describe("orderMakerModelsByUse", () => {
     );
     expect(ordered[0]!.models.map((entry) => entry.name)).toEqual([
       "Claude Opus 5.5",
-      "Claude Haiku 5.5",
       "Claude Sonnet 5.5",
+      "Claude Haiku 5.5",
       "Claude Opus 4.8",
     ]);
   });

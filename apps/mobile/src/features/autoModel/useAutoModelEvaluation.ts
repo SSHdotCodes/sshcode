@@ -1,4 +1,4 @@
-import type { EnvironmentId, ModelSelection } from "@t3tools/contracts";
+import type { EnvironmentId, ModelSelection, AutoModelPreference } from "@t3tools/contracts";
 import { classifyTaskDifficulty } from "@t3tools/shared/autoModel/classifyTaskDifficulty";
 import {
   recommendAutoModel,
@@ -52,6 +52,11 @@ export function useAutoModelEvaluation(input: {
   readonly evidenceKey: string;
   readonly latest: AutoModelEvaluationInputs;
 }) {
+  const localOnly = useRef<{
+    environmentId: EnvironmentId;
+    until: number;
+    preferences: readonly AutoModelPreference[];
+  } | null>(null);
   const latestRef = useRef(input.latest);
   useEffect(() => {
     latestRef.current = input.latest;
@@ -69,7 +74,7 @@ export function useAutoModelEvaluation(input: {
     if (!enabled) return;
     let stale = false;
     let waiting: ReturnType<typeof setTimeout> | undefined;
-    const evaluate = (decisionQuick?: number) => {
+    const evaluate = (decisionQuick?: number, preferences?: ReadonlyArray<AutoModelPreference>) => {
       const { environmentId, currentSelection, candidates, picks } = latestRef.current;
       const difficulty = classifyTaskDifficulty({ text, attachmentCount, decisionQuick });
       // The chat list is read here, not subscribed: busy chats elsewhere must not re-render typing.
@@ -79,6 +84,7 @@ export function useAutoModelEvaluation(input: {
           chat.environmentId === environmentId
             ? [
                 {
+                  title: chat.title,
                   createdBy: chat.source.createdBy,
                   createdAt: Date.parse(chat.createdAt),
                   modelSelection: chat.modelSelection,
@@ -95,6 +101,7 @@ export function useAutoModelEvaluation(input: {
         attachmentCount,
         currentSelection,
         candidates,
+        preferences,
         history,
         picks: {
           quality: remember(fallbacks.quality),
@@ -113,6 +120,13 @@ export function useAutoModelEvaluation(input: {
         return;
       }
       const { environmentId } = latestRef.current;
+      if (
+        localOnly.current?.environmentId === environmentId &&
+        localOnly.current.until > Date.now()
+      ) {
+        evaluate(undefined, localOnly.current.preferences);
+        return;
+      }
       if (Date.now() < (decisionRestsUntil.get(environmentId) ?? 0)) {
         evaluate();
         return;
@@ -125,18 +139,28 @@ export function useAutoModelEvaluation(input: {
       void askRef
         .current({
           environmentId,
-          input: { text: text.trim().slice(0, DECISION_TEXT_LIMIT), attachmentCount },
+          input: {
+            text: text.trim().slice(0, DECISION_TEXT_LIMIT),
+            attachmentCount,
+            personalize: true,
+          },
         })
         .then(
-          (result) => (result._tag === "Success" ? (result.value?.quick ?? null) : null),
+          (result) => (result._tag === "Success" ? result.value : null),
           () => null,
         )
-        .then((quick) => {
-          if (quick === null) decisionRestsUntil.set(environmentId, Date.now() + DECISION_RETRY_MS);
+        .then((answer) => {
+          if (answer === null)
+            decisionRestsUntil.set(environmentId, Date.now() + DECISION_RETRY_MS);
           if (stale) return;
+          if (answer?.quick === null)
+            localOnly.current = {
+              environmentId,
+              until: Date.now() + DECISION_RETRY_MS,
+              preferences: answer.preferences,
+            };
           clearTimeout(waiting);
-          if (quick !== null) evaluate(quick);
-          else if (!shown) evaluate();
+          if (answer !== null || !shown) evaluate(answer?.quick ?? undefined, answer?.preferences);
         });
     }, AUTO_MODEL_DEBOUNCE_MS);
     return () => {

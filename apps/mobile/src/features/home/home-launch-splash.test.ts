@@ -90,6 +90,17 @@ describe("home-launch-splash", () => {
         bootSnapshotReady: true,
       }),
     ).toBe(true);
+    // Navigation is ready before the landed screen renders; Home cannot hold for rows yet.
+    expect(
+      splashCanHide({
+        preferencesReady: true,
+        navigationReady: true,
+        routePainted: false,
+        shellCachesRead: true,
+        homeRowsPending: false,
+        waitEnded: false,
+      }),
+    ).toBe(false);
     expect(
       splashCanHide({
         preferencesReady: true,

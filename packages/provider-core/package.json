@@ -55,6 +55,10 @@
       "types": "./src/server/instanceIdentity.ts",
       "import": "./src/server/instanceIdentity.ts"
     },
+    "./server/HarnessNpmTrust": {
+      "types": "./src/server/HarnessNpmTrust.ts",
+      "import": "./src/server/HarnessNpmTrust.ts"
+    },
     "./server/maintenance": {
       "types": "./src/server/maintenance.ts",
       "import": "./src/server/maintenance.ts"

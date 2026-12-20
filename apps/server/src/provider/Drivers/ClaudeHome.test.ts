@@ -18,6 +18,24 @@ import {
 
 it.layer(NodeServices.layer)("ClaudeHome", (it) => {
   describe("Claude home resolution", () => {
+    it.effect(
+      "asks Claude to load account skills for paired logins and respects explicit overrides and private gateways",
+      () =>
+        Effect.gen(function* () {
+          const profile = { SSHCODE_LOGIN_FROM_MAC: "1" };
+          expect(
+            (yield* makeClaudeEnvironment({ homePath: "" }, profile)).CLAUDE_CODE_SYNC_SKILLS,
+          ).toBe("1");
+          for (const env of [
+            { ...profile, CLAUDE_CODE_SYNC_SKILLS: "0" },
+            { ...profile, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+            { ...profile, ANTHROPIC_BASE_URL: "https://gateway.invalid" },
+            { SSHCODE_LOGIN_FROM_MAC: "0" },
+          ]) {
+            expect(yield* makeClaudeEnvironment({ homePath: "" }, env)).toBe(env);
+          }
+        }),
+    );
     it.effect("treats empty, ~/.claude, and the expanded default as the same Claude home", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
@@ -28,7 +46,9 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         expect(yield* resolveClaudeHomePath({ homePath: resolved })).toBe(resolved);
         expect(yield* makeClaudeEnvironment({ homePath: "" })).toBe(process.env);
 
-        const key = `claude:home:${resolved}`;
+        const fs = yield* FileSystem.FileSystem;
+        const canonical = yield* fs.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
+        const key = `claude:home:${canonical}`;
         expect(yield* makeClaudeContinuationGroupKey({ homePath: "" })).toBe(key);
         expect(yield* makeClaudeContinuationGroupKey({ homePath: "~/.claude" })).toBe(key);
         expect(yield* makeClaudeContinuationGroupKey({ homePath: resolved })).toBe(key);

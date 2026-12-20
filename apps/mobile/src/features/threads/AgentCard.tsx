@@ -1252,9 +1252,9 @@ export function AgentCard(props: MobileAgentCardProps) {
       );
     } catch {
       setLocalReply(null);
-    } finally {
-      setSending(false);
     }
+    // After the try, not in `finally`: the React Compiler cannot compile a `finally`.
+    setSending(false);
   };
 
   const handleInputsSubmit = async () => {
@@ -1278,9 +1278,8 @@ export function AgentCard(props: MobileAgentCardProps) {
       );
     } catch {
       setLocalReply(null);
-    } finally {
-      setSending(false);
     }
+    setSending(false);
   };
 
   const stackActions = (props.card.actions?.length ?? 0) > 2;

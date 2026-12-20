@@ -13,6 +13,7 @@ import type { ModelOption } from "../../lib/modelOptions";
 import {
   canCommitPendingModel,
   favoriteModelOptions,
+  favoriteToFirst,
   favoritesFirst,
   modelMatchesCatalogQuery,
   orderFavoriteRows,
@@ -75,6 +76,22 @@ describe("model favorites across computers", () => {
     };
   }
 
+  it("promotes the saved plan when holding a star on a row showing another plan", () => {
+    const first = { provider: macAccount, model: "first" };
+    const other = { ...towerFavorite, model: "another" };
+    const saved = [first, other, macFavorite];
+    const moveModelFavorite = { from: macFavorite, to: first, shown: saved };
+    expect(favoriteToFirst([option], config(saved), [])).toEqual({ moveModelFavorite });
+    expect(favoriteToFirst([option], config(null), saved)).toEqual({
+      moveModelFavorite,
+      migrateModelPreferences: { favorites: saved },
+    });
+    expect(favoriteToFirst([option], config([macFavorite, first]), [])).toBeUndefined();
+    expect(favoriteToFirst([option], config([first]), [])).toBeUndefined();
+    expect(
+      favoriteToFirst([{ ...option, providerDriver: otherDriver }], config(saved), []),
+    ).toBeUndefined();
+  });
   it("puts a Mac star first on Tower across instance IDs without matching another driver", () => {
     const sameIdOtherDriver = { ...option, key: "acp:shared-model", providerDriver: otherDriver };
     const options = [sameIdOtherDriver, option];

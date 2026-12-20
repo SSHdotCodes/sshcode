@@ -85,16 +85,14 @@ describe("models the phone offers for a subagent the user starts", () => {
       history: [chat(5, "claudeAgent", "claude-fable-5-2")],
       now,
     });
-    // The effort it will run with is part of the name.
     expect(candidates.map((candidate) => candidate.label)).toEqual([
-      "GPT-6.2-ASTRA · xhigh",
+      "GPT-6.2-ASTRA",
       "GPT-6.2-SOL",
       "CLAUDE-FABLE-5-2",
     ]);
     expect(candidates[0]?.selection).toEqual({
       instanceId: "codex_work",
       model: "gpt-6.2-astra",
-      options: [{ id: "reasoningEffort", value: "xhigh" }],
     });
     // An older record without a stored selection still names its model.
     expect(candidates[1]?.selection).toEqual({ instanceId: "codex_work", model: "gpt-6.2-sol" });
@@ -163,7 +161,7 @@ describe("models the phone offers for a subagent the user starts", () => {
       history: [],
       now,
     });
-    expect(candidates.map((candidate) => candidate.label)).toEqual(["GPT-6.2-SOL · xhigh"]);
+    expect(candidates.map((candidate) => candidate.label)).toEqual(["GPT-6.2-SOL"]);
   });
 
   it("offers each provider's default when there is nothing to go by", () => {

@@ -843,7 +843,8 @@ export function ProviderInstanceCard({
     : isUnconfiguredModelScope
       ? {
           headline: "Not set up",
-          detail: "Paste your ModelScope token in the ModelScope row under Shared keys below.",
+          detail:
+            "Under Provider credentials, choose Manage sign-ins and enter the ModelScope token.",
         }
       : getProviderSummary(liveProvider && { ...liveProvider, enabled: true }, nowMs);
   const authEmail = liveProvider?.auth.email?.trim();

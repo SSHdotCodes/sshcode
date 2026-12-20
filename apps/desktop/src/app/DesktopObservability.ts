@@ -257,7 +257,7 @@ export const makeRotatingLogFileWriter = Effect.fn("makeRotatingLogFileWriter")(
     });
   }
 
-  yield* fileSystem.makeDirectory(directory, { recursive: true });
+  yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });
 
   const withSuffix = (index: number) => `${input.filePath}.${index}`;
   const currentSize = yield* Ref.make(yield* refreshFileSize(fileSystem, input.filePath));
@@ -307,7 +307,7 @@ export const makeRotatingLogFileWriter = Effect.fn("makeRotatingLogFileWriter")(
           yield* rotate;
         }
 
-        yield* fileSystem.writeFile(input.filePath, chunk, { flag: "a" });
+        yield* fileSystem.writeFile(input.filePath, chunk, { flag: "a", mode: 0o600 });
         const afterSize = (yield* Ref.get(currentSize)) + chunk.byteLength;
         yield* Ref.set(currentSize, afterSize);
 

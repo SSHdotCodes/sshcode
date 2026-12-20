@@ -95,13 +95,15 @@ export type ThreadTitlePictures = ReadonlyArray<{
 export interface ThreadTitleGenerationResult {
   title: string;
   needsRefinement?: boolean | undefined;
-  /** The id of the picture picked from `pictures`, when the reply named one of them. */
+  /** A picture id, optionally followed by / and the title's color and effect codes. */
   icon?: string | undefined;
   /** Present when `tabs` were offered: the tab the chat belongs in, or "" for none. */
   tab?: string | undefined;
 }
 
 export interface ChatTabsGenerationInput {
+  /** Title-only catch-up can request looks without filing chats. */
+  readonly looksOnly?: boolean;
   cwd: string;
   /** The tabs there are already; the reply reuses their names. */
   tabs: ThreadTitleTabs;
@@ -113,7 +115,11 @@ export interface ChatTabsGenerationInput {
 
 export interface ChatTabsGenerationResult {
   /** One tab per chat id; "" for a chat that belongs in none. */
-  assignments: ReadonlyArray<{ readonly id: string; readonly tab: string }>;
+  assignments: ReadonlyArray<{
+    readonly id: string;
+    readonly tab?: string;
+    readonly look?: string;
+  }>;
 }
 
 export interface ReviewGuideStackLayer {

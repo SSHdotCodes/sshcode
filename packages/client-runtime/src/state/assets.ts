@@ -194,6 +194,10 @@ export function createAssetEnvironmentAtoms<R, E>(
     execute,
     staleTimeMs: ASSET_URL_STALE_TIME_MS,
     idleTtlMs: ASSET_URL_IDLE_TTL_MS,
+    // Keep the result for back navigation, but drop the subscription and
+    // refresh timer as soon as the last image is unmounted. Otherwise every
+    // reconnect requests new links for an hour of offscreen media.
+    revalidateOnRemount: true,
     refreshIntervalMs: ASSET_URL_REFRESH_INTERVAL_MS,
     refreshTrigger: ({ input }) =>
       input.resource._tag === "media-file" ? localMediaEnvironment : undefined,
@@ -206,10 +210,7 @@ export function createAssetEnvironmentAtoms<R, E>(
           ? AsyncResult.fail(resource.failure)
           : get(createUrl({ environmentId, input: { resource: resource.success } })),
       ),
-    ).pipe(
-      Atom.setIdleTTL(ASSET_URL_IDLE_TTL_MS),
-      Atom.withLabel(`environment-data:assets:create-urls:${key}`),
-    );
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-data:assets:create-urls:${key}`));
   });
 
   return {

@@ -1,0 +1,128 @@
+// @vitest-environment jsdom
+import type { EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
+import { EnvironmentId } from "@t3tools/contracts";
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { EnvironmentRecoveryScreen, environmentRecoveryBannerItem } from "./EnvironmentRecovery";
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+const connection = (
+  phase: EnvironmentConnectionPresentation["phase"],
+  error: string | null = null,
+): EnvironmentConnectionPresentation => ({ phase, error, traceId: null });
+
+function banner(value: EnvironmentConnectionPresentation, extraActions?: ReactNode) {
+  return environmentRecoveryBannerItem({
+    environmentId: EnvironmentId.make("mac-mini"),
+    label: "Mac mini",
+    connection: value,
+    onRetry: () => {},
+    extraActions,
+  });
+}
+
+async function show(node: ReactNode) {
+  await act(async () => root.render(<>{node}</>));
+  return container.textContent ?? "";
+}
+
+describe("chat composer connection notice", () => {
+  it("shows a quiet reconnect as working, with nothing to press", () => {
+    const item = banner(connection("reconnecting"));
+    expect(item).toMatchObject({ variant: "default", title: "Reconnecting to Mac mini…" });
+    expect(item?.description).toBeUndefined();
+    expect(item?.actions).toBeUndefined();
+  });
+
+  it("keeps a failing reconnect neutral and puts its raw cause in the details", async () => {
+    const item = banner(connection("reconnecting", "ECONNREFUSED 100.64.0.2:3773"));
+    expect(item).toMatchObject({
+      variant: "default",
+      title: "Can't reach Mac mini. Retrying…",
+      description: "ECONNREFUSED 100.64.0.2:3773",
+    });
+    expect(await show(item?.actions)).toBe("Retry now");
+  });
+
+  it("tells an offline chat its messages are the saved copy", async () => {
+    const offline = banner(connection("offline"));
+    expect(offline).toMatchObject({
+      variant: "default",
+      title: "You're offline",
+      description: "Showing saved messages",
+    });
+    const disconnected = banner(connection("available"));
+    expect(disconnected).toMatchObject({ title: "Mac mini is disconnected" });
+    expect(await show(disconnected?.actions)).toBe("Reconnect");
+  });
+
+  it("uses amber only when the connection has stopped for the owner to fix", async () => {
+    expect(banner(connection("error", "Pairing expired"))).toMatchObject({
+      variant: "warning",
+      title: "Can't connect to Mac mini",
+      description: "Pairing expired",
+    });
+    const unsupported = banner(
+      connection("unsupported", "Update T3 Code on Mac mini to connect."),
+      <span>Disconnect server</span>,
+    );
+    expect(unsupported).toMatchObject({
+      variant: "warning",
+      title: "Update needed to connect to Mac mini",
+    });
+    // A retry cannot fix a version mismatch; the way out stays.
+    expect(await show(unsupported?.actions)).toBe("Disconnect server");
+  });
+});
+
+describe("unloaded chat recovery screen", () => {
+  const screen = (value: EnvironmentConnectionPresentation, onRetry = () => {}) => (
+    <EnvironmentRecoveryScreen label="Mac mini" connection={value} onRetry={onRetry} />
+  );
+
+  it("leaves the frame empty during an ordinary first connect", async () => {
+    expect(await show(screen(connection("connecting")))).toBe("");
+  });
+
+  it("names the cause and offers the one action that helps", async () => {
+    const onRetry = vi.fn();
+    const text = await show(screen(connection("reconnecting", "timeout"), onRetry));
+    expect(text).toContain("Can't reach Mac mini. Retrying…");
+    expect(text).toContain("This chat opens once Mac mini is back.");
+    expect(text).not.toContain("timeout");
+    await act(async () => container.querySelector("button")?.click());
+    expect(onRetry).toHaveBeenCalledOnce();
+
+    expect(await show(screen(connection("offline")))).toContain(
+      "This chat opens when your network returns.",
+    );
+  });
+
+  it("shows update guidance without a retry that cannot help", async () => {
+    const text = await show(
+      screen(connection("unsupported", "Update T3 Code on Mac mini to connect.")),
+    );
+    expect(text).toContain("Update T3 Code on Mac mini to connect.");
+    expect(container.querySelector("button")).toBeNull();
+    expect(
+      container.querySelector("[data-slot=environment-recovery]")?.getAttribute("data-recovery"),
+    ).toBe("failed");
+  });
+});

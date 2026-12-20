@@ -1390,7 +1390,13 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { importedNativeThread: input.importedNativeThread }),
                 createdBy: input.createdBy,
-                creationSource: input.creationSource,
+                // A user-authored schedule is still an automatic chat. Keep
+                // the task and message attribution below, but do not let a
+                // later switch in this thread become a personal preference.
+                creationSource:
+                  input.createdBy === "user" && input.initialMessage?.scheduledTaskId !== undefined
+                    ? "server"
+                    : input.creationSource,
               });
         const claimed = yield* claimDispatch.pipe(
           Effect.mapError(

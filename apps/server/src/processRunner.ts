@@ -42,6 +42,8 @@ export interface ProcessRunInput {
   readonly timeoutBehavior?: "error" | "timedOutResult" | undefined;
   /** After SIGTERM to the process group, wait this long before SIGKILL. */
   readonly forceKillAfter?: Duration.Input | undefined;
+  /** Let a self-managed helper outlive an exit code of zero. Failures and timeouts still clean up. */
+  readonly preserveChildrenOnSuccess?: boolean | undefined;
 }
 
 export interface ProcessRunOutput {
@@ -409,6 +411,10 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
     ),
   );
 
+  // The Node spawner otherwise terminates the whole process group on scope
+  // release, even after a clean exit. Always wait for the command and its output.
+  // A platform without unref support can still return the completed command's result.
+  if (exitCode === 0 && input.preserveChildrenOnSuccess) yield* Effect.ignore(child.unref);
   return {
     stdout: stdout.text,
     stderr: stderr.text,

@@ -557,6 +557,25 @@ describe("supersededModelVersions", () => {
     });
   });
 
+  it("reads a sized id with no version as its line's first release", () => {
+    expect(
+      Object.fromEntries(
+        supersededModelVersions([
+          "muse-glimmer-30b",
+          "muse-glimmer-1.5-30b",
+          "nib-4b",
+          "gemini-pro",
+        ]),
+      ),
+    ).toEqual({ "muse-glimmer-30b": "muse-glimmer-1.5-30b" });
+    // Another size is another line; an unsized alias never reads as a release.
+    expect(
+      Object.fromEntries(
+        supersededModelVersions(["qwen-9b", "qwen-2-27b", "gemini-pro", "gemini-2-pro"]),
+      ),
+    ).toEqual({});
+  });
+
   it("reads Claude's dashed versions and ignores snapshot dates", () => {
     const superseded = supersededModelVersions([
       "claude-opus-5-5",
@@ -600,6 +619,21 @@ describe("supersededModelVersions", () => {
       "grok-4.20-multi-agent": "grok-4.7",
       "grok-4.20-multi-agent-0309": "grok-4.7",
       "grok-4.3": "grok-4.7",
+    });
+  });
+
+  it("reads DeepSeek's compact v41 as 4.1 without making every two-digit version decimal", () => {
+    const superseded = supersededModelVersions([
+      "deepseek-v4-flash",
+      "deepseek-v41-flash",
+      "deepseek-v4.1-flash",
+    ]);
+    expect(Object.fromEntries(superseded)).toEqual({
+      "deepseek-v4-flash": "deepseek-v41-flash",
+    });
+    const compact42 = supersededModelVersions(["deepseek-v42-flash", "deepseek-v4.2-flash"]);
+    expect(Object.fromEntries(compact42)).toEqual({
+      "deepseek-v4.2-flash": "deepseek-v42-flash",
     });
   });
 

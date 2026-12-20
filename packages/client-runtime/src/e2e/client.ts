@@ -16,12 +16,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
-import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
+import type { ConnectionCatalogEntry, ConnectionRoute } from "../connection/catalog.ts";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
   type ConnectionAttemptError,
-  type ConnectionTarget,
   type PreparedConnection,
   type SessionModeLogin,
 } from "../connection/model.ts";
@@ -48,8 +47,9 @@ export interface E2ePlatform {
 /**
  * Encrypted connections for this client. Absent, every connection is exactly today's. Present,
  * an environment with a stored pin is reached only through `/api/e2e/ws` on a non-loopback
- * route. One without a pin connects with its login as today, except on T3 Connect, where that
- * login rides inside the encrypted socket (`sessionModeConnection`).
+ * route. One without a pin connects with its login as today, except where that login is the
+ * T3 Connect one (T3 Connect and the direct routes learned over it): there it rides inside the
+ * encrypted socket (`sessionModeConnection`).
  */
 export class E2eClient extends Context.Service<
   E2eClient,
@@ -229,7 +229,9 @@ const MAX_SESSION_CREDENTIAL_BYTES = 3072;
  */
 export function makeSessionModeMemory(clock: StreamClock) {
   const failures = new Map<string, { count: number; restUntil: number }>();
-  const outcomes = new Map<string, E2eOutcome>();
+  // By environment, then by address: routes of one environment race, and one route's end must
+  // not decide what another does (a changed key on one address stops only that one).
+  const outcomes = new Map<string, Map<string, E2eOutcome>>();
   const addresses = new Map<string, string>();
   // A hostPort: chosen this run. null: taken back this run, whatever the store still holds.
   // `stamp` is the decision's number, so only the store write of the latest one settles it.
@@ -238,7 +240,7 @@ export function makeSessionModeMemory(clock: StreamClock) {
   // Store writes and deletes of one environment's choice run one after another, in decision order.
   const storeTurns = new Map<string, Semaphore.Semaphore>();
   return {
-    /** The T3 Connect address this environment's login was last prepared for. */
+    /** The address this environment's session-mode login was last prepared for. */
     reached(environmentId: string, address: string): void {
       addresses.set(environmentId, address);
     },
@@ -290,16 +292,25 @@ export function makeSessionModeMemory(clock: StreamClock) {
       const failure = failures.get(environmentId);
       return failure !== undefined && clock.now() < failure.restUntil;
     },
-    /** A session-mode connection is being prepared: what the last one did no longer applies. */
-    preparing(environmentId: string): void {
-      outcomes.delete(environmentId);
+    /**
+     * A session-mode connection to `address` is being prepared: what the last one there did no
+     * longer applies.
+     */
+    preparing(environmentId: string, address: string): void {
+      outcomes.get(environmentId)?.delete(address);
     },
-    /** How this environment's session-mode socket ended. */
-    ended(environmentId: string, outcome: E2eOutcome): void {
-      outcomes.set(environmentId, outcome);
+    /** How this environment's session-mode socket to `address` ended. */
+    ended(environmentId: string, address: string, outcome: E2eOutcome): void {
+      let byAddress = outcomes.get(environmentId);
+      if (byAddress === undefined) {
+        byAddress = new Map();
+        outcomes.set(environmentId, byAddress);
+      }
+      byAddress.set(address, outcome);
     },
-    /** What follows a session-mode connection that failed before it was usable. */
-    next: (environmentId: string) => afterSessionModeFailure(outcomes.get(environmentId)),
+    /** What follows a session-mode connection to `address` that failed before it was usable. */
+    next: (environmentId: string, address: string) =>
+      afterSessionModeFailure(outcomes.get(environmentId)?.get(address)),
     forget(environmentId: string): void {
       failures.delete(environmentId);
       outcomes.delete(environmentId);
@@ -395,43 +406,87 @@ function sessionLoginOf(
 }
 
 /**
- * Whether session mode carries this target: a T3 Connect route, on a client that can run the
- * handshake. Such a route has no unencrypted form of its own (`sessionModeConnection`).
+ * How session mode carries a route, on a client that can run the handshake. Undefined: the
+ * route connects as it always has.
+ * - `relay`: T3 Connect. It has no unencrypted form of its own (`sessionModeConnection`).
+ * - `direct`: a LAN or tailnet address that signs in with the T3 Connect credential, as the
+ *   routes learned over T3 Connect do. The server gives that login its owner rights only inside
+ *   the encrypted socket, so the route uses it wherever the server has it.
  */
-export const sessionModeApplies = (service: E2eClient["Service"], target: ConnectionTarget) =>
-  target._tag === "RelayConnectionTarget" && service.platform.primitives !== undefined;
+export const sessionModeRoute = (
+  service: E2eClient["Service"],
+  route: ConnectionRoute,
+): "relay" | "direct" | undefined => {
+  if (service.platform.primitives === undefined) return undefined;
+  if (route.target._tag === "RelayConnectionTarget") return "relay";
+  const profile = Option.getOrUndefined(route.profile);
+  return route.target._tag === "BearerConnectionTarget" &&
+    profile?._tag === "BearerConnectionProfile" &&
+    profile.authorization === "t3-connect"
+    ? "direct"
+    : undefined;
+};
 
 /**
- * What this device holds about a T3 Connect environment's encryption before it connects:
- * `chosenHostPort`, the address (`hostname:port`) its user chose to reach without encryption
- * when the encrypted connection cannot be made. It is the one way to plaintext on that route.
+ * What this device holds about a route's encryption before it connects.
+ * - `route`: how session mode carries it ({@link sessionModeRoute}); absent where it does not.
+ * - `remembered`, on a direct route: this device has connected to the server encrypted before
+ *   (it remembers the server's key, or its store cannot say). From then on the route is
+ *   encrypted or an error, as T3 Connect always is.
+ * - `chosenHostPort`: the address (`hostname:port`) its user chose to reach without encryption
+ *   when the encrypted connection cannot be made. It is the one way to plaintext on such a
+ *   route. A direct route's address is known before it connects, so there it is set only when
+ *   the choice was made for that address.
  */
 export interface SessionModePin {
+  readonly route?: "relay" | "direct";
+  readonly remembered?: true;
   readonly chosenHostPort?: string;
 }
 
 const NO_PIN: SessionModePin = {};
 
-/** Reads an environment's {@link SessionModePin}; a route session mode does not carry has none. */
+/** Reads a route's {@link SessionModePin}; a route session mode does not carry has none. */
 export const sessionModePin = Effect.fn("clientRuntime.e2e.sessionModePin")(function* (
   service: E2eClient["Service"],
-  target: ConnectionTarget,
+  route: ConnectionRoute,
 ) {
-  if (!sessionModeApplies(service, target)) return NO_PIN;
-  const environmentId = target.environmentId;
-  if (service.sessionMode.cleared(environmentId)) {
-    // Taken back, but the store kept its copy: try the delete again, and the copy loses.
-    yield* clearPlaintextChoice(service, environmentId).pipe(Effect.ignore);
-    return NO_PIN;
-  }
-  const stored = yield* Effect.tryPromise(() =>
-    service.platform.trust.readPlaintextChoice(environmentId),
-  ).pipe(
-    Effect.map((choice) => choice?.hostPort),
-    Effect.orElseSucceed(() => undefined),
+  const kind = sessionModeRoute(service, route);
+  if (kind === undefined) return NO_PIN;
+  const environmentId = route.target.environmentId;
+  const trust = service.platform.trust;
+  const [chosen, remembered] = yield* Effect.all(
+    [
+      service.sessionMode.cleared(environmentId)
+        ? // Taken back, but the store kept its copy: try the delete again, and the copy loses.
+          clearPlaintextChoice(service, environmentId).pipe(Effect.ignore, Effect.as(undefined))
+        : Effect.tryPromise(() => trust.readPlaintextChoice(environmentId)).pipe(
+            Effect.map((choice) => choice?.hostPort),
+            Effect.orElseSucceed(() => undefined),
+            Effect.map((stored) => stored ?? service.sessionMode.chosen(environmentId)),
+          ),
+      kind === "relay"
+        ? Effect.succeed(false)
+        : Effect.tryPromise(() => trust.readServerKey(environmentId)).pipe(
+            Effect.map((key) => key !== undefined),
+            // A store that cannot be read may hold a key, so it counts as holding one: the
+            // encrypted socket reads it again and reports what is wrong.
+            Effect.orElseSucceed(() => true),
+          ),
+    ],
+    { concurrency: 2 },
   );
-  const chosenHostPort = stored ?? service.sessionMode.chosen(environmentId);
-  return chosenHostPort === undefined ? NO_PIN : { chosenHostPort };
+  const address = routeHttpBaseUrl(route);
+  const chosenHostPort =
+    kind === "direct" &&
+    (address === null || chosen === undefined || chosen !== plaintextChoiceHostPort(address))
+      ? undefined
+      : chosen;
+  return {
+    route: kind,
+    ...(remembered ? { remembered: true as const } : {}),
+    ...(chosenHostPort === undefined ? {} : { chosenHostPort }),
+  } satisfies SessionModePin;
 });
 
 /**
@@ -497,12 +552,18 @@ export const encryptedOnlyError = (label: string) =>
  * encrypted socket's handshake instead of onto a `/ws` upgrade. Returns that encrypted
  * connection, or `plain` to connect without it.
  *
- * It applies to T3 Connect, where a third party carries the traffic, and there it is the only
- * way to connect: first use or not, whatever the descriptor says. Everything that could say
- * otherwise (a descriptor without `e2eSession`, a refused or cut socket, a refused login)
- * reaches this device through the carrier, so none of it decides. A socket that cannot be made
- * fails with {@link encryptedOnlyError}; `plain` comes back only for the address the user
- * chose, and then only as the fallback or while session mode rests.
+ * On T3 Connect, where a third party carries the traffic, it is the only way to connect: first
+ * use or not, whatever the descriptor says. Everything that could say otherwise (a descriptor
+ * without `e2eSession`, a refused or cut socket, a refused login) reaches this device through
+ * the carrier, so none of it decides. A socket that cannot be made fails with
+ * {@link encryptedOnlyError}; `plain` comes back only for the address the user chose, and then
+ * only as the fallback or while session mode rests.
+ *
+ * On a direct route that signs in with the T3 Connect credential (`pin.route` "direct") the
+ * same holds once this device has connected to the server encrypted (`pin.remembered`). Before
+ * that, the server's own descriptor decides: a server that offers `e2eSession` gets the
+ * encrypted socket, and a socket that cannot be made connects as the route did before
+ * (`plaintextFallback`). A route that ran encrypted never drops to plaintext by itself.
  *
  * Whom it trusts: the server key this device remembers, from an earlier connection or from the
  * Mac's pairing link (`rememberPairedServerKey`). With none, the first `ready` sets it, which
@@ -517,24 +578,32 @@ export const sessionModeConnection = Effect.fn("clientRuntime.e2e.sessionMode")(
   fallback = false,
 ) {
   const environmentId = plain.environmentId;
-  if (plain.e2e === true || !sessionModeApplies(service, plain.target)) return plain;
+  if (plain.e2e === true || pin.route === undefined) return plain;
+  const relayed = pin.route === "relay";
+  // A direct route whose server this device has never reached encrypted, which may connect
+  // without it as it always has.
+  const firstUse = !relayed && pin.remembered !== true;
+  if (firstUse && plain.descriptor?.capabilities.e2eSession !== true) return plain;
   service.sessionMode.reached(environmentId, plain.httpBaseUrl);
   const chosen =
     pin.chosenHostPort !== undefined &&
     pin.chosenHostPort === plaintextChoiceHostPort(plain.httpBaseUrl);
   const unencrypted: PreparedConnection = chosen ? { ...plain, plaintextChosen: true } : plain;
-  if (chosen && (fallback || service.sessionMode.resting(environmentId))) return unencrypted;
+  const mayFallBack = chosen || firstUse;
+  if (mayFallBack && (fallback || service.sessionMode.resting(environmentId))) return unencrypted;
+  // A direct route's address is its own, saved or learned on a trusted session; only the
+  // relay's comes from someone else (`publicRelayAddress`).
   const session =
-    prove === undefined || !publicRelayAddress(plain.httpBaseUrl)
+    prove === undefined || (relayed && !publicRelayAddress(plain.httpBaseUrl))
       ? undefined
       : sessionLoginOf(plain, prove);
   // No login this socket can carry, or another environment already holds this one's
   // pseudo-origin label on this device.
   if (session === undefined || !service.sessions.connecting(environmentId)) {
-    if (!chosen) return yield* encryptedOnlyError(plain.label);
+    if (!mayFallBack) return yield* encryptedOnlyError(plain.label);
     return unencrypted;
   }
-  service.sessionMode.preparing(environmentId);
+  service.sessionMode.preparing(environmentId, plain.httpBaseUrl);
   return {
     environmentId,
     label: plain.label,
@@ -548,5 +617,6 @@ export const sessionModeConnection = Effect.fn("clientRuntime.e2e.sessionMode")(
     session,
     plain: unencrypted,
     ...(chosen ? { plaintextChosen: true as const } : {}),
+    ...(firstUse ? { plaintextFallback: true as const } : {}),
   } satisfies PreparedConnection;
 });

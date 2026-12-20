@@ -2,6 +2,7 @@
 // (tui/src/app/side.rs): an ephemeral `thread/fork` of the parent thread with
 // these developer instructions, then this boundary injected as a developer
 // message. Kept verbatim so a side chat in T3 behaves like one in Codex.
+import { codexSleepLabel } from "@t3tools/shared/chatControls";
 import type * as CodexSchema from "effect-codex-app-server/schema";
 
 export const CODEX_SIDE_CONVERSATION_DEVELOPER_INSTRUCTIONS =
@@ -17,11 +18,8 @@ type CodexThreadItem =
 const shorten = (text: string, max = 80) =>
   text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 
-export function codexSleepLabel(durationMs: number, completed: boolean): string {
-  const ms = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
-  const duration = ms < 1000 ? `${ms}ms` : `${ms / 1000}s`;
-  return `${completed ? "Waited" : "Wait"} ${duration}`;
-}
+// The sleep's step label is shared with the chat lists, which read it back.
+export { codexSleepLabel };
 
 /** A one-line description of a side-conversation tool call, or null for items that aren't tool calls. */
 export function codexSideConversationActivityLabel(item: CodexThreadItem): string | null {

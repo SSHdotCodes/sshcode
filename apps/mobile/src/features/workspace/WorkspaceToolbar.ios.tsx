@@ -132,6 +132,7 @@ export function WorkspaceToolbar(props: {
       <NativeHeaderToolbar placement="right">
         {!chromeInSidebar && isChatSearch && history.queries.length > 0 ? (
           <NativeHeaderToolbar.Menu
+            identifier="workspace-recent"
             title="Recent searches"
             accessibilityLabel="Recent searches"
             icon="clock"
@@ -161,6 +162,7 @@ export function WorkspaceToolbar(props: {
         ) : null}
         {chromeInSidebar ? null : (
           <NativeHeaderToolbar.Button
+            identifier="workspace-settings"
             accessibilityLabel="Settings"
             icon="gearshape"
             onPress={() =>

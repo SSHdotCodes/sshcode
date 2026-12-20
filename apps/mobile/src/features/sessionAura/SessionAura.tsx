@@ -1,3 +1,4 @@
+import { auraTuning } from "@t3tools/shared/titleLook";
 import {
   type AuraLook,
   auraBolts,
@@ -70,7 +71,7 @@ const WORKING_CYCLE = 0.5;
 function auraStrength(tone: SessionAuraTone, dark: boolean) {
   if (tone === "working") return dark ? 0.58 : 0.5;
   if (!dark) return 0.32;
-  return tone === "failed" ? 0.22 : 0.36;
+  return tone === "failed" ? 0.22 : 0.46;
 }
 
 /** CSS --crackle: how brightly lightning charges between strikes. */
@@ -82,6 +83,7 @@ function crackleStrength(tone: SessionAuraTone) {
 }
 
 interface AuraScope {
+  readonly density: number;
   readonly seed: string;
   readonly look: AuraLook;
   readonly palette: AuraPalette;
@@ -205,12 +207,12 @@ const NO_TRACKS: readonly AuraTrack[] = [];
 
 // ---- Light shared by every effect ------------------------------------------------------
 
-function Tint() {
+function Tint({ accent }: { accent: boolean }) {
   const { look, palette } = useAura();
   return (
     <Layer style={fill}>
       <Paint
-        image={`radial-gradient(90% 150% at ${look.lightX}% ${look.lightY}%, ${palette.aura(0.16)}, transparent 70%), radial-gradient(120% 170% at 100% 100%, ${palette.aura2(0.1)}, transparent 70%)`}
+        image={`${accent ? `radial-gradient(46% 87% at 65% 57%, ${palette.aura2(0.3)}, transparent 79%), ` : ""}radial-gradient(90% 150% at ${look.lightX}% ${look.lightY}%, ${palette.aura(0.16)}, transparent 70%), radial-gradient(84% 165% at 100% 100%, ${palette.wash(0.58)}, ${palette.wash(0.23)} 51%, transparent 96%)`}
       />
     </Layer>
   );
@@ -424,9 +426,12 @@ const BOLT_LAYERS = [
 ] as const;
 
 function Lightning() {
-  const { seed, look, palette, tone } = useAura();
+  const { density, seed, look, palette, tone } = useAura();
   const bolts = useMemo(() => auraBolts(seed), [seed]);
-  const crackles = useMemo(() => auraCrackles(seed, look), [seed, look]);
+  const crackles = useMemo(
+    () => auraCrackles(seed, look, Math.round(8 * density)),
+    [seed, look, density],
+  );
   const charge = crackleStrength(tone);
   const crackleTracks = useMemo(
     () =>
@@ -598,17 +603,18 @@ function Rays({
   readonly width: number;
   readonly height: number;
 }) {
+  const { density } = useAura();
   const boxWidth = width * 1.2;
   const boxHeight = height * 1.4;
   const { first, second } = useMemo(() => {
     let firstPath = "";
     let secondPath = "";
-    for (let x = 0; x < boxWidth; x += 21) {
+    for (let x = 0; x < boxWidth; x += 21 / density) {
       firstPath += `M${x + 5.4} 0h1.6v${boxHeight}h-1.6z`;
       secondPath += `M${x + 13.5} 0h1v${boxHeight}h-1z`;
     }
     return { first: firstPath, second: secondPath };
-  }, [boxWidth, boxHeight]);
+  }, [boxWidth, boxHeight, density]);
   // The rays box starts 10% left of the row: its light sits at the row's light.
   const cx = ((look.lightX + 10) / 120) * boxWidth;
   return (
@@ -664,8 +670,11 @@ const TWINKLE_B: readonly AuraTrack[] = [
 ];
 
 function Stars({ group }: { readonly group: "a" | "b" }) {
-  const { seed, palette, still } = useAura();
-  const stars = useMemo(() => auraSparks(seed, `stars-${group}`, 9), [seed, group]);
+  const { density, seed, palette, still } = useAura();
+  const stars = useMemo(
+    () => auraSparks(seed, `stars-${group}`, Math.round(9 * density)),
+    [seed, group, density],
+  );
   return (
     <Layer tracks={group === "a" ? TWINKLE_A : TWINKLE_B} opacity={still ? 0.6 : 1} style={fill}>
       <Svg width="100%" height="100%">
@@ -816,10 +825,10 @@ const sparkImage = (hot: string, color: (alpha: number) => string) =>
   `radial-gradient(closest-side, ${hot}, ${hot} 7%, ${color(0.8)} 12%, ${color(0.42)} 24%, ${color(0.12)} 52%, transparent)`;
 
 function Embers() {
-  const { seed, look, palette } = useAura();
+  const { density, seed, look, palette } = useAura();
   const embers = useMemo(
     () =>
-      auraSparks(seed, "embers", 14).map((ember, index) => {
+      auraSparks(seed, "embers", Math.round(14 * density)).map((ember, index) => {
         const size = ember.size * 1.3 + 1;
         const drift = look.flip ? -ember.drift : ember.drift;
         const tracks: readonly AuraTrack[] = [
@@ -835,7 +844,7 @@ function Embers() {
         ];
         return { x: ember.x, size, alt: index % 3 === 0, tracks };
       }),
-    [seed, look.flip],
+    [seed, look.flip, density],
   );
   return (
     <>
@@ -892,22 +901,22 @@ function RainSheet({
   readonly ry: number;
   readonly opacity: number;
 }) {
-  const { palette, look, width, height } = useAura();
+  const { density, palette, look, width, height } = useAura();
   const boxWidth = width * 0.86 + 24;
   const boxHeight = height + 80;
   const path = useMemo(() => {
-    const sx = tileWidth / 46;
+    const sx = tileWidth / 46 / density;
     const sy = tileHeight / 40;
     let d = "";
     for (let ty = 0; ty < boxHeight; ty += tileHeight) {
-      for (let tx = 0; tx < boxWidth; tx += tileWidth) {
+      for (let tx = 0; tx < boxWidth; tx += tileWidth / density) {
         for (const [x, y, dx, dy] of DROPS) {
           d += `M${(tx + x * sx).toFixed(1)} ${(ty + y * sy).toFixed(1)}l${(dx * sx).toFixed(2)} ${(dy * sy).toFixed(2)}`;
         }
       }
     }
     return d;
-  }, [boxWidth, boxHeight, tileWidth, tileHeight]);
+  }, [boxWidth, boxHeight, tileWidth, tileHeight, density]);
   const tracks = useMemo<readonly AuraTrack[]>(
     () => [{ period, tx: [0, 0, 1, look.flip ? -rx : rx], ty: [0, 0, 1, ry] }],
     [period, rx, ry, look.flip],
@@ -969,7 +978,7 @@ const slide = (period: number, reverse: boolean): readonly AuraTrack[] => [
 ];
 
 function Waves() {
-  const { seed, look, palette } = useAura();
+  const { density, seed, look, palette } = useAura();
   const waves = useMemo(() => {
     const random = auraRandom(`${seed}:waves`);
     return [
@@ -992,7 +1001,7 @@ function Waves() {
   }, [seed, look.flip, palette]);
   const glints = useMemo(
     () =>
-      auraSparks(seed, "glints", 7).map((glint) => ({
+      auraSparks(seed, "glints", Math.round(7 * density)).map((glint) => ({
         x: glint.x,
         y: 58 + glint.y * 0.3,
         tracks: [
@@ -1005,7 +1014,7 @@ function Waves() {
           },
         ] satisfies readonly AuraTrack[],
       })),
-    [seed],
+    [seed, density],
   );
   return (
     <>
@@ -1046,11 +1055,11 @@ const MONO = Platform.select({ ios: "Menlo", default: "monospace" });
 const GLYPH_LINE = 9;
 
 function Glyphs() {
-  const { seed, palette, height } = useAura();
+  const { density, seed, palette, height } = useAura();
   const fall = height + 8;
   const columns = useMemo(
     () =>
-      auraGlyphColumns(seed).map((column) => {
+      auraGlyphColumns(seed, Math.round(6 * density)).map((column) => {
         const glyphs = Array.from(column.text);
         const tracks: readonly AuraTrack[] = [
           {
@@ -1062,7 +1071,7 @@ function Glyphs() {
         ];
         return { x: column.x, glyphs, tracks };
       }),
-    [seed, fall],
+    [seed, fall, density],
   );
   return (
     <>
@@ -1109,10 +1118,10 @@ function Glyphs() {
 // ---- Fireflies ------------------------------------------------------------------------
 
 function Fireflies() {
-  const { seed, palette } = useAura();
+  const { density, seed, palette } = useAura();
   const flies = useMemo(() => {
     const random = auraRandom(`${seed}:fireflies`);
-    return auraSparks(seed, "fireflies", 10).map((fly, index) => {
+    return auraSparks(seed, "fireflies", Math.round(10 * density)).map((fly, index) => {
       const dx1 = Math.round((random() - 0.5) * 34);
       const dy1 = Math.round((random() - 0.5) * 22);
       const dx2 = Math.round((random() - 0.5) * 34);
@@ -1135,7 +1144,7 @@ function Fireflies() {
       ];
       return { x: fly.x, y: 12 + fly.y * 0.76, size: fly.size + 1.4, alt: index % 3 === 1, tracks };
     });
-  }, [seed]);
+  }, [seed, density]);
   return (
     <>
       {flies.map((fly, index) => {
@@ -1218,19 +1227,19 @@ const BANDS: readonly AuraTrack[] = [
 
 /** Diagonal bands of light (115deg, every 46px), fading out from the light. */
 function PrismBands({ width, height }: { readonly width: number; readonly height: number }) {
-  const { look, palette } = useAura();
+  const { density, look, palette } = useAura();
   const boxWidth = width * 1.8;
   const boxHeight = height * 1.6;
   const diagonal = Math.hypot(boxWidth, boxHeight);
   const paths = useMemo(() => {
     let hot = "";
     let second = "";
-    for (let x = -diagonal; x < diagonal; x += 46) {
+    for (let x = -diagonal; x < diagonal; x += 46 / density) {
       hot += `M${x + 19.5} ${-diagonal}h3v${diagonal * 2}h-3z`;
       second += `M${x + 22.5} ${-diagonal}h3v${diagonal * 2}h-3z`;
     }
     return { hot, second };
-  }, [diagonal]);
+  }, [diagonal, density]);
   // The box starts 40% of the row left of it: its light sits at the row's light.
   const cx = ((look.lightX + 40) / 180) * boxWidth;
   return (
@@ -1302,13 +1311,13 @@ const PLANE_HEIGHT = 72;
 const planeFade = (y: number) => Math.min(1, Math.max(0, y / 36));
 
 function Grid() {
-  const { look, palette, width } = useAura();
+  const { density, look, palette, width } = useAura();
   const planeWidth = width * 2.2;
   const verticals = useMemo(() => {
     let d = "";
-    for (let x = 0; x < planeWidth; x += 20) d += `M${x + 0.5} 0V${PLANE_HEIGHT}`;
+    for (let x = 0; x < planeWidth; x += 20 / density) d += `M${x + 0.5} 0V${PLANE_HEIGHT}`;
     return d;
-  }, [planeWidth]);
+  }, [planeWidth, density]);
   const lines = useMemo(
     () =>
       [-1, 17, 35].map((y) => ({
@@ -1403,6 +1412,7 @@ const EFFECTS: Record<SessionAuraEffect, () => ReactNode> = {
  */
 export const SessionAura = memo(function SessionAura({
   effect,
+  tuning,
   color,
   seed,
   tone = "quiet",
@@ -1412,10 +1422,12 @@ export const SessionAura = memo(function SessionAura({
   radius,
   active = true,
   list = false,
+  conversation = false,
   fade = true,
   style,
 }: {
   readonly effect: SessionAuraEffect;
+  readonly tuning?: string | undefined;
   readonly color: string;
   /** Usually the chat's id: keeps its colors, light, bolts and stars its own. */
   readonly seed: string;
@@ -1428,15 +1440,21 @@ export const SessionAura = memo(function SessionAura({
   readonly active?: boolean;
   /** A chat list row: holds still while the look sheet is open. */
   readonly list?: boolean;
+  readonly conversation?: boolean;
   /** Fade toward the surface on the left, behind the title. */
   readonly fade?: boolean;
   readonly style?: StyleProp<ViewStyle>;
 }) {
   const look = useMemo(() => auraLook(seed), [seed]);
-  const palette = useMemo(() => auraPalette(color, look.shift, dark), [color, look.shift, dark]);
-  const cycle = (tone === "working" ? WORKING_CYCLE : 1) * look.tempo;
+  const tune = auraTuning(tuning);
+  const density = tune.density;
+  const palette = useMemo(
+    () => auraPalette(color, look.shade, dark, tune.accent),
+    [color, look.shade, dark, tune.accent],
+  );
+  const cycle = (tone === "working" ? WORKING_CYCLE : 1) * look.tempo * tune.tempo;
   const { clock, still } = useAuraClock({ active, rate: 1 / cycle, list });
-  const target = auraStrength(tone, dark);
+  const target = auraStrength(tone, dark) * tune.strength;
   // The effect arrives softly (900 ms) when a chat starts working or is opened, and eases to a
   // new strength (700 ms) when its tone changes.
   const strength = useSharedValue(still ? target : 0);
@@ -1457,6 +1475,7 @@ export const SessionAura = memo(function SessionAura({
   const scope = useMemo<AuraScope>(
     () => ({
       seed,
+      density,
       look,
       palette,
       dark,
@@ -1469,7 +1488,7 @@ export const SessionAura = memo(function SessionAura({
       width: measured.w,
       height: measured.h,
     }),
-    [seed, look, palette, dark, tone, still, clock, strength, target, size, measured],
+    [seed, density, look, palette, dark, tone, still, clock, strength, target, size, measured],
   );
   const Effect = EFFECTS[effect];
   return (
@@ -1481,14 +1500,18 @@ export const SessionAura = memo(function SessionAura({
       style={[fill, { borderRadius: radius, overflow: "hidden" }, style]}
     >
       <AuraScopeContext value={scope}>
-        <Tint />
+        <Tint accent={!!tune.accent} />
         {emblem != null ? <Emblem source={emblem} /> : null}
         <Light />
         <Effect />
-        <Sheen />
-        <Rim radius={radius} />
+        {!conversation ? <Sheen /> : null}
+        {!conversation ? <Rim radius={radius} /> : null}
       </AuraScopeContext>
-      {fade ? (
+      {conversation ? (
+        <Paint
+          image={`radial-gradient(100% 100% at 100% 100%, ${withAlpha(surface, 0)} ${tune.accent ? 28 : 18}%, ${withAlpha(surface, 1)} 98%)`}
+        />
+      ) : fade ? (
         // The web masks the aura to the right of the row (clear to 30%, .45 at 56%, full at 88%)
         // and mostly its lower half (.3 over the top third, full at 78%), so the title and the
         // status at the top right stay clear. Over a solid surface each mask is a scrim, and two

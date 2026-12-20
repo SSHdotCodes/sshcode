@@ -1,5 +1,5 @@
 import { type PreparedConnection, RelayConnectionTarget } from "@t3tools/client-runtime/connection";
-import { E2eClient, sessionModeApplies } from "@t3tools/client-runtime/e2e/client";
+import { E2eClient, sessionModeRoute } from "@t3tools/client-runtime/e2e/client";
 import { fetchEnvironmentSessionState } from "@t3tools/client-runtime/state/session";
 import {
   AuthOrchestrationOperateScope,
@@ -54,6 +54,25 @@ describe("the app runtime's E2E client", () => {
     stubBrowser({ desktopBridge: {} });
     const desktop = Option.getOrThrow(await runtimeClient());
     expect(desktop.platform.client.surface).toBe("desktop");
+
+    stubBrowser({
+      desktopBridge: {},
+      location: { protocol: "t3code:", host: "app", origin: "null" },
+    });
+    const packagedDesktop = Option.getOrThrow(await runtimeClient());
+    expect(packagedDesktop.platform.client).toMatchObject({
+      surface: "desktop",
+      codeOrigin: "t3code://app",
+    });
+
+    stubBrowser({
+      location: { protocol: "https:", host: "app.t3.codes", origin: "https://app.t3.codes" },
+    });
+    const hostedWeb = Option.getOrThrow(await runtimeClient());
+    expect(hostedWeb.platform.client).toMatchObject({
+      surface: "web",
+      codeOrigin: "https://app.t3.codes",
+    });
   });
 
   describe("where the browser cannot keep keys", () => {
@@ -86,11 +105,11 @@ describe("the app runtime's E2E client", () => {
       // (packages/client-runtime resolver.test.ts runs this platform through prepare).
       expect(client.platform.primitives).toBeUndefined();
       expect(
-        sessionModeApplies(
-          client,
-          new RelayConnectionTarget({ environmentId: EnvironmentId.make("m"), label: "M" }),
-        ),
-      ).toBe(false);
+        sessionModeRoute(client, {
+          target: new RelayConnectionTarget({ environmentId: EnvironmentId.make("m"), label: "M" }),
+          profile: Option.none(),
+        }),
+      ).toBeUndefined();
       // Read-only use finds nothing, as on a device that never enrolled: direct routes go on.
       const { trust } = client.platform;
       await expect(trust.readPin("m")).resolves.toBeUndefined();
@@ -107,11 +126,11 @@ describe("the app runtime's E2E client", () => {
       const client = Option.getOrThrow(await runtimeClient());
       expect(client.platform.primitives).toBeDefined();
       expect(
-        sessionModeApplies(
-          client,
-          new RelayConnectionTarget({ environmentId: EnvironmentId.make("m"), label: "M" }),
-        ),
-      ).toBe(true);
+        sessionModeRoute(client, {
+          target: new RelayConnectionTarget({ environmentId: EnvironmentId.make("m"), label: "M" }),
+          profile: Option.none(),
+        }),
+      ).toBe("relay");
     });
   });
 

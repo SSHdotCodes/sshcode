@@ -137,7 +137,7 @@ function assertZeroLinkBytes(surface: string, text: string) {
 const toolHandlerServices = Layer.mergeAll(
   NodeCrypto.layer,
   Layer.mock(DebugLog.DebugLog)({}),
-  Layer.mock(ApiKeyStore.ApiKeyStore)({}),
+  Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined }),
   Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
   Layer.mock(UsageLimitSources.UsageLimitSources)({}),
   Layer.mock(MonitorService.MonitorService)({
@@ -494,7 +494,7 @@ describe("Unlinked chat zero Link tokens guard", () => {
             Layer.provide(layerRegistry),
             Layer.provide(ProviderRegistryMock.layer(catalog)),
             Layer.provide(layerSettings),
-            Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+            Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined })),
             Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
             Layer.provide(
               Layer.mock(ProjectService.ProjectService)({

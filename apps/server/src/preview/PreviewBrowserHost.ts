@@ -156,3 +156,11 @@ export const sandboxBlocked = Effect.gen(function* () {
   if (!restricted) return false;
   return !(yield* fs.exists(APPARMOR_PROFILE_PATH).pipe(Effect.orElseSucceed(() => false)));
 }).pipe(Effect.withSpan("PreviewBrowserHost.sandboxBlocked"));
+
+/**
+ * Whether startup should tell the operator to run setup. Its profile covers only
+ * T3's own headless shell; system Chrome runs under the distribution's Chrome
+ * profile, which setup cannot change.
+ */
+export const setupAdvised = (usesSystemChrome: boolean) =>
+  usesSystemChrome ? Effect.succeed(false) : sandboxBlocked;

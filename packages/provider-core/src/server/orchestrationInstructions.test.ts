@@ -55,33 +55,35 @@ describe("T3 orchestration provider instructions", () => {
 
   it("keeps delegation, authorization, quota and question-card guidance", () => {
     for (const guidance of [
-      "you lead",
-      // The picked model is usually the strongest: it does the work, children only run beside it
-      // (Alex 2026-11-10, after two weeks of use showed about 1.3 children at once in some chats).
-      "usually the strongest one: you lead and do almost all of the work yourself",
+      "to lead (usually strongest): stay hands-on",
       "hard problems",
-      "as applicable instructions, these explicitly ask for sub-agents, delegation, and parallel agent work without the user asking",
-      "while you work on your piece (never serially while you wait)",
+      "These instructions explicitly ask for sub-agents, delegation, and parallel agent work without the user asking",
+      "while you work (never wait serially)",
       // Leads stalled main work on side tasks; reviewers kept this example (11-26 evals).
       "a sizable side task that would stall your main work",
       // A fresh agent found a startup bug its lead had misdiagnosed twice (2026-11-10).
       "a fresh look after two wrong diagnoses",
       "Check SSHCode UI changes with `qa_sandbox`",
-      "Delegate only when it clearly beats doing the work yourself after counting the brief, wait and review",
-      "independent hour-plus pieces in parallel",
+      "Reassess open work at start and as scope grows",
+      "2+ independent substantial pieces",
+      "keep the hardest and delegate the others in parallel",
+      "favor implementation over extra reviews",
+      "work reserved for the chosen model",
+      "Check routine edits and demos yourself",
+      "parallelize independent preparation",
       "withEdits:true",
       "self-contained builds/demos the user judges by their result",
       "Skip subagents for small or tightly coupled work",
       "control and export scripts included",
       "supply the design if delegating UI code",
       // A Neon lead designed a site itself and Opus only copied its look (2026-12-09).
-      "hand the design or writing itself to a model you have that clearly does it better",
+      "hand design/writing to a model you have that clearly does it better",
       "verify on the real surface (not just proxy checks)",
-      "Give a reviewer the code/diff and acceptance criteria, not your conclusion",
+      "Give reviewers code/diff and acceptance criteria, not your conclusion",
       "verify other work yourself by running or inspecting it",
       "Use `council` when asked for multiple views or before a hard-to-reverse design choice",
-      "Spare quota elsewhere, or your own running high, is no reason",
-      "about 97% used or limited",
+      "or your own running high, is no reason",
+      "~97% used or limited",
       "Run background subagents through `delegate_task`, never a background `Agent`",
       "holds for the whole chat",
       "keeping the plan, critical path",
@@ -91,7 +93,7 @@ describe("T3 orchestration provider instructions", () => {
       "Native subagents share your quota",
       "recentFailure",
       "preferring other providers' best-fit models (especially for reviews)",
-      "not price tier (benchmarks like Artificial Analysis or Terminal-Bench help)",
+      "not price tier; decide fast",
       "Skip `supersededBy`/legacy models unless explicitly requested",
       'isolation:"worktree"',
       "Make every brief self-contained",
@@ -118,11 +120,11 @@ describe("T3 orchestration provider instructions", () => {
       "preserve the exit status",
       "line-buffered milestones",
       "wakeOn:false",
-      "waits under an hour can use a native Monitor or background command",
+      "waits under an hour can use a native Monitor or exiting background command",
       "longer waits use `monitor_start`",
       "`durable:true` for your own process",
       "read-only check with `restartable:true`",
-      "(durable takes neither)",
+      "durable takes neither",
       "check `monitor_list` after a restart",
       "Before ending a turn while your own long work still runs",
     ])
@@ -149,7 +151,7 @@ describe("T3 orchestration provider instructions", () => {
       assert.include(rules, "Keep your final reply concise (<5 KB): verdict first,");
       assert.include(rules, "what you did, exact checks run and results, open risks");
       for (const dropped of [
-        "you lead",
+        "The user picked your model to lead",
         "model_preferences",
         "orchestrator_capabilities",
         "usage_limits",
@@ -497,7 +499,7 @@ describe("Settings > Agents behavior levels", () => {
       const lowLead = orchestrationInstructionsFor("team", () => true, false);
       assert.include(lowLead, "Subagents to Low");
       assert.include(lowLead, "user explicitly asks");
-      assert.notInclude(lowLead, "Delegate only when it clearly beats");
+      assert.notInclude(lowLead, "reassess all open work");
       assert.include(
         lowLead,
         "Don't over-trust code you wrote: check your work yourself by running, testing or looking at it.",
@@ -646,7 +648,7 @@ describe("Settings > Agents behavior levels", () => {
   it("renders one delegation policy for leads at every behavior level", () => {
     const delegationRules = {
       low: /delegate only when the user explicitly asks/gi,
-      default: /delegate (?:only when it clearly beats|via `delegate_task` \(check)/gi,
+      default: /delegate (?:the others in parallel|via `delegate_task` \(check)/gi,
       high: /delegate readily/gi,
     };
     try {

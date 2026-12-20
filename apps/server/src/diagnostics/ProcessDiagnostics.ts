@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ResourceTelemetry from "../resourceTelemetry/ResourceTelemetry.ts";
+import { sanitizeDiagnosticText, sanitizeProcessCommandForIdentity } from "./commandRedaction.ts";
 
 export class ProcessSignalFailed extends Schema.TaggedError<ProcessSignalFailed>()(
   "ProcessSignalFailed",
@@ -71,7 +72,11 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
           cpuPercent: entry.cpuPercent,
           rssBytes: entry.residentBytes,
           elapsed: formatElapsed(entry.runTimeMs),
-          command: entry.command || entry.name || "unknown",
+          command:
+            sanitizeProcessCommandForIdentity(
+              entry.identity,
+              entry.command || entry.name || "unknown",
+            ) || "unknown",
           depth: Math.max(0, entry.depth - 1),
           childPids: entry.childPids,
         }));
@@ -82,7 +87,9 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
         totalRssBytes: processes.reduce((total, entry) => total + entry.rssBytes, 0),
         totalCpuPercent: processes.reduce((total, entry) => total + entry.cpuPercent, 0),
         processes,
-        error: Option.map(snapshot.health.native.lastError, (message) => ({ message })),
+        error: Option.map(snapshot.health.native.lastError, (message) => ({
+          message: sanitizeDiagnosticText(message),
+        })),
       };
     }),
   );
@@ -155,7 +162,9 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
             signal: input.signal,
             signaled: false,
             message: Option.some(
-              error instanceof Error ? error.message : "Failed to signal process.",
+              sanitizeDiagnosticText(
+                error instanceof Error ? error.message : "Failed to signal process.",
+              ),
             ),
           }),
         ),

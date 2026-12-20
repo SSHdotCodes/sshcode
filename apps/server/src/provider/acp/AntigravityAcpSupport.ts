@@ -26,6 +26,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { sniffImageMimeType } from "../../imageMime.ts";
 import {
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
@@ -140,7 +141,7 @@ export const antigravitySupportsMcpDiscovery = (
 ): boolean => isAntigravityReleaseAtLeast(initializeResult.agentInfo?.version, [1, 5, 17]);
 
 export const antigravityMcpDiscoveryInstructions = (catalog: string) =>
-  `T3 Code tools. For lazy tools, read the cached schema at Antigravity's MCP path and use call_mcp_tool with server t3-code.\n${catalog}`;
+  `T3 Code tools (for lazy tools, read Antigravity's cached MCP schema and call_mcp_tool on t3-code):\n${catalog}`;
 
 export const antigravityMcpServers: NonNullable<
   AcpSessionRuntime.AcpSessionRuntimeOptions["mapMcpServers"]
@@ -347,6 +348,9 @@ const AUDIO_MIME_TYPES = new Set([
   "audio/webm",
 ]);
 const ANTIGRAVITY_MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+// agy 1.5.31 includes earlier base64 blocks in its 24 MiB limit. Leave 8 MiB for tools.
+export const ANTIGRAVITY_INLINE_MEDIA_BUDGET_BYTES = 16 * 1024 * 1024;
+const base64Bytes = (size: number) => 4 * Math.ceil(size / 3);
 const TEXT_MIME_TYPES = new Set([
   "application/json",
   "application/ld+json",
@@ -413,6 +417,115 @@ export type AntigravityMediaSpawner = Pick<
   ChildProcessSpawner.ChildProcessSpawner["Service"],
   "exitCode"
 >;
+
+const MIN_PNG_BYTES_FOR_WEBP = 512 * 1024;
+const VP8L_HEADER_BYTES = 25;
+
+/** Only try ordinary 8-bit screenshots. A single WebP frame would lose animation,
+ * high bit depth, or color/orientation metadata. Bound decoded pixels as well as input bytes. */
+function canEncodeScreenshot(png: Buffer) {
+  if (
+    png.length < MIN_PNG_BYTES_FOR_WEBP ||
+    sniffImageMimeType(png) !== "image/png" ||
+    png.readUInt32BE(8) !== 13 ||
+    png.toString("latin1", 12, 16) !== "IHDR" ||
+    png[24] !== 8 ||
+    (png[25] !== 2 && png[25] !== 6)
+  )
+    return false;
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  return (
+    width > 0 &&
+    height > 0 &&
+    width <= 16_383 &&
+    height <= 16_383 &&
+    width * height <= 12_000_000 &&
+    !png.includes("acTL") &&
+    !png.includes("iCCP") &&
+    !png.includes("cICP") &&
+    ((!png.includes("gAMA") && !png.includes("cHRM")) || png.includes("sRGB")) &&
+    !png.includes("eXIf")
+  );
+}
+
+/** Feed the bytes we checked. A missing encoder, a timeout, or an unsuitable result
+ * leaves the original PNG available for inline delivery or read_file. */
+const smallerLosslessWebp = Effect.fn("Antigravity.smallerLosslessWebp")(
+  function* (png: Buffer, remaining: number, mediaSpawner: AntigravityMediaSpawner) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "agy-webp-" });
+    const output = path.join(dir, "screen.webp");
+    const maxBytes = Math.min(png.length - 1, Math.floor(remaining / 4) * 3);
+    const code = yield* mediaSpawner.exitCode(
+      ChildProcess.make(
+        "ffmpeg",
+        [
+          "-nostdin",
+          "-n",
+          "-protocol_whitelist",
+          "pipe",
+          "-f",
+          "png_pipe",
+          "-threads",
+          "1",
+          "-i",
+          "pipe:0",
+          "-frames:v",
+          "1",
+          "-filter_threads",
+          "1",
+          "-threads",
+          "1",
+          "-c:v",
+          "libwebp",
+          "-pix_fmt",
+          "bgra",
+          "-lossless",
+          "1",
+          "-compression_level",
+          "1",
+          "-fs",
+          String(maxBytes),
+          output,
+        ],
+        {
+          stdin: Stream.make(png),
+          stdout: "ignore",
+          stderr: "ignore",
+          forceKillAfter: "100 millis",
+        },
+      ),
+    );
+    if (code !== 0) return;
+    const webp = yield* fs.stream(output, { bytesToRead: maxBytes + 1 }).pipe(
+      Stream.runCollect,
+      Effect.map((chunks) => Buffer.concat(chunks)),
+    );
+    if (
+      webp.length > maxBytes ||
+      base64Bytes(webp.length) >= base64Bytes(png.length) ||
+      webp.length < VP8L_HEADER_BYTES ||
+      sniffImageMimeType(webp) !== "image/webp" ||
+      webp.readUInt32LE(4) + 8 !== webp.length ||
+      webp.toString("latin1", 12, 16) !== "VP8L" ||
+      webp[20] !== 0x2f
+    )
+      return;
+    // VP8L stores width - 1 and height - 1 as two consecutive 14-bit integers.
+    const dimensions = webp.readUInt32LE(21);
+    if (
+      (dimensions & 0x3fff) + 1 !== png.readUInt32BE(16) ||
+      ((dimensions >>> 14) & 0x3fff) + 1 !== png.readUInt32BE(20)
+    )
+      return;
+    return webp;
+  },
+  Effect.scoped,
+  Effect.timeout("500 millis"),
+  Effect.orElseSucceed(() => undefined),
+);
 
 /** agy infers unsupported audio/mp4a-latm, audio/x-aac and audio/x-flac from these suffixes.
  * Its viewer plays all three codecs in MPEG-4. Preserve the original audio packets. */
@@ -487,6 +600,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
   readonly attachments: ProviderSendTurnInput["attachments"];
   readonly attachmentsDir: string;
   readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
+  readonly remainingInlineMediaBytes?: number | undefined;
   readonly mediaSpawner?: AntigravityMediaSpawner | undefined;
 }): Effect.fn.Return<
   ReadonlyArray<EffectAcpSchema.ContentBlock>,
@@ -499,6 +613,12 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
   const text = input.input?.trim();
   if (text) blocks.push({ type: "text", text });
   let totalBytes = 0;
+  // Cap conversion time across the whole message, even with many screenshots.
+  let webpAttempts = 0;
+  let remaining = Math.min(
+    ANTIGRAVITY_INLINE_MEDIA_BUDGET_BYTES,
+    input.remainingInlineMediaBytes ?? ANTIGRAVITY_INLINE_MEDIA_BUDGET_BYTES,
+  );
 
   for (const attachment of input.attachments ?? []) {
     const isPastedText =
@@ -564,6 +684,12 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
         ),
       );
     const size = Number(info.size);
+    const overBudget = (image || audio) && (remaining <= 0 || base64Bytes(size) > remaining);
+    const useOriginal = () =>
+      blocks.push({
+        type: "text",
+        text: `Use read_file on ${attachmentPath} to inspect the original ${image ? "image" : "audio file"}.`,
+      });
     const media = attachment.type === "file" && (video !== null || mimeType.startsWith("audio/"));
     if (
       media &&
@@ -573,15 +699,16 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
     ) {
       // agy 1.5.16 accepts binary resource blocks but drops their media. Its
       // read_file tool gives Gemini the original video and sound together.
-      const mediaPath = mimeType.startsWith("audio/")
-        ? yield* prepareViewerAudio({
-            path: attachmentPath,
-            extension,
-            size,
-            attachmentsDir: input.attachmentsDir,
-            mediaSpawner: input.mediaSpawner,
-          })
-        : attachmentPath;
+      const mediaPath =
+        !overBudget && mimeType.startsWith("audio/")
+          ? yield* prepareViewerAudio({
+              path: attachmentPath,
+              extension,
+              size,
+              attachmentsDir: input.attachmentsDir,
+              mediaSpawner: input.mediaSpawner,
+            })
+          : attachmentPath;
       const uri = yield* fileUri(mediaPath);
       blocks.push({
         type: "resource_link",
@@ -605,11 +732,14 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
             : mediaPath;
       blocks.push({
         type: "text",
-        text: `${overLimit}Use read_file on ${viewerPath} for native media.`,
+        text: `${overLimit}Use read_file on ${overBudget ? attachmentPath : viewerPath} for native media.`,
       });
       continue;
     }
-    if (isPathOnly) continue;
+    if (isPathOnly) {
+      if (overBudget) useOriginal();
+      continue;
+    }
     const limit = image
       ? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
       : audio
@@ -623,15 +753,31 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
     ) {
       continue;
     }
-    totalBytes += size;
-    if (size > limit || totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+    if (size > limit || totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES) {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
         `Image '${attachment.name}' is too large. Antigravity accepts images up to 10 MiB and 50 MiB of native attachments per message.`,
       );
     }
-    const uri = yield* fileUri(attachmentPath);
+    const encoder =
+      image &&
+      mimeType === "image/png" &&
+      size >= MIN_PNG_BYTES_FOR_WEBP &&
+      webpAttempts < 2 &&
+      remaining >= base64Bytes(VP8L_HEADER_BYTES)
+        ? input.mediaSpawner
+        : undefined;
+    if (overBudget && !encoder) {
+      useOriginal();
+      continue;
+    }
     if (pdf) {
-      blocks.push({ type: "resource_link", uri, name: attachment.name, mimeType });
+      totalBytes += size;
+      blocks.push({
+        type: "resource_link",
+        uri: yield* fileUri(attachmentPath),
+        name: attachment.name,
+        mimeType,
+      });
       continue;
     }
     const bytes = yield* fileSystem.stream(attachmentPath, { bytesToRead: limit + 1 }).pipe(
@@ -643,16 +789,30 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
         ),
       ),
     );
-    totalBytes += bytes.length - size;
-    if (bytes.length > limit || totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+    if (bytes.length > limit || totalBytes + bytes.length > MAX_TOTAL_ATTACHMENT_BYTES) {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
         `Attachment '${attachment.name}' changed while being read and is too large.`,
       );
     }
-    if (image) {
-      blocks.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType });
-    } else if (audio) {
-      blocks.push({ type: "audio", data: Buffer.from(bytes).toString("base64"), mimeType });
+    if (image || audio) {
+      let webp: Buffer | undefined;
+      if (encoder) {
+        webpAttempts++;
+        if (canEncodeScreenshot(bytes))
+          webp = yield* smallerLosslessWebp(bytes, remaining, encoder);
+      }
+      const content = webp ?? bytes;
+      if (base64Bytes(content.length) > remaining) {
+        useOriginal();
+        continue;
+      }
+      const data = content.toString("base64");
+      remaining -= data.length;
+      blocks.push({
+        type: image ? "image" : "audio",
+        data,
+        mimeType: webp ? "image/webp" : mimeType,
+      });
     } else {
       const encoding =
         bytes[0] === 0xff && bytes[1] === 0xfe
@@ -665,11 +825,14 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
       )(bytes);
       // Other encodings and binary data stay path-only so the agent reads them with its own tools.
       if (Option.isNone(decoded) || decoded.value.includes("\0")) {
-        totalBytes -= bytes.length;
         continue;
       }
-      blocks.push({ type: "resource", resource: { uri, mimeType, text: decoded.value } });
+      blocks.push({
+        type: "resource",
+        resource: { uri: yield* fileUri(attachmentPath), mimeType, text: decoded.value },
+      });
     }
+    totalBytes += bytes.length;
   }
   if (blocks.length === 0) {
     return yield* EffectAcpErrors.AcpRequestError.invalidParams(

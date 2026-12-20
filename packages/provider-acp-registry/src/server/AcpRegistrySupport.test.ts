@@ -30,6 +30,8 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
+import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 
 const registryUrl = "https://registry.test/registry.json";
@@ -309,6 +311,193 @@ describe("AcpRegistrySupport", () => {
         layerResolver((request) => {
           requests.push(request.url);
           return Effect.die("unexpected registry request for a local provider");
+        }),
+      ),
+    );
+  });
+
+  it.effect(
+    "starts Vibe through its own isolated Python on Mac, Remote and after an updater swap",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-acp-vibe-" });
+        const root = yield* fs.realPath(cacheDir);
+        const environment = { PATH: root, VIBE_HOME: root + "/.vibe" };
+        const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir,
+          toolsDir: root + "/tools",
+          registryUrl,
+        });
+        const mac = root + "/vibe-steer/bin/vibe-steer";
+        const remote = root + "/mistral-vibe-py/bin/vibe";
+        const python = root + "/builds/3.2.4-0123456789ab/venv/bin/python";
+        const release = root + "/.releases/slot/launch";
+        const local = (commandPath: string) =>
+          decodeAcpRegistrySettings({
+            agentId: "mistral-vibe",
+            source: "local",
+            commandPath,
+            commandArgs: ["--version"],
+          });
+        const write = (file: string, source: string) =>
+          Effect.gen(function* () {
+            yield* fs.makeDirectory(file.slice(0, file.lastIndexOf("/")), { recursive: true });
+            yield* fs.writeFileString(file, source);
+            yield* fs.chmod(file, 0o700);
+          });
+        const shell = (root: string) =>
+          '#!/bin/sh\nexec "' + root + '" -m vibe.acp.entrypoint "$@"\n';
+        yield* write(mac, shell("$version_root/venv/bin/python"));
+        yield* write(remote, shell(python));
+        yield* write(release, shell(root + "/steer/3.2.5/venv/bin/python"));
+        const assertLaunch = (launcher: string, executable: string) =>
+          Effect.gen(function* () {
+            const result = yield* catalog.resolve(local(launcher), root, environment);
+            expect(result.launcher?.command).toBe(launcher);
+            expect(result.spawn).toMatchObject({
+              command: executable,
+              args: ["-IB", "-c", expect.stringContaining("session_only"), "--version"],
+              cwd: root,
+              env: environment,
+            });
+            expect(result.spawn.args[2]).toContain("SuppliedUserConfigLayer");
+          });
+        yield* assertLaunch(mac, root + "/vibe-steer/current/venv/bin/python");
+        yield* assertLaunch(remote, python);
+        yield* fs.remove(mac);
+        yield* fs.symlink(release, mac);
+        yield* assertLaunch(mac, root + "/steer/3.2.5/venv/bin/python");
+        yield* write(release, "#!/bin/sh\nexec some-unknown-launcher\n");
+        const refused = yield* catalog.resolve(local(mac), root, environment).pipe(Effect.flip);
+        expect(refused.reason).toBe("runner_unavailable");
+        expect(refused.detail).toContain("config.toml");
+        expect(yield* fs.exists(environment.VIBE_HOME)).toBe(false);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerResolver(() => Effect.die("unexpected registry request"))),
+      ),
+  );
+
+  it.effect("protects Vibe's config by what launches, not only by the mistral-vibe ID", () => {
+    const requests: Array<string> = [];
+    // A registry agent renamed away from `mistral-vibe` that still installs Vibe's package.
+    const renamed: AcpRegistrySupport.AcpRegistryAgent = {
+      id: "vibe-renamed",
+      name: "Vibe",
+      version: "3.2.4",
+      description: "Offline stand-in for a renamed Vibe registry entry",
+      distribution: { uvx: { package: "Mistral_Vibe==3.2.4", args: [] } },
+    };
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-acp-vibe-id-" });
+      const root = yield* fs.realPath(cacheDir);
+      const environment = { PATH: root + "/bin", VIBE_HOME: root + "/.vibe" };
+      const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir,
+        toolsDir: root + "/tools",
+        registryUrl,
+      }).pipe(Effect.provideService(HostProcess.Environment, environment));
+      const write = (file: string, source: string) =>
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(file.slice(0, file.lastIndexOf("/")), { recursive: true });
+          yield* fs.writeFileString(file, source);
+          yield* fs.chmod(file, 0o700);
+          return file;
+        });
+      const python = root + "/uv/tools/mistral-vibe/bin/python3";
+      const pinned = yield* write(
+        root + "/remote/bin/vibe",
+        '#!/bin/sh\nexec "' + root + '/remote/venv/bin/python" -m vibe.acp.entrypoint "$@"\n',
+      );
+      // uv's console script, linked onto PATH under Vibe's ACP command name.
+      const wheel = yield* write(
+        root + "/uv/tools/mistral-vibe/bin/vibe-acp",
+        "#!" +
+          python +
+          "\nimport sys\nfrom vibe.acp.entrypoint import main\nif __name__ == '__main__':\n    sys.exit(main())\n",
+      );
+      yield* fs.makeDirectory(root + "/bin", { recursive: true });
+      yield* fs.symlink(wheel, root + "/bin/vibe-acp");
+      const local = (agentId: string, commandPath: string, commandArgs: Array<string> = []) =>
+        decodeAcpRegistrySettings({ agentId, source: "local", commandPath, commandArgs });
+      const assertProtected = (
+        settings: AcpRegistrySettings,
+        executable: string,
+        args: Array<string> = [],
+      ) =>
+        Effect.gen(function* () {
+          const result = yield* catalog.resolve(settings, root, environment);
+          expect(result.vibeSession).toBe(true);
+          expect(result.launcher?.args).toEqual(args);
+          expect(result.spawn).toMatchObject({
+            command: executable,
+            args: ["-IB", "-c", expect.stringContaining("session_only"), ...args],
+            env: environment,
+          });
+        });
+      const assertRefused = (settings: AcpRegistrySettings) =>
+        Effect.gen(function* () {
+          const refused = yield* catalog.resolve(settings, root, environment).pipe(Effect.flip);
+          expect(refused.reason).toBe("runner_unavailable");
+          expect(refused.detail).toContain("config.toml");
+        });
+
+      // A local agent saved as "vibe", or under any other name, gets the session wrapper.
+      yield* assertProtected(local("vibe", pinned), root + "/remote/venv/bin/python");
+      yield* assertProtected(
+        local("", pinned, ["--workdir", "x"]),
+        root + "/remote/venv/bin/python",
+        ["--workdir", "x"],
+      );
+      yield* assertProtected(local("my-agent", "vibe-acp"), python);
+
+      // Vibe it cannot wrap fails closed instead of running with a writable config.
+      const wrapper = yield* write(root + "/wrappers/vibe", '#!/bin/sh\nexec vibe-acp "$@"\n');
+      yield* assertRefused(local("vibe", wrapper));
+      const uvx = yield* write(root + "/runner/uvx", '#!/bin/sh\nexec /bin/true "$@"\n');
+      yield* assertRefused(local("vibe", uvx, ["--from", "mistral-vibe==3.2.4", "vibe-acp"]));
+      const frozen = yield* write(root + "/frozen/vibe-acp", "#!/bin/sh\n" + "#".repeat(5000));
+      yield* assertRefused(local("custom", frozen));
+
+      // A registry entry renamed away from mistral-vibe is still Vibe's package.
+      yield* assertProtected(
+        decodeAcpRegistrySettings({ agentId: "vibe-renamed", commandPath: pinned }),
+        root + "/remote/venv/bin/python",
+      );
+      yield* assertRefused(
+        decodeAcpRegistrySettings({ agentId: "vibe-renamed", commandPath: uvx }),
+      );
+
+      // Unrelated agents, even one saved as "vibe", start exactly as configured.
+      const unrelated = [
+        yield* write(root + "/other/agent", '#!/bin/sh\nexec node vibe-coder.js --acp "$@"\n'),
+        yield* write(root + "/other/vibe", "#!/bin/sh\n# good vibes, no Mistral\nexec agent\n"),
+        yield* write(root + "/other/large", "#!/bin/sh\n# vibe.acp\n" + "#".repeat(5000)),
+        yield* write(root + "/other/myvibe", "#!/bin/sh\nexec myvibe.acp vibe-acp-like\n"),
+      ];
+      for (const command of unrelated) {
+        const result = yield* catalog.resolve(local("vibe", command, ["acp"]), root, environment);
+        expect(result).toEqual({
+          distribution: "local",
+          spawn: { command, args: ["acp"], cwd: root, env: environment, shell: false },
+        });
+      }
+      expect(yield* fs.exists(environment.VIBE_HOME)).toBe(false);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerResolver((request) => {
+          requests.push(request.url);
+          return request.url === registryUrl
+            ? Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  new Response(JSON.stringify({ version: "1.0.0", agents: [renamed] })),
+                ),
+              )
+            : Effect.die("unexpected download " + request.url);
         }),
       ),
     );
@@ -2797,6 +2986,399 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       expect((yield* catalog.resolve(config, root, env)).agent?.version).toBe("2.0.0");
     }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("Unexpected network"))));
   },
+);
+
+// A stand-in npm for Qwen: global installs, lockfile resolution and `npm ci`.
+const pairedFakeNpm = (
+  integrity: string,
+  launcher = "#!/usr/bin/env node\n",
+) => `#!/usr/bin/env node
+const fs=require("node:fs"),path=require("node:path");
+const args=process.argv.slice(2),at=args.indexOf("--prefix");
+const prefix=at<0?process.env.npm_config_prefix:args[at+1],name="@qwen-code/qwen-code";
+function lay(modules,bin,version){
+ const dir=path.join(modules,name);
+ fs.mkdirSync(dir,{recursive:true});fs.mkdirSync(bin,{recursive:true});
+ fs.writeFileSync(path.join(dir,"package.json"),JSON.stringify({name,version,type:"module",bin:{qwen:"cli.js"}}));
+ fs.writeFileSync(path.join(dir,"cli.js"),${JSON.stringify(launcher)},{mode:0o755});
+ fs.symlinkSync(path.relative(bin,path.join(dir,"cli.js")),path.join(bin,"qwen"));
+}
+if(args[1]==="--global"&&args[0]==="root") console.log(path.join(prefix,"lib/node_modules"));
+else if(args[1]==="--global"&&args[0]==="prefix") console.log(prefix);
+else if(args[1]==="--global"&&args[0]==="install") lay(path.join(prefix,"lib/node_modules"),path.join(prefix,"bin"),args[2].split("@").pop());
+else if(args[0]==="install"&&args.includes("--package-lock-only")){
+ const version=JSON.parse(fs.readFileSync("package.json","utf8")).dependencies[name];
+ fs.writeFileSync("package-lock.json",JSON.stringify({packages:{"":{},["node_modules/"+name]:{version,integrity:"${integrity}",resolved:"https://registry.npmjs.org/"+name+"/-/qwen-code-"+version+".tgz"}}}));
+} else if(args[0]==="ci") lay("node_modules","node_modules/.bin",JSON.parse(fs.readFileSync("package-lock.json","utf8")).packages["node_modules/"+name].version);
+else process.exit(64);
+`;
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "keeps the previous Qwen release when the verified update cannot start, then stages it again",
+  () => {
+    let version = "1.0.0";
+    let failStartup = true;
+    const started: string[] = [];
+    const integrity = "sha512-" + "A".repeat(86) + "==";
+    const proof = { publisher: "qwen", repo: "QwenLM/qwen-code", provenance: true, integrity };
+    const agent = (release: string): AcpRegistrySupport.AcpRegistryAgent => ({
+      id: "qwen-code",
+      name: "Qwen Code",
+      version: release,
+      description: "ACP Registry test agent",
+      repository: "https://github.com/QwenLM/qwen-code",
+      distribution: { npx: { package: `@qwen-code/qwen-code@${release}`, args: ["--acp"] } },
+    });
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "acp-paired-retry-" });
+      const bin = `${root}/fake-npm/bin`;
+      yield* fs.makeDirectory(bin, { recursive: true });
+      yield* fs.writeFileString(`${bin}/npm`, pairedFakeNpm(integrity));
+      yield* fs.chmod(`${bin}/npm`, 0o755);
+      yield* fs.symlink(process.execPath, `${bin}/node`);
+      const env = { HOME: root, PATH: `${bin}:${process.env.PATH ?? ""}` };
+      const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: root,
+        toolsDir: `${root}/tools`,
+        registryUrl,
+        npmTrustScript: `process.stdout.write(${JSON.stringify(JSON.stringify(proof))})`,
+        validateUpdate: (spawn) =>
+          Effect.gen(function* () {
+            started.push(spawn.command);
+            expect(yield* fs.exists(spawn.command).pipe(Effect.orDie)).toBe(true);
+            if (failStartup)
+              return yield* new AcpRegistrySupport.AcpRegistryError({
+                reason: "install_failed",
+                detail: "The fake agent could not initialize",
+              });
+          }),
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, env),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent(version)))),
+            ),
+          ),
+        ),
+      );
+      const config = settings({ enabled: true, agentId: "qwen-code" });
+      yield* catalog.prepare({ agentId: "qwen-code" });
+      const old = yield* catalog.resolve(config, root, env);
+      expect(old.agent?.version).toBe("1.0.0");
+      // Neither the update nor its cleanup may touch folders it did not stage.
+      const foreign = [
+        `${root}/tools/qwen-code/1.0.1/keep/file`,
+        `${root}/tools/other-agent/1.0.1/npm/bin/file`,
+      ];
+      for (const file of foreign) {
+        yield* fs.makeDirectory(file.slice(0, file.lastIndexOf("/")), { recursive: true });
+        yield* fs.writeFileString(file, "foreign");
+      }
+
+      version = "1.0.1";
+      const failed = yield* catalog.maintenance(config, env);
+      expect(failed.latestVersion).toBe("1.0.1");
+      expect((yield* Effect.exit(failed.update!.run!))._tag).toBe("Failure");
+      expect(started).toEqual([`${root}/tools/qwen-code/1.0.1/npm/bin/qwen`]);
+      const kept = yield* catalog.resolve(config, root, env);
+      expect(kept.agent?.version).toBe("1.0.0");
+      expect(kept.spawn.command).toBe(old.spawn.command);
+      expect(yield* fs.exists(old.spawn.command)).toBe(true);
+      expect(yield* fs.exists(`${root}/tools/qwen-code/1.0.1/npm`)).toBe(false);
+      for (const file of foreign) expect(yield* fs.readFileString(file)).toBe("foreign");
+
+      failStartup = false;
+      yield* (yield* catalog.maintenance(config, env)).update!.run!;
+      expect(started).toHaveLength(2);
+      const updated = yield* catalog.resolve(config, root, env);
+      expect(updated.agent?.version).toBe("1.0.1");
+      expect(updated.spawn.command).toBe(started[1]);
+      expect(
+        JSON.parse(yield* fs.readFileString(`${root}/tools/qwen-code/1.0.1/npm/verified-npm.json`)),
+      ).toEqual(proof);
+      expect(yield* fs.exists(old.spawn.command)).toBe(true);
+      for (const file of foreign) expect(yield* fs.readFileString(file)).toBe("foreign");
+    }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("Unexpected network"))));
+  },
+);
+
+// Mirrors Qwen Code's npm launcher (`cli-entry.js`, 0.30.6): a pin counts only when it names
+// the launcher's own real path, and otherwise a self-update record for that path wins.
+const qwenNpmLauncher = `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
+const entry = fs.realpathSync(fileURLToPath(import.meta.url));
+let pin;
+try { pin = JSON.parse(process.env.QWEN_CODE_MANAGED_NPM_PIN ?? ""); } catch {}
+const pinned = pin?.bootstrap === entry && typeof pin.updateRoot === "string" &&
+  path.resolve(pin.updateRoot) === pin.updateRoot && pin.version === null;
+const root = pinned ? pin.updateRoot : path.join(process.env.HOME, ".qwen", "updates", "npm");
+const record = path.join(root, createHash("sha256").update(entry).digest("hex").slice(0, 16), "active.json");
+const redirected = !pinned && fs.existsSync(record);
+fs.appendFileSync(process.env.START_LOG, JSON.stringify({ entry, pinned, redirected }) + "\\n");
+if (redirected) process.exit(3);
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } }) + "\\n");
+});
+`;
+
+const qwenRegistryAgent = (release: string): AcpRegistrySupport.AcpRegistryAgent => ({
+  id: "qwen-code",
+  name: "Qwen Code",
+  version: release,
+  description: "ACP Registry test agent",
+  repository: "https://github.com/QwenLM/qwen-code",
+  distribution: { npx: { package: `@qwen-code/qwen-code@${release}`, args: ["--acp"] } },
+});
+
+const qwenPin = (spawn: { readonly env?: NodeJS.ProcessEnv | undefined }) =>
+  spawn.env?.QWEN_CODE_MANAGED_NPM_PIN;
+
+/** Records Qwen's own updater writes after installing a newer build for `entry`. */
+const recordQwenSelfUpdate = Effect.fn("AcpRegistrySupport.test.recordQwenSelfUpdate")(function* (
+  home: string,
+  entry: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const crypto = yield* Crypto.Crypto;
+  const hash = Hex.encode(yield* crypto.digest("SHA-256", new TextEncoder().encode(entry)));
+  const launcherRoot = `${home}/.qwen/updates/npm/${hash.slice(0, 16)}`;
+  yield* fs.makeDirectory(launcherRoot, { recursive: true });
+  yield* fs.writeFileString(`${launcherRoot}/active.json`, JSON.stringify({ version: "9.9.9" }));
+});
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "starts and later launches the verified Qwen release instead of Qwen's own self-update",
+  () => {
+    let version = "1.0.0";
+    const integrity = "sha512-" + "A".repeat(86) + "==";
+    const proof = { publisher: "qwen", repo: "QwenLM/qwen-code", provenance: true, integrity };
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "acp-qwen-pin-" }),
+      );
+      const bin = `${root}/fake-npm/bin`;
+      yield* fs.makeDirectory(bin, { recursive: true });
+      yield* fs.writeFileString(`${bin}/npm`, pairedFakeNpm(integrity, qwenNpmLauncher));
+      yield* fs.chmod(`${bin}/npm`, 0o755);
+      yield* fs.symlink(process.execPath, `${bin}/node`);
+      const env = {
+        HOME: root,
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        START_LOG: `${root}/starts`,
+        // A pin another Qwen left in the environment never reaches the managed release.
+        QWEN_CODE_MANAGED_NPM_PIN: "inherited",
+      };
+      const starts = () =>
+        fs.readFileString(env.START_LOG).pipe(
+          Effect.map((text) =>
+            text
+              .trim()
+              .split("\n")
+              .map((line) => JSON.parse(line)),
+          ),
+        );
+      const entry = (release: string) =>
+        `${root}/tools/qwen-code/${release}/npm/lib/node_modules/@qwen-code/qwen-code/cli.js`;
+      const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: root,
+        toolsDir: `${root}/tools`,
+        registryUrl,
+        npmTrustScript: `process.stdout.write(${JSON.stringify(JSON.stringify(proof))})`,
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, env),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                new Response(makeRegistry(qwenRegistryAgent(version))),
+              ),
+            ),
+          ),
+        ),
+      );
+      const config = settings({ enabled: true, agentId: "qwen-code" });
+      yield* catalog.prepare({ agentId: "qwen-code" });
+      // Qwen's background updater has already recorded a newer build for both releases.
+      for (const release of ["1.0.0", "1.0.1"]) yield* recordQwenSelfUpdate(root, entry(release));
+
+      const installed = yield* catalog.resolve(config, root, env);
+      const pin = JSON.parse(qwenPin(installed.spawn) ?? "null");
+      expect(pin).toEqual({ bootstrap: entry("1.0.0"), version: null, updateRoot: pin.updateRoot });
+      expect(path.isAbsolute(pin.updateRoot)).toBe(true);
+      expect(pin.updateRoot.startsWith(`${root}/.qwen/`)).toBe(false);
+
+      // The update's ACP handshake runs the release it just verified.
+      version = "1.0.1";
+      yield* (yield* catalog.maintenance(config, env)).update!.run!;
+      expect(yield* starts()).toEqual([{ entry: entry("1.0.1"), pinned: true, redirected: false }]);
+
+      // So does the next chat launch.
+      const updated = yield* catalog.resolve(config, root, env);
+      expect(updated.agent?.version).toBe("1.0.1");
+      expect(JSON.parse(qwenPin(updated.spawn) ?? "null")).toEqual({
+        ...pin,
+        bootstrap: entry("1.0.1"),
+      });
+      yield* Effect.gen(function* () {
+        const runtime = yield* AcpSessionRuntime.make({
+          spawn: { ...updated.spawn, cwd: root },
+          cwd: root,
+          clientInfo: { name: "t3-code-test", version: "0.0.0" },
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+          },
+        });
+        yield* runtime.initialize();
+      }).pipe(Effect.scoped);
+      expect((yield* starts()).at(-1)).toEqual({
+        entry: entry("1.0.1"),
+        pinned: true,
+        redirected: false,
+      });
+
+      // A custom command, even one naming the same file, and a local command stay untouched.
+      for (const other of [
+        settings({ enabled: true, agentId: "qwen-code", commandPath: updated.spawn.command }),
+        settings({ source: "local", enabled: true, commandPath: updated.spawn.command }),
+      ])
+        expect(qwenPin((yield* catalog.resolve(other, root, env)).spawn)).toBe("inherited");
+    }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("Unexpected network"))));
+  },
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "pins only the Qwen launcher an enrolled Remote installs and updates itself",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "acp-qwen-remote-" }),
+      );
+      // `InstalledHarness.ts` identifies this exact command as Remote's managed Qwen.
+      const managed = `${home}/.local/share/rtx-pro-apps/sshcode/providers/node_modules/.bin/qwen`;
+      const packageRoot = `${home}/.local/share/rtx-pro-apps/sshcode/providers/node_modules/@qwen-code/qwen-code`;
+      yield* fs.makeDirectory(packageRoot, { recursive: true });
+      yield* fs.makeDirectory(
+        `${home}/.local/share/rtx-pro-apps/sshcode/providers/node_modules/.bin`,
+      );
+      yield* fs.writeFileString(`${packageRoot}/cli.js`, qwenNpmLauncher);
+      yield* fs.chmod(`${packageRoot}/cli.js`, 0o755);
+      yield* fs.symlink("../@qwen-code/qwen-code/cli.js", managed);
+      yield* fs.makeDirectory(`${home}/bin`);
+      yield* fs.symlink(`${packageRoot}/cli.js`, `${home}/bin/qwen`);
+      const remoteState = `${home}/.local/share/rtx-pro-apps/sshcode/data/userdata`;
+      const host = yield* ProviderHost.ProviderHost;
+      const resolveWith = (
+        commandPath: string,
+        environment: NodeJS.ProcessEnv,
+        stateDir: string,
+        source: "registry" | "local" = "registry",
+        agentId = "qwen-code",
+        start = false,
+      ) =>
+        AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir: `${home}/cache`,
+          toolsDir: `${home}/tools`,
+          registryUrl,
+        }).pipe(
+          Effect.flatMap((catalog) =>
+            catalog.resolve(
+              settings({
+                enabled: true,
+                source,
+                agentId,
+                commandPath,
+                commandArgs: ["--acp", "--experimental-skills"],
+              }),
+              home,
+              {
+                HOME: home,
+                PATH: `${home}/bin:${process.env.PATH ?? ""}`,
+                START_LOG: `${home}/starts`,
+              },
+            ),
+          ),
+          Effect.tap((resolved) =>
+            start
+              ? Effect.gen(function* () {
+                  const runtime = yield* AcpSessionRuntime.make({
+                    spawn: { ...resolved.spawn, cwd: home },
+                    cwd: home,
+                    clientInfo: { name: "t3-code-test", version: "0.0.0" },
+                    clientCapabilities: {
+                      fs: { readTextFile: false, writeTextFile: false },
+                      terminal: false,
+                    },
+                  });
+                  yield* runtime.initialize();
+                }).pipe(Effect.scoped)
+              : Effect.void,
+          ),
+          Effect.map((resolved) => qwenPin(resolved.spawn)),
+          Effect.provideService(HostProcess.Environment, environment),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            paths: { ...host.paths, stateDir },
+          }),
+        );
+      const remote = { T3CODE_REMOTE_MACHINE: "1" };
+      const expected = JSON.stringify({
+        bootstrap: `${packageRoot}/cli.js`,
+        version: null,
+        updateRoot: `${remoteState}/qwen-code-updates`,
+      });
+      expect(yield* resolveWith(managed, remote, remoteState)).toBe(expected);
+      // Paired Remote sessions (MacLogins) configure the same command as a local source.
+      expect(yield* resolveWith(managed, remote, remoteState, "local")).toBe(expected);
+      for (const [command, agentId] of [
+        [`${home}/bin/qwen`, "qwen-code"],
+        ["qwen", "qwen-code"],
+        [managed, "devin"],
+        [managed, ""],
+      ] as const)
+        expect(yield* resolveWith(command, remote, remoteState, "local", agentId)).toBeUndefined();
+      expect(yield* resolveWith(managed, {}, remoteState, "local")).toBeUndefined();
+      // The paired session itself, launched with a self-update record for its entry.
+      yield* recordQwenSelfUpdate(home, `${packageRoot}/cli.js`);
+      const paired = yield* resolveWith(managed, remote, remoteState, "local", "qwen-code", true);
+      expect(yield* fs.readFileString(`${home}/starts`)).toBe(
+        JSON.stringify({ entry: `${packageRoot}/cli.js`, pinned: true, redirected: false }) + "\n",
+      );
+      expect(paired).toBe(expected);
+      // Another command for the same build, another machine, or a QA sandbox is not Remote's.
+      expect(yield* resolveWith(`${home}/bin/qwen`, remote, remoteState)).toBeUndefined();
+      expect(yield* resolveWith(managed, {}, remoteState)).toBeUndefined();
+      expect(yield* resolveWith(managed, remote, `${home}/userdata`)).toBeUndefined();
+      expect(
+        yield* resolveWith(managed, { ...remote, T3CODE_QA_SANDBOX: "1" }, remoteState),
+      ).toBeUndefined();
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerResolver((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(makeRegistry(qwenRegistryAgent("1.0.0"))),
+            ),
+          ),
+        ),
+      ),
+    ),
 );
 
 it.effect(

@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CommandId,
   EnvironmentId,
   EventId,
@@ -23,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
+import { AttachmentClaimError } from "./AttachmentClaims.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -86,7 +88,9 @@ function makeLayer(
     Layer.provide(settingsLayer),
   );
   const mcpServiceLayer = OrchestratorMcpService.layer.pipe(
-    Layer.provide(Layer.mock(LocalFiles.LocalFileAttachments)({})),
+    Layer.provide(
+      Layer.mock(LocalFiles.LocalFileAttachments)({ storeQuestionImages: fakeQuestionImages }),
+    ),
     Layer.provide(
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
         namedProjectsRoot: "/unused",
@@ -116,6 +120,31 @@ function makeLayer(
 
 const askOption = (label: string) => ({ label });
 
+/** Each ask's workspace, and whether its pictures were confined to it. */
+const pictureConfinements: Array<readonly [string | null, boolean]> = [];
+
+/** Stands in for the copy into the attachment store; relative paths fail as the real one does. */
+const fakeQuestionImages: LocalFiles.LocalFileAttachments["Service"]["storeQuestionImages"] = (
+  input,
+) => {
+  pictureConfinements.push([input.workspaceRoot, input.shared]);
+  const relative = input.paths.find((path) => !path.startsWith("/"));
+  if (relative !== undefined)
+    return Effect.fail(
+      new AttachmentClaimError({ message: `Image ${relative}: use an absolute path.` }),
+    );
+  return Effect.succeed(
+    input.paths.map((path) => {
+      const name = path.slice(path.lastIndexOf("/") + 1);
+      return {
+        attachmentId: ChatAttachmentId.make(`card-${name.replace(".", "-")}`),
+        name,
+        mimeType: "image/png",
+      };
+    }),
+  );
+};
+
 const threadScope = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
   environmentId: EnvironmentId.make("environment:test"),
   requestNamespace: `session:${threadId}`,
@@ -129,7 +158,7 @@ const threadScope = (threadId: ThreadId): McpInvocationContext.McpInvocationScop
   issuedAt: 1,
 });
 
-const createThreadWithRun = (threadKey: string) =>
+const createThreadWithRun = (threadKey: string, worktreePath: string | null = null) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -144,7 +173,7 @@ const createThreadWithRun = (threadKey: string) =>
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
-      worktreePath: null,
+      worktreePath,
       createdBy: "user",
       creationSource: "web",
     });
@@ -196,6 +225,85 @@ const asyncAnswerMessages = (threadId: ThreadId) =>
     const records = yield* projections.getThreadRecords(threadId, ["messages"]);
     return records.messages.filter((message) => message.id.startsWith("async-answer:"));
   });
+
+describe("ask_user pictures", () => {
+  it.effect("put each picture on its question or option and keep the picked one in history", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const { threadId } = yield* createThreadWithRun("pictures", "/work/pictures");
+      const asked = yield* askViaMcp(threadId, "pictures", [
+        {
+          question: "Which looks better?",
+          image: "/shots/current.png",
+          options: [
+            { label: "A", image: "/shots/a.png" },
+            { label: "B", image: "/shots/b.png" },
+            { label: "Neither" },
+          ],
+        },
+      ]);
+      const card = (yield* pendingUserInputs(threadId))[0]?.item;
+      assert.equal(card?.type, "user_input_request");
+      if (card?.type !== "user_input_request") return;
+      const question = card.questions[0]!;
+      assert.equal(question.image?.name, "current.png");
+      assert.deepEqual(
+        question.options.map((option) => option.image?.name),
+        ["a.png", "b.png", undefined],
+      );
+
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("respond:pictures"),
+        threadId,
+        requestId: asked.requestId,
+        answers: { q1: "B" },
+      });
+      const answered = (yield* projections.getThreadRecords(threadId, [
+        "turnItems",
+      ])).turnItems.find(
+        (item) => item.type === "user_input_request" && item.requestId === asked.requestId,
+      );
+      assert.deepEqual(
+        answered?.type === "user_input_request"
+          ? answered.questionAnswer?.pickedImagesByQuestionId
+          : undefined,
+        { q1: [question.options[1]!.image!] },
+      );
+    }).pipe(Effect.provide(makeLayer())),
+  );
+
+  it.effect("does not confine an unshared chat's pictures to its workspace", () =>
+    Effect.gen(function* () {
+      const picture = [{ question: "Which looks better?", image: "/shots/a.png" }];
+      const own = yield* createThreadWithRun("own-pictures", "/work/own");
+      pictureConfinements.length = 0;
+      yield* askViaMcp(own.threadId, "own", picture);
+      assert.deepEqual(pictureConfinements, [["/work/own", false]]);
+    }).pipe(Effect.provide(makeLayer())),
+  );
+
+  it.effect("refuse the whole card when one picture is bad", () =>
+    Effect.gen(function* () {
+      const { threadId } = yield* createThreadWithRun("bad-picture", "/work/bad-picture");
+      const exit = yield* Effect.exit(
+        askViaMcp(threadId, "bad-picture", [
+          {
+            question: "Which looks better?",
+            options: [
+              { label: "A", image: "/shots/a.png" },
+              { label: "B", image: "shots/b.png" },
+            ],
+          },
+        ]),
+      );
+      assert.isTrue(Exit.isFailure(exit));
+      assert.include(String(Exit.isFailure(exit) ? exit.cause : ""), "shots/b.png");
+      assert.equal((yield* pendingUserInputs(threadId)).length, 0);
+    }).pipe(Effect.provide(makeLayer())),
+  );
+});
 
 describe("server-stepped conditional ask_user", () => {
   it.effect("keeps a call without when on the exact old path through real askUser", () =>

@@ -11,13 +11,14 @@ import {
   BotIcon,
   ChevronDownIcon,
   ChevronRightIcon,
-  BinocularsIcon,
   GlobeIcon,
   ImageIcon,
   ZapIcon,
 } from "lucide-react";
+import { TEAM_RING_MAX, teamRingSlots } from "@t3tools/client-runtime/state/subagent-display";
 import { UltrafastIcon } from "../Icons";
 import { cn } from "~/lib/utils";
+import { modelIconSource } from "@t3tools/client-runtime/model-makers";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -75,16 +76,111 @@ export function plainDetail(text: string): string {
     .trim();
 }
 
-/** Round provider tile with the agents panel's status dot; rings let a header stack overlap. */
+interface SubagentIdentity {
+  readonly model?: string | null | undefined;
+  readonly driver?: ProviderDriverKind | undefined;
+  readonly provider?: ServerProvider | undefined;
+}
+
+function SubagentIcon({
+  model,
+  driver,
+  provider,
+  className,
+}: SubagentIdentity & { className: string }) {
+  return driver ? (
+    <ProviderInstanceIcon
+      model={modelIconSource(model, provider)}
+      driverKind={driver}
+      displayName={provider?.displayName ?? driver}
+      acpRegistryIconUrl={provider?.iconUrl}
+      className="z-auto"
+      iconClassName={className}
+    />
+  ) : (
+    <BotIcon className={cn(className, "text-muted-foreground")} />
+  );
+}
+
+export interface TeamRingMember extends SubagentIdentity {
+  readonly key: string;
+  /** Finished, failed or stopped: its logo steps back. */
+  readonly settled: boolean;
+}
+
+/**
+ * A group of subagents as a ring of their models' logos. The ring turns slowly while any of
+ * them works and stands still once they all settle; a settled member's logo fades back.
+ */
+export function SubagentTeamRing(props: {
+  readonly members: ReadonlyArray<TeamRingMember>;
+  readonly working: boolean;
+  readonly needsYou: boolean;
+  readonly className?: string;
+}) {
+  const shown = props.members.slice(0, TEAM_RING_MAX);
+  const slots = teamRingSlots(shown.length);
+  return (
+    <span
+      aria-hidden
+      data-subagent-team-ring
+      data-working={props.working || undefined}
+      className={cn(
+        "relative inline-flex size-8 shrink-0 rounded-full border border-border/70 bg-muted ring-2 ring-background",
+        props.className,
+      )}
+    >
+      <span
+        className={cn(
+          "absolute inset-0 rounded-full",
+          props.working && "motion-safe:animate-team-orbit",
+        )}
+      >
+        {shown.map((member, index) => (
+          <span
+            key={member.key}
+            className={cn(
+              "absolute flex size-3.5 -translate-x-1/2 -translate-y-1/2 items-center justify-center transition-opacity duration-300 ease-out motion-reduce:transition-none",
+              member.settled && "opacity-40 grayscale",
+            )}
+            style={{ left: `${slots[index]!.left}%`, top: `${slots[index]!.top}%` }}
+          >
+            <span
+              className={cn(
+                "flex items-center justify-center",
+                props.working && "motion-safe:animate-team-orbit-upright",
+              )}
+            >
+              <SubagentIcon
+                model={member.model}
+                driver={member.driver}
+                provider={member.provider}
+                className="size-2.5"
+              />
+            </span>
+          </span>
+        ))}
+      </span>
+      {props.needsYou || props.working ? (
+        <span
+          className={cn(
+            "absolute -right-px -bottom-px size-2 rounded-full ring-2 ring-background",
+            props.needsYou ? "bg-warning" : "bg-info motion-safe:animate-status-pulse",
+          )}
+        />
+      ) : null}
+    </span>
+  );
+}
+
 export function SubagentAvatar({
+  model,
   driver,
   provider,
   status,
   speed,
   className,
-}: {
-  driver?: ProviderDriverKind | undefined;
-  provider?: ServerProvider | undefined;
+}: SubagentIdentity & {
   /** Omitted inside an overlapped stack, where a covered dot would only add noise. */
   status?: OrchestrationV2TurnItem["status"] | undefined;
   /** Started at Fast or Ultrafast: the composer's own speed mark sits on the corner. */
@@ -99,17 +195,7 @@ export function SubagentAvatar({
         className,
       )}
     >
-      {driver ? (
-        <ProviderInstanceIcon
-          driverKind={driver}
-          displayName={provider?.displayName ?? driver}
-          acpRegistryIconUrl={provider?.iconUrl}
-          className="z-auto"
-          iconClassName="size-3.5"
-        />
-      ) : (
-        <BotIcon className="size-3.5 text-muted-foreground" />
-      )}
+      <SubagentIcon model={model} driver={driver} provider={provider} className="size-3.5" />
       {status ? (
         <span
           className={cn(
@@ -175,29 +261,29 @@ function SubagentInlinePanel(props: {
 }
 
 /** The same transcript card for delegated work and independent created chats. */
-export function SubagentCard(props: {
-  readonly title: string;
-  readonly status: OrchestrationV2TurnItem["status"] | null;
-  readonly statusLabel: string;
-  readonly detail: string | null;
-  readonly preview?: string | null;
-  readonly driver?: ProviderDriverKind | undefined;
-  readonly provider: ServerProvider | undefined;
-  readonly modelLabel: string;
-  readonly speed?: SubagentSpeed | null | undefined;
-  readonly elapsed: ReactNode;
-  readonly threadId: ThreadId | null;
-  readonly onOpenThread: (threadId: ThreadId) => void;
-  readonly itemType: "subagent" | "thread_created";
-  /** Token use High: the subagent's bar, time left and latest update. */
-  readonly liveProgress?: OrchestrationV2LiveProgress | undefined;
-  /**
-   * A harness's own subagent has no chat to open, so the card opens in place instead and shows
-   * the task it was given and what it has said so far (or its result once done).
-   */
-  readonly inline?: SubagentInlineDetails | undefined;
-  readonly children?: ReactNode;
-}) {
+export function SubagentCard(
+  props: SubagentIdentity & {
+    readonly title: string;
+    readonly status: OrchestrationV2TurnItem["status"] | null;
+    readonly statusLabel: string;
+    readonly detail: string | null;
+    readonly preview?: string | null;
+    readonly modelLabel: string;
+    readonly speed?: SubagentSpeed | null | undefined;
+    readonly elapsed: ReactNode;
+    readonly threadId: ThreadId | null;
+    readonly onOpenThread: (threadId: ThreadId) => void;
+    readonly itemType: "subagent" | "thread_created";
+    /** Token use High: the subagent's bar, time left and latest update. */
+    readonly liveProgress?: OrchestrationV2LiveProgress | undefined;
+    /**
+     * A harness's own subagent has no chat to open, so the card opens in place instead and shows
+     * the task it was given and what it has said so far (or its result once done).
+     */
+    readonly inline?: SubagentInlineDetails | undefined;
+    readonly children?: ReactNode;
+  },
+) {
   const [open, setOpen] = useState(false);
   const failed = props.status === "failed";
   const statusTextClass = props.status
@@ -208,6 +294,7 @@ export function SubagentCard(props: {
   const content = (
     <>
       <SubagentAvatar
+        model={props.model}
         driver={props.driver}
         provider={props.provider}
         status={props.status ?? undefined}
@@ -361,16 +448,18 @@ export const IMAGE_GENERATOR_NATIVE_TYPE = "image-generator";
  * tries as small thumbnails. The header opens the subagent's chat; the images
  * stay outside that button so each can be opened and saved on its own.
  */
-export function ImageGenerationCard(props: {
-  readonly title: string;
-  readonly status: OrchestrationV2TurnItem["status"];
-  readonly imageCount: number;
-  readonly elapsed: ReactNode;
-  readonly threadId: ThreadId | null;
-  readonly onOpenThread: (threadId: ThreadId) => void;
-  /** Renders the final image large and earlier tries small; null while there are none. */
-  readonly images: ReactNode;
-}) {
+export function ImageGenerationCard(
+  props: SubagentIdentity & {
+    readonly title: string;
+    readonly status: OrchestrationV2TurnItem["status"];
+    readonly imageCount: number;
+    readonly elapsed: ReactNode;
+    readonly threadId: ThreadId | null;
+    readonly onOpenThread: (threadId: ThreadId) => void;
+    /** Renders the final image large and earlier tries small; null while there are none. */
+    readonly images: ReactNode;
+  },
+) {
   const working =
     props.status === "pending" || props.status === "running" || props.status === "waiting";
   const visual =
@@ -390,19 +479,13 @@ export function ImageGenerationCard(props: {
     props.imageCount > 1 ? `${props.imageCount} tries · last one kept` : "Image generation";
   const header = (
     <>
-      <span
-        aria-hidden
-        className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-border/70 bg-muted ring-2 ring-background"
-      >
-        <ImageIcon className="size-3.5 text-muted-foreground" />
-        <span
-          className={cn(
-            "absolute -right-px -bottom-px size-2 rounded-full ring-2 ring-background transition-colors duration-160 ease-motion motion-reduce:transition-none",
-            visual.dotClass,
-            working && "motion-safe:animate-status-pulse",
-          )}
-        />
-      </span>
+      <SubagentAvatar
+        model={props.model}
+        driver={props.driver}
+        provider={props.provider}
+        className="size-7"
+        status={props.imageCount > 0 && !working ? "completed" : props.status}
+      />
       <span className="min-w-0 flex-1 space-y-0.5">
         <span className="flex items-baseline gap-2">
           <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground">
@@ -488,24 +571,26 @@ const RESEARCH_SITE_CHIPS = 4;
  * answer is visible without opening the subagent. The header opens its chat; each
  * site chip opens its page.
  */
-export function ResearchCard(props: {
-  readonly title: string;
-  readonly status: OrchestrationV2TurnItem["status"];
-  /** "Researching…", a wait label, or the settled status. */
-  readonly statusLabel: string;
-  readonly modelLabel: string;
-  readonly elapsed: ReactNode;
-  readonly threadId: ThreadId | null;
-  readonly onOpenThread: (threadId: ThreadId) => void;
-  readonly progress: string | null;
-  readonly preview: string | null;
-  readonly failure: string | null;
-  readonly sources: {
-    readonly sites: ReadonlyArray<{ readonly url: string; readonly site: string }>;
-    readonly pages: number;
-  };
-  readonly onOpenSource: (url: string, event: MouseEvent<HTMLAnchorElement>) => void;
-}) {
+export function ResearchCard(
+  props: SubagentIdentity & {
+    readonly title: string;
+    readonly status: OrchestrationV2TurnItem["status"];
+    /** "Researching…", a wait label, or the settled status. */
+    readonly statusLabel: string;
+    readonly modelLabel: string;
+    readonly elapsed: ReactNode;
+    readonly threadId: ThreadId | null;
+    readonly onOpenThread: (threadId: ThreadId) => void;
+    readonly progress: string | null;
+    readonly preview: string | null;
+    readonly failure: string | null;
+    readonly sources: {
+      readonly sites: ReadonlyArray<{ readonly url: string; readonly site: string }>;
+      readonly pages: number;
+    };
+    readonly onOpenSource: (url: string, event: MouseEvent<HTMLAnchorElement>) => void;
+  },
+) {
   const working =
     props.status === "pending" || props.status === "running" || props.status === "waiting";
   const visual = subagentStatusVisual(props.status);
@@ -516,19 +601,13 @@ export function ResearchCard(props: {
   const detail = [props.modelLabel || null, pages].filter(Boolean).join(" · ");
   const header = (
     <>
-      <span
-        aria-hidden
-        className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-border/70 bg-muted ring-2 ring-background"
-      >
-        <BinocularsIcon className="size-3.5 text-muted-foreground" />
-        <span
-          className={cn(
-            "absolute -right-px -bottom-px size-2 rounded-full ring-2 ring-background transition-colors duration-160 ease-motion motion-reduce:transition-none",
-            visual.dotClass,
-            working && "motion-safe:animate-status-pulse",
-          )}
-        />
-      </span>
+      <SubagentAvatar
+        model={props.model}
+        driver={props.driver}
+        provider={props.provider}
+        className="size-7"
+        status={props.status}
+      />
       <span className="min-w-0 flex-1 space-y-0.5">
         <span className="flex items-baseline gap-2">
           <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground">

@@ -46,7 +46,6 @@ import {
   isStreamingTurnItemTextUpdate,
   timelineEntryIsPersistentResourceCard,
   workEntryDisplayIndicatesToolFailure,
-  workEntryIndicatesToolSuccess,
   workEntryIndicatesToolNeutralStatus,
   workLogEntryIsToolLike,
   type TimelineEntry,
@@ -98,9 +97,60 @@ import {
 } from "@t3tools/client-runtime/t3ToolSummary";
 import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 import type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
+import { indexTimelineRuns } from "@t3tools/client-runtime/work-log/restart-notice";
 
 export type TimelineMessageRun = HandoffTimelineRun &
-  Partial<Pick<OrchestrationV2Run, "status" | "startedAt" | "completedAt">>;
+  Partial<
+    Pick<
+      OrchestrationV2Run,
+      "userMessageId" | "status" | "startedAt" | "completedAt" | "restartContinuationOfRunId"
+    >
+  >;
+
+/** Streaming runs contain much more than the timeline reads. Compare just
+ * these fields without allocating a signature for every historical turn. */
+export function stableTimelineRuns(
+  previous: readonly TimelineMessageRun[],
+  runs: readonly TimelineMessageRun[],
+): readonly TimelineMessageRun[] {
+  if (
+    previous.length === runs.length &&
+    runs.every((run, index) => {
+      const old = previous[index]!;
+      return (
+        old.id === run.id &&
+        old.userMessageId === run.userMessageId &&
+        old.status === run.status &&
+        old.restartContinuationOfRunId === run.restartContinuationOfRunId &&
+        old.ordinal === run.ordinal &&
+        old.providerInstanceId === run.providerInstanceId &&
+        old.modelSelection.instanceId === run.modelSelection.instanceId &&
+        old.modelSelection.model === run.modelSelection.model &&
+        Equal.equals(old.startedAt, run.startedAt) &&
+        Equal.equals(old.completedAt, run.completedAt)
+      );
+    })
+  )
+    return previous;
+  return runs.map((run) => ({
+    id: run.id,
+    ...(run.userMessageId === undefined ? {} : { userMessageId: run.userMessageId }),
+    ...(run.status === undefined ? {} : { status: run.status }),
+    ...(run.restartContinuationOfRunId === undefined
+      ? {}
+      : { restartContinuationOfRunId: run.restartContinuationOfRunId }),
+    ordinal: run.ordinal,
+    providerInstanceId: run.providerInstanceId,
+    modelSelection: run.modelSelection,
+    ...(run.startedAt === undefined ? {} : { startedAt: run.startedAt }),
+    ...(run.completedAt === undefined ? {} : { completedAt: run.completedAt }),
+  }));
+}
+
+type TimelineRunTiming = Pick<
+  TimelineMessageRun,
+  "id" | "status" | "startedAt" | "completedAt" | "restartContinuationOfRunId"
+>;
 
 /** Only settled, known timings describe a turn's duration. */
 export function completedTimelineRunDuration(
@@ -477,29 +527,46 @@ export function resolveTimelineMinimapIndexFromPointer(input: {
 export function resolveTimelineMinimapCurrentIndex(input: {
   readonly scrollTop: number;
   readonly scrollBottom: number;
-  readonly itemBounds: ReadonlyArray<{
-    readonly top: number | null;
-    readonly height: number | null;
-  }>;
+  readonly itemCount: number;
+  readonly topAt: (index: number) => number | null;
+  readonly heightAt: (index: number) => number | null;
 }): number | null {
-  let precedingIndex: number | null = null;
-
-  for (const [index, item] of input.itemBounds.entries()) {
-    if (item.top === null) {
-      continue;
-    }
-    const inView =
-      item.top < input.scrollBottom && item.top + Math.max(1, item.height ?? 1) > input.scrollTop;
-    if (inView) {
-      // The first visible marker is the turn at the reader's current position.
-      return index;
-    }
-    if (item.top <= input.scrollTop) {
-      precedingIndex = index;
+  // Prompt rows are disjoint and in timeline order. Only the last prompt
+  // starting above the viewport and the one after it can be first in view.
+  // Probe the list lazily — long chats can have thousands of prompts.
+  let low = 0;
+  let high = input.itemCount;
+  let preceding: number | null = null;
+  let precedingTop = 0;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    const top = input.topAt(middle);
+    // During a relayout some positions may be unknown. Search just the
+    // rest of this range in order, skipping gaps.
+    if (top === null) break;
+    if (top <= input.scrollTop) {
+      preceding = middle;
+      precedingTop = top;
+      low = middle + 1;
+    } else {
+      high = middle;
     }
   }
-
-  return precedingIndex;
+  if (
+    preceding !== null &&
+    precedingTop + Math.max(1, input.heightAt(preceding) ?? 1) > input.scrollTop
+  ) {
+    return preceding;
+  }
+  for (let i = low; i <= high && i < input.itemCount; i++) {
+    const top = input.topAt(i);
+    if (top === null) continue;
+    if (top >= input.scrollBottom) break;
+    if (top > input.scrollTop || top + Math.max(1, input.heightAt(i) ?? 1) > input.scrollTop)
+      return i;
+    preceding = i;
+  }
+  return preceding;
 }
 
 /**
@@ -1223,7 +1290,7 @@ function deriveTurnFolds(input: {
   timelineEntries: ReadonlyArray<TimelineEntry>;
   terminalAssistantMessageIds: ReadonlySet<string>;
   latestRun: TimelineLatestRun | null;
-  runs?: ReadonlyArray<Pick<TimelineMessageRun, "id" | "status" | "startedAt" | "completedAt">>;
+  runs?: ReadonlyArray<TimelineRunTiming>;
   unfoldedRunIds: ReadonlySet<RunId>;
   /** Keeps the latest runless response open; V2 work must not reopen imported turns. */
   runlessWorkActive: boolean;
@@ -1323,10 +1390,7 @@ function deriveTurnFolds(input: {
     }
   }
 
-  const runsById =
-    input.runs && input.runs.length > 0
-      ? new Map(input.runs.map((run) => [run.id, run] as const))
-      : null;
+  const { runsById, stoppedLabel } = indexTimelineRuns(input.runs);
   const foldsByAnchorEntryId = new Map<string, TurnFold>();
   for (const [runId, group] of groupsByRunId) {
     if (
@@ -1402,7 +1466,7 @@ function deriveTurnFolds(input: {
       continue;
     }
 
-    const run = runsById?.get(runId);
+    const run = runsById.get(runId);
     const isInterruptedTurn =
       run?.status !== undefined
         ? run.status === "interrupted" || run.status === "cancelled"
@@ -1427,9 +1491,7 @@ function deriveTurnFolds(input: {
             );
     const duration = elapsedMs !== null ? formatDuration(elapsedMs) : null;
     const workLabel = isInterruptedTurn
-      ? duration
-        ? `You stopped after ${duration}`
-        : "You stopped this response"
+      ? stoppedLabel(runId, duration)
       : elapsedMs !== null
         ? `Worked for ${formatWorkDuration(elapsedMs)}`
         : "Worked";
@@ -1730,7 +1792,7 @@ function deriveTimelineTurnFolds(
 export function deriveMessagesTimelineRows(input: {
   timelineEntries: ReadonlyArray<TimelineEntry>;
   latestRun?: TimelineLatestRun | null;
-  runs?: ReadonlyArray<Pick<TimelineMessageRun, "id" | "status" | "startedAt" | "completedAt">>;
+  runs?: ReadonlyArray<TimelineRunTiming>;
   runningRunId?: RunId | null;
   expandedRunIds?: ReadonlySet<RunId>;
   expandedAttemptIds?: ReadonlySet<RunAttemptId>;
@@ -1753,9 +1815,8 @@ export function deriveMessagesTimelineRows(input: {
 }): MessagesTimelineRow[] {
   // Repeated subagent notices are marked once the folds are known, below.
   let timelineEntries = timelineRowEntries(input.timelineEntries);
-  // A saved secret's notice repeats its card's row. It still starts the agent's next
-  // response, so it stays an entry for turn boundaries and only its row is skipped.
-  const repeatedSecretNoticeIds = secretAnswerNoticeIds(
+  // Keep turn boundaries intact even when the receipt replaces a key card.
+  const redundantSecretRows = secretAnswerNoticeIds(
     timelineEntries.flatMap((entry) =>
       entry.kind === "event"
         ? [entry.projectedItem]
@@ -1903,10 +1964,7 @@ export function deriveMessagesTimelineRows(input: {
   const latestRunningToolEntry = carriesRunningTool
     ? runningTool
     : visibleActiveToolEntries.findLast((entry) => workEntryIsActiveTurnActivity(entry.entry));
-  const latestToolKeepsActivityLive =
-    latestRunningToolEntry !== undefined ||
-    (latestVisibleToolEntry !== undefined &&
-      workEntryIndicatesToolSuccess(latestVisibleToolEntry.entry));
+  const latestToolKeepsActivityLive = latestRunningToolEntry !== undefined;
   const latestToolFailed =
     runningTool === undefined &&
     latestRunningToolEntry === undefined &&
@@ -2017,7 +2075,7 @@ export function deriveMessagesTimelineRows(input: {
       continue;
     }
 
-    if (activeWorkEntryIds.has(timelineEntry.id) || repeatedSecretNoticeIds.has(timelineEntry.id)) {
+    if (activeWorkEntryIds.has(timelineEntry.id) || redundantSecretRows.has(timelineEntry.id)) {
       continue;
     }
 

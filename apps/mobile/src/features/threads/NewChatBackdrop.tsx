@@ -24,8 +24,6 @@ const HorizonImage = Animated.createAnimatedComponent(Image);
 // device pixels at 1x, 2x and 3x, and the image is never scaled, so hairlines stay crisp.
 const WIDTH = 440;
 const HEIGHT = 400;
-// The arc's crown sits 280pt below the image's top edge.
-const CROWN = 280;
 // The new chat's smoke: 4pt mosaic tiles, anchored to the lower right, large enough for any phone.
 const SMOKE_WIDTH = 440;
 const SMOKE_HEIGHT = 960;
@@ -40,34 +38,23 @@ function Smoke({
   core,
   dark,
   sceneWidth,
-  blurred = false,
 }: {
   glow: string;
   core: string;
   dark: boolean;
   sceneWidth: number;
-  /** The smoke as UIKit's header blurs it, baked offline (React Native's blur crashes on these masks). */
-  blurred?: boolean;
 }) {
   const copies = sceneWidth > SMOKE_WIDTH ? [null, styles.mirrored] : [null];
   return copies.map((placement, copy) => (
     <View key={copy} pointerEvents="none" style={[styles.smoke, placement]}>
       <Image
-        source={
-          blurred
-            ? require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-cloud-blur.png")
-            : require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-cloud.png")
-        }
+        source={require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-cloud.png")}
         resizeMode="stretch"
         fadeDuration={0}
         style={[StyleSheet.absoluteFill, { tintColor: glow }]}
       />
       <Image
-        source={
-          blurred
-            ? require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-core-blur.png")
-            : require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-core.png")
-        }
+        source={require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-core.png")}
         resizeMode="stretch"
         fadeDuration={0}
         // On a dark screen the pale core at full strength outshines the prompt and frames
@@ -107,23 +94,14 @@ export const NewChatBackdrop = memo(function NewChatBackdrop({
   mood = "idle",
   driver,
   agentId,
-  crownY,
   bleed,
-  stripHeaderBlur,
 }: {
   docked?: boolean;
   mood?: ChatBackdropMood;
   driver?: string | null;
   agentId?: string | null;
-  /** Where the arc's crown sits in the scene: just above the measured composer. */
-  crownY?: number;
   /** The smoke runs to the screen's edge; the arc stays centered on the column. */
   bleed?: BackdropBleed;
-  /**
-   * Height of the native header's band. UIKit blurs the smoke under the header only across
-   * the column, so the side strips blur their share of it too and the band runs edge to edge.
-   */
-  stripHeaderBlur?: number;
 }) {
   const inheritedDriver = use(HarnessMascotDriver);
   const inheritedAgent = use(HarnessMascotAgentId);
@@ -136,11 +114,6 @@ export const NewChatBackdrop = memo(function NewChatBackdrop({
   const [scene, setScene] = useState<{ width: number; height: number } | null>(null);
   const glowTint = useTint(palette.glow);
   const rimTint = useTint(dark ? palette.rimDark : palette.rimLight);
-  const placement = docked
-    ? styles.docked
-    : crownY === undefined
-      ? styles.hero
-      : { top: crownY - CROWN };
   const reducedMotion = useReducedMotion();
   const turn = docked ? mood : "idle";
   // One slow pulse drives whichever part is alive: the working glow or the single rise of
@@ -212,46 +185,12 @@ export const NewChatBackdrop = memo(function NewChatBackdrop({
       }}
     >
       {docked ? null : (
-        <>
-          <Smoke
-            glow={palette.glow}
-            core={dark ? palette.rimDark : palette.rimLight}
-            dark={dark}
-            sceneWidth={scene?.width ?? 0}
-          />
-          {scene && stripHeaderBlur
-            ? (["left", "right"] as const).map((side) => {
-                const strip = bleed?.[side] ?? 0;
-                if (strip <= 0) return null;
-                return (
-                  <View
-                    key={side}
-                    // The screen's color hides the sharp smoke; the blurred copy goes over it.
-                    className="bg-sheet"
-                    style={[styles.stripBand, { [side]: 0, width: strip, height: stripHeaderBlur }]}
-                  >
-                    <View
-                      style={{
-                        position: "absolute",
-                        top: 0,
-                        left: side === "left" ? 0 : strip - scene.width,
-                        width: scene.width,
-                        height: scene.height,
-                      }}
-                    >
-                      <Smoke
-                        glow={palette.glow}
-                        core={dark ? palette.rimDark : palette.rimLight}
-                        dark={dark}
-                        sceneWidth={scene.width}
-                        blurred
-                      />
-                    </View>
-                  </View>
-                );
-              })
-            : null}
-        </>
+        <Smoke
+          glow={palette.glow}
+          core={dark ? palette.rimDark : palette.rimLight}
+          dark={dark}
+          sceneWidth={scene?.width ?? 0}
+        />
       )}
       {docked ? (
         <View
@@ -261,13 +200,13 @@ export const NewChatBackdrop = memo(function NewChatBackdrop({
             source={require("@t3tools/client-runtime/assets/new-chat-horizon-mobile-glow.png")}
             resizeMode="stretch"
             fadeDuration={0}
-            style={[styles.image, placement, glowStyle]}
+            style={[styles.image, styles.docked, glowStyle]}
           />
           <HorizonImage
             source={require("@t3tools/client-runtime/assets/new-chat-horizon-mobile-rim.png")}
             resizeMode="stretch"
             fadeDuration={0}
-            style={[styles.image, placement, rimStyle]}
+            style={[styles.image, styles.docked, rimStyle]}
           />
         </View>
       ) : null}
@@ -292,10 +231,7 @@ const styles = StyleSheet.create({
     height: SMOKE_HEIGHT,
   },
   strip: { position: "absolute" },
-  stripBand: { position: "absolute", top: 0, overflow: "hidden" },
   mirrored: { right: SMOKE_WIDTH, transform: [{ scaleX: -1 }] },
-  // Before the composer is measured (and on Android): about where it rests.
-  hero: { top: "50%", marginTop: -CROWN - 56 },
   // The crown sits just above the thread composer.
   docked: { bottom: 30 },
 });

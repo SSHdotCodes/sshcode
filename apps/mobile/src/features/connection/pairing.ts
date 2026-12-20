@@ -2,6 +2,23 @@ import { getPairingServerKeyFromUrl, readHostedPairingRequest } from "@t3tools/s
 import * as Schema from "effect/Schema";
 
 const MOBILE_PAIRING_URL_PARAM = "pairingUrl";
+const PAIRING_APP_SCHEMES = new Set([
+  "sshcode:",
+  "sshcode-dev:",
+  "sshcode-preview:",
+  "t3code:",
+  "t3code-dev:",
+  "t3code-preview:",
+]);
+
+function isSupportedPairingHttpUrl(url: URL): boolean {
+  return (
+    (url.protocol === "http:" || url.protocol === "https:") &&
+    url.hostname.length > 0 &&
+    url.username === "" &&
+    url.password === ""
+  );
+}
 
 function isIpLiteral(host: string): boolean {
   try {
@@ -41,6 +58,9 @@ export function buildPairingUrl(host: string, code: string, serverKey?: string):
 
   try {
     const url = new URL(h.includes("://") ? h : `${isIpLiteral(h) ? "http" : "https"}://${h}`);
+    if (!isSupportedPairingHttpUrl(url)) {
+      return h;
+    }
     // A query cannot redirect a code entered for the address shown in the form.
     url.search = "";
     const hash = new URLSearchParams([["token", c]]);
@@ -103,6 +123,9 @@ export function parsePairingUrl(url: string): { host: string; code: string; serv
   } catch {
     return { host: trimmed, code: "" };
   }
+  if (!isSupportedPairingHttpUrl(parsed)) {
+    return { host: trimmed, code: "" };
+  }
   const hostedPairingRequest = readHostedPairingRequest(parsed);
   if (hostedPairingRequest) {
     return {
@@ -136,7 +159,7 @@ export function extractPairingUrlFromQrPayload(payload: string): string {
 
   try {
     const url = new URL(trimmed);
-    if (url.protocol === "sshcode:" || url.protocol === "t3code:") {
+    if (PAIRING_APP_SCHEMES.has(url.protocol) && url.hostname.toLowerCase() === "pair") {
       const pairingUrl = url.searchParams.get(MOBILE_PAIRING_URL_PARAM)?.trim() ?? "";
       if (pairingUrl.length > 0) {
         return pairingUrl;

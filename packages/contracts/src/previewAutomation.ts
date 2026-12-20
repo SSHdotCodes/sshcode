@@ -74,9 +74,7 @@ export const PreviewObservationOptions = Schema.Struct({
     description:
       "compact (default) keeps text, states, control refs and off-site links; interactive keeps only controls, headings and labels, for acting; full adds every URL, static-node refs and layout metadata.",
   }),
-  maxChars: Schema.optional(
-    Schema.Int.check(Schema.isGreaterThanOrEqualTo(500)).check(Schema.isLessThanOrEqualTo(20_000)),
-  ).annotate({
+  maxChars: Schema.optional(Schema.Int).annotate({
     description: "Tree character budget, 500–20000; default 10000. Truncation is reported.",
   }),
   since: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))).annotate({

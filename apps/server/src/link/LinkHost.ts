@@ -61,8 +61,10 @@ export const LINK_HOST_INVITE_TTL_MS = 24 * 60 * 60 * 1_000;
 export const LINK_HOST_ENDED_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 export const LINK_HOST_CONTACT_THROTTLE_MS = 10 * 60 * 1_000;
 export const LINK_HOST_MAX_LIVE_SHARES = 64;
+export const LINK_HOST_MAX_ENDED = 256;
 
 const LINK_BEARER_PREFIX = "t3link_";
+const LINK_HOST_SECRET_RE = /^[\x21-\x7e]{1,512}$/;
 
 type LinkHostEndReason = ThreadLinkRemoteEndedReason | "unlinked";
 
@@ -130,21 +132,48 @@ export const normalizeLinkHostOrigin = (raw: string | null | undefined): string 
 /** Escapes special regex metacharacters. */
 const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-/** Strips the host machine's home path and local user/host names. */
+const COMMON_IDENTIFIER_WORDS = new Set([
+  "home",
+  "user",
+  "users",
+  "root",
+  "admin",
+  "local",
+  "localhost",
+  "work",
+  "code",
+  "app",
+  "dev",
+  "src",
+  "tmp",
+  "desktop",
+  "documents",
+  "downloads",
+]);
+
+/** Redactor that strips the host machine's home path, local identifiers, emails, and private LAN/tailnet hostnames. */
 export const makeLinkHostRedactor = (input: {
   readonly homeDir?: string;
   readonly identifiers: ReadonlyArray<string>;
 }): ((text: string) => string) => {
-  const home = input.homeDir?.trim() ?? "";
-  const homePattern =
-    home.length >= 2 ? new RegExp(escapeRegex(home).replace(/\\\/+$/u, ""), "gu") : undefined;
-  const terms = [...new Set(input.identifiers.map((v) => v.trim()).filter((v) => v.length >= 3))]
+  const home = input.homeDir?.trim().replace(/\/+$/u, "") ?? "";
+  const homePattern = home.length >= 2 ? new RegExp(escapeRegex(home), "giu") : undefined;
+  const terms = [
+    ...new Set(
+      input.identifiers
+        .map((v) => v.trim())
+        .filter((v) => v.length >= 3 && !COMMON_IDENTIFIER_WORDS.has(v.toLowerCase())),
+    ),
+  ]
     .sort((a, b) => b.length - a.length)
     .map((term) => new RegExp(`(?<![\\w-])${escapeRegex(term)}(?![\\w-])`, "giu"));
 
   return (text: string): string => {
     let out = text;
     if (homePattern) out = out.replace(homePattern, "~");
+    out = out
+      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/giu, "[email]")
+      .replace(/\b[a-z0-9.-]+\.(?:ts\.net|local|lan)\b/giu, "[host]");
     for (const pattern of terms) out = out.replace(pattern, "<host>");
     return out;
   };
@@ -252,7 +281,107 @@ export const makeLinkHost = (
     }>();
 
     let healthy = true;
+    let saving = false;
+    let policyStamp: string | null = null;
+    let failedStamp: string | null = null;
     let data: LinkHostState = emptyState;
+
+    const readStamp = fs
+      .stat(statePath)
+      .pipe(
+        Effect.map(
+          (info) =>
+            `${info.size}:${Option.getOrNull(info.mtime)?.getTime()}:${Option.getOrNull(info.ino)}`,
+        ),
+      );
+
+    const reconcileReloadedStateLocked = (next: LinkHostState, nextStamp: string) =>
+      Effect.gen(function* () {
+        const nextById = new Map(next.shares.map((share) => [share.id, share] as const));
+        for (const prev of data.shares) {
+          if (!prev.device) continue;
+          const curr = nextById.get(prev.id);
+          if (
+            !curr?.device ||
+            curr.device.sessionId !== prev.device.sessionId ||
+            curr.device.tokenHash !== prev.device.tokenHash ||
+            (prev.device.status === "approved" && curr.device.status !== "approved")
+          ) {
+            yield* PubSub.publish(sessionEventsPub, {
+              shareId: prev.id,
+              sessionId: prev.device.sessionId,
+              event: "invalidated" as const,
+            });
+          } else if (prev.device.status === "pending" && curr.device.status === "approved") {
+            yield* PubSub.publish(sessionEventsPub, {
+              shareId: prev.id,
+              sessionId: prev.device.sessionId,
+              event: "approved" as const,
+            });
+          }
+        }
+        data = next;
+        policyStamp = nextStamp;
+        failedStamp = null;
+        healthy = true;
+        yield* PubSub.publish(stateChangesPub, undefined);
+      });
+
+    const lockDownLocked = (stamp: string) =>
+      Effect.gen(function* () {
+        const wasHealthy = healthy;
+        healthy = false;
+        failedStamp = stamp;
+        if (wasHealthy) {
+          for (const share of data.shares) {
+            if (share.device) {
+              yield* PubSub.publish(sessionEventsPub, {
+                shareId: share.id,
+                sessionId: share.device.sessionId,
+                event: "invalidated" as const,
+              });
+            }
+          }
+          yield* PubSub.publish(stateChangesPub, undefined);
+        }
+      });
+
+    const tryReloadFromDiskLocked = (currentStamp: string) =>
+      Effect.gen(function* () {
+        const loaded = yield* fs.readFileString(statePath).pipe(
+          Effect.flatMap((raw) => decodeState(raw)),
+          Effect.result,
+        );
+        if (loaded._tag === "Success") {
+          yield* reconcileReloadedStateLocked(loaded.success, currentStamp);
+          return true;
+        }
+        yield* lockDownLocked(currentStamp);
+        return false;
+      });
+
+    const checkHealthyLocked = Effect.gen(function* () {
+      if (saving) return healthy;
+      const current = yield* readStamp.pipe(Effect.option);
+      if (!healthy) {
+        // Recover automatically once the owner restores or repairs a valid link-host.json.
+        if (Option.isNone(current)) return false;
+        if (failedStamp !== null && current.value === failedStamp) return false;
+        return yield* tryReloadFromDiskLocked(current.value);
+      }
+      if (policyStamp === null) {
+        if (Option.isNone(current)) return true;
+        return yield* tryReloadFromDiskLocked(current.value);
+      }
+      if (Option.isNone(current)) {
+        yield* lockDownLocked("missing");
+        return false;
+      }
+      if (current.value !== policyStamp) {
+        return yield* tryReloadFromDiskLocked(current.value);
+      }
+      return true;
+    });
 
     const linksOn: Effect.Effect<boolean> = Option.isSome(linkSwitch)
       ? linkSwitch.value.enabled
@@ -265,31 +394,38 @@ export const makeLinkHost = (
 
     const saveState = Effect.gen(function* () {
       if (!healthy) return;
+      saving = true;
       yield* fs.makeDirectory(options.stateDir, { recursive: true }).pipe(Effect.ignore);
       const tmp = `${statePath}.${randomBase64Url(8)}.tmp`;
       const payload = encodeState(data);
       yield* fs.writeFileString(tmp, payload, { mode: 0o600 });
       yield* fs.chmod(tmp, 0o600).pipe(Effect.ignore);
       yield* fs.rename(tmp, statePath);
+      policyStamp = yield* readStamp;
+      failedStamp = null;
     }).pipe(
-      Effect.catchCause(() =>
+      Effect.catchCause(() => lockDownLocked("save-error")),
+      Effect.ensuring(
         Effect.sync(() => {
-          healthy = false;
+          saving = false;
         }),
       ),
     );
 
-    // Load persisted state; a corrupt/unreadable file locks down fail-closed (never silently resets).
+    // Load persisted state; a corrupt/unreadable file locks down fail-closed until repaired.
     const exists = yield* fs.exists(statePath).pipe(Effect.orElseSucceed(() => false));
     if (exists) {
+      const bootStamp = yield* readStamp.pipe(Effect.orElseSucceed(() => "unreadable"));
       const loaded = yield* fs.readFileString(statePath).pipe(
         Effect.flatMap((raw) => decodeState(raw)),
         Effect.result,
       );
       if (loaded._tag === "Success") {
         data = loaded.success;
+        policyStamp = bootStamp === "unreadable" ? null : bootStamp;
       } else {
         healthy = false;
+        failedStamp = bootStamp;
       }
     }
 
@@ -324,7 +460,7 @@ export const makeLinkHost = (
                     ? { tokenHash: share.device.tokenHash }
                     : {}),
                 },
-              ]
+              ].slice(-LINK_HOST_MAX_ENDED)
             : data.ended.filter((entry) => entry.id !== share.id),
         };
         pruneEnded(nowMs);
@@ -366,7 +502,7 @@ export const makeLinkHost = (
       });
 
     const sweepExpiredLocked = Effect.gen(function* () {
-      if (!healthy) return;
+      if (!(yield* checkHealthyLocked)) return;
       const nowMs = yield* Clock.currentTimeMillis;
       let changed = pruneEnded(nowMs);
       const expired = data.shares.filter((share) => share.expiresAt <= nowMs);
@@ -444,12 +580,17 @@ export const makeLinkHost = (
     const unavailableError = new ThreadLinkError({
       message: "Links with other computers are unavailable right now.",
     });
+    const stateUnreadableError = new ThreadLinkError({
+      message:
+        "Link host state file is unreadable or corrupt. Restore or repair link-host.json to recover.",
+    });
     const changedError = new ThreadLinkError({ message: "This link has changed." });
 
     const seam: RemoteLinkHostSeam = {
       checkIncomingInvite: (url) =>
         mutex.withPermit(
           Effect.gen(function* () {
+            if (!(yield* checkHealthyLocked)) return;
             const parsed = parseLinkInviteUrl(url);
             if (!parsed) return;
             const digest = sha256Hex(parsed.secret);
@@ -467,12 +608,13 @@ export const makeLinkHost = (
       createInvite: ({ threadId, audience }) =>
         mutex.withPermit(
           Effect.gen(function* () {
-            if (!healthy) return yield* unavailableError;
+            if (!(yield* checkHealthyLocked)) return yield* stateUnreadableError;
             if (!(yield* linksOn)) return yield* unavailableError;
             if (!(yield* linksAllowed)) return yield* encryptionRequiredError;
             yield* sweepExpiredLocked;
             const origin = yield* resolveEndpointOrigin;
             if (!origin) return yield* noGuestAddressError;
+            if (!(yield* checkHealthyLocked)) return yield* stateUnreadableError;
             if (data.shares.length >= LINK_HOST_MAX_LIVE_SHARES) {
               return yield* new ThreadLinkError({
                 message: "Too many active link invites or links on this computer.",
@@ -494,7 +636,7 @@ export const makeLinkHost = (
             };
             data = { ...data, shares: [...data.shares, share] };
             yield* saveState;
-            if (!healthy) return yield* unavailableError;
+            if (!healthy) return yield* stateUnreadableError;
             yield* PubSub.publish(stateChangesPub, undefined);
             return {
               shareId,
@@ -506,6 +648,7 @@ export const makeLinkHost = (
       revokeInvite: ({ linkId }) =>
         mutex.withPermit(
           Effect.gen(function* () {
+            if (!(yield* checkHealthyLocked)) return;
             const share = data.shares.find((entry) => entry.id === linkId);
             if (!share) return;
             const nowMs = yield* Clock.currentTimeMillis;
@@ -518,7 +661,8 @@ export const makeLinkHost = (
       approve: ({ linkId }) =>
         mutex.withPermit(
           Effect.gen(function* () {
-            if (!healthy || !(yield* linksOn)) return yield* unavailableError;
+            if (!(yield* checkHealthyLocked)) return yield* stateUnreadableError;
+            if (!(yield* linksOn)) return yield* unavailableError;
             if (!(yield* linksAllowed)) return yield* encryptionRequiredError;
             yield* sweepExpiredLocked;
             const share = data.shares.find((entry) => entry.id === linkId);
@@ -544,6 +688,7 @@ export const makeLinkHost = (
               ),
             };
             yield* saveState;
+            if (!healthy) return yield* stateUnreadableError;
             yield* PubSub.publish(sessionEventsPub, {
               shareId: share.id,
               sessionId,
@@ -555,6 +700,7 @@ export const makeLinkHost = (
       decline: ({ linkId }) =>
         mutex.withPermit(
           Effect.gen(function* () {
+            if (!(yield* checkHealthyLocked)) return;
             const share = data.shares.find((entry) => entry.id === linkId);
             if (!share) return;
             const nowMs = yield* Clock.currentTimeMillis;
@@ -569,6 +715,7 @@ export const makeLinkHost = (
           ? Effect.void
           : mutex.withPermit(
               Effect.gen(function* () {
+                if (!(yield* checkHealthyLocked)) return;
                 const share = data.shares.find((entry) => entry.id === linkId);
                 if (!share) return;
                 const nowMs = yield* Clock.currentTimeMillis;
@@ -583,11 +730,14 @@ export const makeLinkHost = (
     const redeemInvite: LinkHostShape["redeemInvite"] = (secret) =>
       mutex.withPermit(
         Effect.gen(function* () {
-          if (!healthy || !(yield* linksOn)) {
+          if (!(yield* checkHealthyLocked) || !(yield* linksOn)) {
             return yield* new LinkHostRedeemError({ reason: "off" });
           }
           if (!(yield* linksAllowed)) {
             return yield* new LinkHostRedeemError({ reason: "encryption-required" });
+          }
+          if (!LINK_HOST_SECRET_RE.test(secret)) {
+            return yield* new LinkHostRedeemError({ reason: "invalid" });
           }
           yield* sweepExpiredLocked;
           const nowMs = yield* Clock.currentTimeMillis;
@@ -652,7 +802,10 @@ export const makeLinkHost = (
     const authorizeSocket: LinkHostShape["authorizeSocket"] = (bearerToken) =>
       mutex.withPermit(
         Effect.gen(function* () {
-          if (!healthy || !(yield* linksOn) || !(yield* linksAllowed)) return "unknown" as const;
+          if (!(yield* checkHealthyLocked) || !(yield* linksOn) || !(yield* linksAllowed))
+            return "unknown" as const;
+          if (!bearerToken.startsWith(LINK_BEARER_PREFIX) || !LINK_HOST_SECRET_RE.test(bearerToken))
+            return "unknown" as const;
           yield* sweepExpiredLocked;
           const nowMs = yield* Clock.currentTimeMillis;
           const digest = sha256Hex(bearerToken);
@@ -660,6 +813,7 @@ export const makeLinkHost = (
             (entry) =>
               entry.device !== undefined &&
               entry.expiresAt > nowMs &&
+              entry.device.lastSeenAt + LINK_LIMITS.credentialIdleMs > nowMs &&
               constantTimeHexEqual(entry.device.tokenHash, digest),
           );
           if (share?.device) {
@@ -683,7 +837,8 @@ export const makeLinkHost = (
     const isEndedInvite: LinkHostShape["isEndedInvite"] = (secret) =>
       mutex.withPermit(
         Effect.gen(function* () {
-          if (!healthy || !(yield* linksOn)) return false;
+          if (!(yield* checkHealthyLocked) || !(yield* linksOn)) return false;
+          if (!LINK_HOST_SECRET_RE.test(secret)) return false;
           const nowMs = yield* Clock.currentTimeMillis;
           const digest = sha256Hex(secret);
           return data.ended.some(
@@ -704,6 +859,7 @@ export const makeLinkHost = (
         Effect.gen(function* () {
           const subscription = yield* PubSub.subscribe(sessionEventsPub);
           const alreadyMet = () => {
+            if (!healthy) return target === "invalidated";
             const share = data.shares.find((entry) => entry.id === shareId);
             if (target === "approved") {
               return share?.device?.sessionId === sessionId && share.device.status === "approved";
@@ -724,7 +880,7 @@ export const makeLinkHost = (
     const recordContact: LinkHostShape["recordContact"] = (shareId, sessionId) =>
       mutex.withPermit(
         Effect.gen(function* () {
-          if (!healthy || !(yield* linksOn)) return;
+          if (!(yield* checkHealthyLocked) || !(yield* linksOn)) return;
           const share = data.shares.find((entry) => entry.id === shareId);
           if (!share?.device || share.device.sessionId !== sessionId) return;
           if (share.device.status !== "approved") return;
@@ -749,6 +905,7 @@ export const makeLinkHost = (
     const unlinkFromPeer: LinkHostShape["unlinkFromPeer"] = (shareId, sessionId, reason) =>
       mutex.withPermit(
         Effect.gen(function* () {
+          if (!(yield* checkHealthyLocked)) return;
           const share = data.shares.find((entry) => entry.id === shareId);
           if (!share || share.device?.sessionId !== sessionId) return;
           const nowMs = yield* Clock.currentTimeMillis;
@@ -768,10 +925,12 @@ export const makeLinkHost = (
       ),
     });
 
-    const invitesReady = Effect.gen(function* () {
-      if (!healthy) return false;
-      return (yield* resolveEndpointOrigin) !== null;
-    });
+    const invitesReady = mutex.withPermit(
+      Effect.gen(function* () {
+        if (!(yield* checkHealthyLocked)) return false;
+        return (yield* resolveEndpointOrigin) !== null;
+      }),
+    );
 
     const endpointHost = resolveEndpointOrigin.pipe(
       Effect.map((origin) => (origin === null ? null : new URL(origin).hostname.toLowerCase())),
@@ -779,7 +938,8 @@ export const makeLinkHost = (
 
     const anyLiveLink = mutex.withPermit(
       Effect.gen(function* () {
-        if (!healthy || !(yield* linksOn) || !(yield* linksAllowed)) return false;
+        if (!(yield* checkHealthyLocked) || !(yield* linksOn) || !(yield* linksAllowed))
+          return false;
         yield* sweepExpiredLocked;
         const nowMs = yield* Clock.currentTimeMillis;
         return data.shares.some((share) => share.expiresAt > nowMs);

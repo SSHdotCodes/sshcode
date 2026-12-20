@@ -21,6 +21,13 @@ export const THREAD_RESUME_MAX_REPLAY_EVENTS = 2_048;
 /** Bound preflight queries and decoding even for tiny persisted events. */
 export const THREAD_RESUME_MAX_SOURCE_EVENTS = 8_192;
 
+/**
+ * Windowed clients can replace a busy chat with at most one current window.
+ * Beyond a page of source events, avoid decoding the backlog just to discard
+ * it in the size comparison. Older clients could need a full transcript.
+ */
+export const THREAD_RESUME_MAX_WINDOW_SOURCE_EVENTS = THREAD_HISTORY_PAGE_POLICY.maxTurnItems;
+
 /** Preserve the cheap path for small gaps without reading a snapshot to compare. */
 export const THREAD_RESUME_SNAPSHOT_COMPARE_EVENTS = 128;
 

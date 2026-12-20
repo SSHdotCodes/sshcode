@@ -39,6 +39,7 @@ import {
 import type { AgentActivityProps } from "../../widgets/AgentActivity";
 import { getAgentLiveActivities, startAgentLiveActivity } from "./agentLiveActivity";
 import { resolveCloudPublicConfig } from "../cloud/publicConfig";
+import { onPostLaunchIdleReady } from "../home/home-launch-splash";
 import { supportsAgentAwarenessPush } from "./capabilities";
 import { makeRelayDeviceRegistrationRequest, resolveApsEnvironment } from "./registrationPayload";
 
@@ -195,6 +196,7 @@ export function setAgentAwarenessRelayTokenProvider(
   relayTokenProviderIdentity = provider ? (identity ?? null) : null;
   if (!provider) {
     clearAndroidAgentNotifications();
+    dismissDeliveredNotifications();
     pushTokenSubscription?.remove();
     pushTokenSubscription = null;
     appStateSubscription?.remove();
@@ -548,7 +550,7 @@ function armAgentAwarenessLiveActivityForLocalWorkNow(input: {
             phase: "starting",
             status: "Connecting",
             updatedAt: nowIso,
-            deepLink: "/",
+            deepLink: "",
           },
         ],
       },
@@ -854,20 +856,47 @@ function ensureAppStateListener(): void {
   });
 }
 
+function dismissDeliveredNotifications(): void {
+  if (typeof Notifications.dismissAllNotificationsAsync === "function") {
+    void Notifications.dismissAllNotificationsAsync().catch((error: unknown) => {
+      logRegistrationError("dismiss notifications after cloud sign-out failed", error);
+    });
+  }
+  if (typeof Notifications.clearLastNotificationResponseAsync === "function") {
+    void Notifications.clearLastNotificationResponseAsync().catch((error: unknown) => {
+      logRegistrationError("clear last notification response after cloud sign-out failed", error);
+    });
+  }
+}
+
+function sanitizeLiveActivityDeepLink(deepLink: string): string {
+  return /^\/threads\/[^/?#\s]+\/[^/?#\s]+$/.test(deepLink) ? deepLink : "";
+}
+
 function endLocalLiveActivities(context: string): void {
   if (!canRegisterRemoteLiveActivities()) {
     return;
   }
-  try {
-    for (const activity of getAgentLiveActivities()) {
-      activity.end("immediate").catch((error: unknown) => {
-        logRegistrationError(context, error);
-      });
+  onPostLaunchIdleReady(() => {
+    // Signing in again before launch settled hands the activities to that account.
+    if (relayTokenProvider) return;
+    try {
+      for (const activity of getAgentLiveActivities()) {
+        activity.end("immediate").catch((error: unknown) => {
+          logRegistrationError(context, error);
+        });
+      }
+    } catch (error) {
+      logRegistrationError(context, error);
     }
-  } catch (error) {
-    logRegistrationError(context, error);
-  }
+  });
 }
+
+// Listing activities loads the widget layout, whose SwiftUI state bindings install on the main
+// thread and block JS until it is free. Launch keeps that off the path to Home's first rows.
+const afterPostLaunchIdle = Effect.callback<void>((resume) =>
+  Effect.sync(onPostLaunchIdleReady(() => resume(Effect.void))),
+);
 
 export function registerAgentAwarenessConnection(connection: SavedRemoteConnection): void {
   if (!canRegisterPushNotifications()) {
@@ -1094,6 +1123,10 @@ export function refreshActiveLiveActivityRemoteRegistration(): Effect.Effect<
     if (!canRegisterRemoteLiveActivities() || !relayTokenProvider) {
       return;
     }
+    yield* afterPostLaunchIdle;
+    if (!relayTokenProvider) {
+      return;
+    }
 
     let activities = yield* Effect.try({
       try: () => getAgentLiveActivities(),
@@ -1160,7 +1193,10 @@ export function refreshActiveLiveActivityRemoteRegistration(): Effect.Effect<
                   subtitle: aggregate.subtitle,
                   activeCount: aggregate.activeCount,
                   updatedAt: aggregate.updatedAt,
-                  activities: aggregate.activities,
+                  activities: aggregate.activities.map((activity) => ({
+                    ...activity,
+                    deepLink: sanitizeLiveActivityDeepLink(activity.deepLink),
+                  })),
                 },
                 liveActivityStaleDate(),
               ),

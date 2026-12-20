@@ -151,6 +151,97 @@ export function threadHtmlRenderAttachmentIds(
   });
 }
 
+/**
+ * Pictures shown on a thread's ask_user cards. As with pages, only ids minted
+ * for this thread count, so deleting a fork never removes its source's images.
+ */
+export function threadQuestionImageAttachmentIds(
+  threadId: string,
+  items: Iterable<{ readonly questions?: unknown }>,
+) {
+  const segment = toSafeThreadAttachmentSegment(threadId);
+  if (segment === null) return [];
+  const imageId = (holder: unknown) =>
+    typeof holder === "object" &&
+    holder !== null &&
+    "image" in holder &&
+    typeof holder.image === "object" &&
+    holder.image !== null &&
+    "attachmentId" in holder.image &&
+    typeof holder.image.attachmentId === "string" &&
+    parseThreadSegmentFromAttachmentId(holder.image.attachmentId) === segment
+      ? [holder.image.attachmentId]
+      : [];
+  return Array.from(items).flatMap((item) =>
+    (Array.isArray(item.questions) ? (item.questions as unknown[]) : []).flatMap((question) => [
+      ...imageId(question),
+      ...(typeof question === "object" &&
+      question !== null &&
+      "options" in question &&
+      Array.isArray(question.options)
+        ? (question.options as unknown[]).flatMap(imageId)
+        : []),
+    ]),
+  );
+}
+
+export type AttachmentStoreFileClassification =
+  | { readonly kind: "private" }
+  | { readonly kind: "thread"; readonly threadSegment: string }
+  | { readonly kind: "unowned" };
+
+/**
+ * Classifies a file inside `attachmentsDir` from its path segments below the store root:
+ * - `"private"`: transfer/move staging (`.chat-send-*`, `.move-*`), `.part` partials, unclaimed
+ *   `pending-<uuid>` uploads, or immutable `picture~*` chat avatars (refused for everyone).
+ * - `"thread"`: finalized `<threadSegment>-<uuid>` files (including `.original.<ext>` sidecars),
+ *   readable only by chats in that thread's allowed tree.
+ * - `"unowned"`: loose or subfolder files with no chat segment (such as staged brief files),
+ *   readable by unshared own chats and refused for guest-shared or linked callers.
+ */
+export function classifyAttachmentStoreRelativeSegments(
+  segments: ReadonlyArray<string>,
+): AttachmentStoreFileClassification {
+  if (segments.length === 0) return { kind: "private" };
+  if (
+    segments.some((segment) => {
+      const lower = segment.toLowerCase();
+      return lower.startsWith(".chat-send-") || lower.startsWith(".move-");
+    })
+  ) {
+    return { kind: "private" };
+  }
+  const fileName = segments[segments.length - 1]!;
+  if (fileName.toLowerCase().endsWith(".part")) return { kind: "private" };
+  const dot = fileName.indexOf(".");
+  const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+  if (isThreadPictureAssetId(stem)) return { kind: "private" };
+  const segment = parseThreadSegmentFromAttachmentId(stem);
+  if (segment === PENDING_ATTACHMENT_THREAD_SEGMENT) return { kind: "private" };
+  if (segment !== null) return { kind: "thread", threadSegment: segment };
+  return { kind: "unowned" };
+}
+
+/** The owning thread segment of a finalized attachment file name, or null for pending/partial/other files. */
+export function parseAttachmentFileThreadSegment(fileName: string): string | null {
+  const classified = classifyAttachmentStoreRelativeSegments([fileName]);
+  return classified.kind === "thread" ? classified.threadSegment : null;
+}
+
+/** Whether a file name in the attachments folder is one of `threadId`'s own attachments. */
+export function isThreadAttachmentFileName(threadId: string, fileName: string): boolean {
+  const segment = toSafeThreadAttachmentSegment(threadId);
+  return segment !== null && parseAttachmentFileThreadSegment(fileName) === segment;
+}
+
+/**
+ * A private sibling to write before renaming onto `filePath`, so readers never see half a file.
+ * One left behind by a crash is swept like a stale partial upload.
+ */
+export function partialAttachmentPath(filePath: string): string {
+  return `${filePath}.${NodeCrypto.randomUUID()}.part`;
+}
+
 /** Null for attachment types this build does not know; callers skip those. */
 export function attachmentRelativePath(attachment: ChatAttachment): string | null {
   switch (attachment.type) {

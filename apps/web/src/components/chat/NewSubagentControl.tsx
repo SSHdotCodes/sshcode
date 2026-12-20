@@ -132,7 +132,7 @@ function NewSubagentForm(
     [environmentId, nowMinute, projectId, providers, settings, subagents],
   );
   const startSubagent = useAtomCommand(threadEnvironment.startSubagent, { reportFailure: false });
-  // Until one is picked: what this chat's subagents last ran on, with that run's options.
+  // Start with the last child model. Reasoning follows the user's own choice.
   const chosen = props.picked?.selection ?? null;
   const accountPinned = props.picked?.accountPinned === true;
   const { busy, setBusy, error, setError } = props;

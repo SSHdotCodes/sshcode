@@ -38,7 +38,17 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   config: Pick<ClaudeSettings, "homePath">,
   baseEnv?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const resolvedBaseEnv = baseEnv ?? process.env;
+  const base = baseEnv ?? process.env;
+  // A paired OAuth login won't load Claude's account skills by default.
+  // Let the provider fetch them for this account. Never mirror its cache.
+  const resolvedBaseEnv =
+    base.SSHCODE_LOGIN_FROM_MAC === "1" &&
+    !base.ANTHROPIC_BASE_URL &&
+    !base.ANTHROPIC_API_KEY &&
+    base.CLAUDE_CODE_SYNC_SKILLS === undefined &&
+    !base.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+      ? { ...base, CLAUDE_CODE_SYNC_SKILLS: "1" }
+      : base;
   const homePath = config.homePath.trim();
   if (homePath.length === 0) return resolvedBaseEnv;
   const resolvedHomePath = yield* resolveClaudeHomePath(config);

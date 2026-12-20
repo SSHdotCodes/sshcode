@@ -23,6 +23,7 @@ export function ProviderSubagentBar(props: {
   readonly provider: ProviderInstanceEntry | null;
   /** Several accounts on this provider: badge the glyph, as the composer does. */
   readonly showInstanceBadge: boolean;
+  readonly model?: string | undefined;
   readonly modelLabel: string;
   /** Reasoning effort as the composer names it, when the subagent has one. */
   readonly effortLabel: string | null;
@@ -98,6 +99,7 @@ export function ProviderSubagentBar(props: {
         <span className="flex min-w-0 items-center gap-2">
           {props.provider ? (
             <ProviderInstanceIcon
+              model={props.model ?? props.modelLabel}
               driverKind={props.provider.driverKind}
               displayName={props.provider.displayName}
               accentColor={props.provider.accentColor}

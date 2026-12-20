@@ -238,6 +238,7 @@ export function V5CardStackView(
               <NavigationContext value={descriptor.navigation}>
                 <NavigationRouteContext value={descriptor.route}>
                   <V5StackHeader
+                    chat={route.name === "Thread"}
                     options={descriptor.options}
                     canGoBack={
                       attached
@@ -246,6 +247,7 @@ export function V5CardStackView(
                     }
                   />
                   <NativeColumnContent
+                    chat={route.name === "Thread"}
                     insetHorizontally={
                       (descriptor.options as AppNativeStackNavigationOptions)
                         .nativeContentInsetHorizontally

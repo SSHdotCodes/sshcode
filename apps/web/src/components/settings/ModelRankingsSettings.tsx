@@ -499,6 +499,11 @@ function RankingChip({
           <GripVerticalIcon className="size-3 shrink-0 text-muted-foreground" />
           {provider ? (
             <ProviderInstanceIcon
+              model={
+                "family" in entry
+                  ? { family: entry.family, slug: row.modelLabel ?? entry.label }
+                  : entry.selection.model
+              }
               driverKind={provider.driver}
               displayName={provider.displayName ?? entry.label}
               acpRegistryIconUrl={provider.iconUrl}

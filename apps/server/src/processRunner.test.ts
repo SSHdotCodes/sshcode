@@ -36,6 +36,7 @@ function makeHandle(input: {
   readonly stdout?: string | Stream.Stream<Uint8Array>;
   readonly stderr?: string | Stream.Stream<Uint8Array>;
   readonly code?: number;
+  readonly onUnref?: () => void;
   readonly stdin?: ChildProcessSpawner.ChildProcessHandle["stdin"];
   readonly exitCode?: Effect.Effect<ChildProcessSpawner.ExitCode>;
 }) {
@@ -44,7 +45,10 @@ function makeHandle(input: {
     exitCode: input.exitCode ?? Effect.succeed(ChildProcessSpawner.ExitCode(input.code ?? 0)),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
-    unref: Effect.succeed(Effect.void),
+    unref: Effect.sync(() => {
+      input.onUnref?.();
+      return Effect.void;
+    }),
     stdin: input.stdin ?? Sink.drain,
     stdout:
       typeof input.stdout === "string"
@@ -107,6 +111,36 @@ it.effect("can isolate the child environment from host credentials and command f
 });
 
 describe("runProcess", () => {
+  it.effect("preserves children only after a successful opt-in command has exited", () =>
+    Effect.gen(function* () {
+      for (const [code, preserve, expected] of [
+        [0, undefined, false],
+        [0, true, true],
+        [255, true, false],
+      ] as const) {
+        const events: string[] = [];
+        const spawner = makeSpawner(() =>
+          Effect.succeed(
+            makeHandle({
+              exitCode: Effect.sync(() => {
+                events.push("exited");
+                return ChildProcessSpawner.ExitCode(code);
+              }),
+              onUnref: () => events.push("released"),
+            }),
+          ),
+        );
+        const result = yield* runWith(spawner)({
+          command: "ssh",
+          args: ["example"],
+          preserveChildrenOnSuccess: preserve,
+        });
+        expect(result.code).toBe(code);
+        expect(events).toEqual(expected ? ["exited", "released"] : ["exited"]);
+      }
+    }),
+  );
+
   it.effect("collects stdout through an injected ChildProcessSpawner", () =>
     Effect.gen(function* () {
       const spawner = makeSpawner((command) =>
@@ -428,10 +462,14 @@ describe("runProcess", () => {
 
   it.effect("fails on timeout", () =>
     Effect.gen(function* () {
+      let released = false;
       const spawner = makeSpawner(() =>
         Effect.succeed(
           makeHandle({
             exitCode: Effect.never,
+            onUnref: () => {
+              released = true;
+            },
           }),
         ),
       );
@@ -441,12 +479,14 @@ describe("runProcess", () => {
         cwd: "/logical",
         spawnCwd: "/actual",
         timeout: "50 millis",
+        preserveChildrenOnSuccess: true,
       }).pipe(Effect.flip, Effect.forkScoped);
 
       yield* Effect.yieldNow;
       yield* TestClock.adjust(Duration.millis(50));
       const error = yield* Fiber.join(errorFiber);
 
+      expect(released).toBe(false);
       expect(error._tag).toBe("ProcessTimeoutError");
       if (error._tag !== "ProcessTimeoutError") {
         return expect.fail("Expected ProcessTimeoutError");

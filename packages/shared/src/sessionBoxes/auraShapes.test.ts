@@ -30,8 +30,8 @@ describe("aura shapes", () => {
         "flip": true,
         "lightX": 76.2,
         "lightY": 60.4,
+        "shade": 0.064,
         "sheenDelay": 1,
-        "shift": 64,
         "tempo": 1,
       }
     `);

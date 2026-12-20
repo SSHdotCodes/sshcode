@@ -223,10 +223,30 @@ export interface PreviewStreamClient {
   readonly stop: () => void;
 }
 
+export type OpenPreviewSocket = (
+  url: string,
+  events: {
+    readonly open: () => void;
+    readonly message: (event: { readonly data: unknown }) => void;
+    readonly close: (event: { readonly code: number; readonly reason: string }) => void;
+  },
+) => { readonly readyState: number; send(data: string): void; close(): void };
+
+const openWebSocket: OpenPreviewSocket = (url, events) => {
+  const ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  ws.addEventListener("open", events.open);
+  ws.addEventListener("message", events.message);
+  ws.addEventListener("close", events.close);
+  ws.addEventListener("error", () => ws.close());
+  return ws;
+};
+
 const ACK_MESSAGE = JSON.stringify({ type: "ack" });
 export function createPreviewStreamClient(
   target: PreviewStreamTarget,
   events: PreviewStreamEvents,
+  openSocket: OpenPreviewSocket = openWebSocket,
 ): PreviewStreamClient {
   const query = new URLSearchParams({
     threadId: target.threadId,
@@ -237,7 +257,7 @@ export function createPreviewStreamClient(
   if (target.interactive === false) query.set("interactive", "false");
   const url = withDeviceHubQuery(`${target.access.wsBase}/ws?${query.toString()}`, target.access);
   let stopped = false;
-  let socket: WebSocket | null = null;
+  let socket: ReturnType<OpenPreviewSocket> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
   let control: PreviewStreamControl | null = null;
@@ -245,16 +265,13 @@ export function createPreviewStreamClient(
 
   const connect = () => {
     if (stopped) return;
-    const ws = new WebSocket(url);
-    ws.binaryType = "arraybuffer";
-    socket = ws;
     let opened = false;
-    ws.addEventListener("open", () => {
+    const open = () => {
       if (socket !== ws) return;
       opened = true;
       events.onConnectedChange(true);
-    });
-    ws.addEventListener("message", (event) => {
+    };
+    const message = (event: { readonly data: unknown }) => {
       if (socket !== ws) return;
       if (event.data instanceof ArrayBuffer) {
         failures = 0;
@@ -360,8 +377,8 @@ export function createPreviewStreamClient(
         control = nextControl;
         events.onControl?.(nextControl);
       }
-    });
-    ws.addEventListener("close", (event) => {
+    };
+    const close = (event: { readonly code: number; readonly reason: string }) => {
       if (socket !== ws) return;
       socket = null;
       control = null;
@@ -384,8 +401,9 @@ export function createPreviewStreamClient(
         return;
       }
       retryTimer = setTimeout(connect, Math.min(500 * 2 ** failures++, 10_000));
-    });
-    ws.addEventListener("error", () => ws.close());
+    };
+    const ws = openSocket(url, { open, message, close });
+    socket = ws;
   };
 
   connect();

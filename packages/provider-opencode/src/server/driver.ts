@@ -14,6 +14,8 @@ import { TextGenerationError } from "@t3tools/contracts";
  * @module provider/Drivers/OpenCodeDriver
  */
 import { ProviderDriverKind } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import { OpenCodeSettings } from "../settings.ts";
 import { Integration } from "@opencode/schema/integration";
 import * as Crypto from "effect/Crypto";
@@ -39,9 +41,13 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
-import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
+import { openCodeGoDatabaseFilename, readOpenCodeGoUsageLimits } from "./usageLimits.ts";
 import { loadOpenCode2Catalog } from "./openCode2Catalog.ts";
 import { openCodeApiKeyStoreId } from "./apiKeyStore.ts";
+import {
+  statBinaryFingerprint,
+  statPathsFingerprint,
+} from "@t3tools/provider-core/server/snapshotProbe";
 import {
   checkOpenCodeProviderStatus,
   loadOpenCode2Workspace,
@@ -266,11 +272,21 @@ export const OpenCodeDriver: ProviderDriver<
         continuationGroupKey: continuationIdentity.continuationKey,
       });
       const effectiveConfig = { ...config, enabled } satisfies OpenCodeSettings;
+      const isLocalBinary = effectiveConfig.serverUrl.trim().length === 0;
+      const home =
+        processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory);
+      const binaryStatKey = isLocalBinary
+        ? statBinaryFingerprint(effectiveConfig.binaryPath, processEnv).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, pathService),
+          )
+        : undefined;
       const runtimeProbe = yield* makeOpenCodeRuntimeProbe(
         probeOpenCodeRuntime(effectiveConfig, processEnv).pipe(
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
         ),
+        binaryStatKey ? { statKey: binaryStatKey } : undefined,
       );
       // Updates follow the installed package, which the version probe names. An
       // unknown version offers no package update, since a guess could move a
@@ -309,7 +325,8 @@ export const OpenCodeDriver: ProviderDriver<
         !effectiveConfig.enabled
           ? Effect.succeed(noUpdate)
           : options?.fresh === true
-            ? runtimeProbe.refresh.pipe(
+            ? runtimeProbe.invalidate.pipe(
+                Effect.andThen(runtimeProbe.refresh),
                 Effect.ignore,
                 Effect.andThen(cachedMaintenance({ fresh: true })),
               )
@@ -339,6 +356,15 @@ export const OpenCodeDriver: ProviderDriver<
         serverPassword: effectiveConfig.serverPassword,
         directory: host.paths.cwd,
         environment: processEnv,
+        // Read at spawn, including after idle expiry. A shared server keeps its
+        // setting until it exits so a toggle cannot interrupt another thread.
+        disableBackgroundCompaction: Effect.gen(function* () {
+          const runtime = yield* runtimeProbe.lastSuccess;
+          if (Option.isNone(runtime) || compareSemverVersions(runtime.value.version, "2.3.1") < 0) {
+            return false;
+          }
+          return !(yield* host.settings.get).backgroundCompactionEnabled;
+        }).pipe(Effect.orElseSucceed(() => true)),
       }).pipe(
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
         Effect.provideService(
@@ -355,13 +381,58 @@ export const OpenCodeDriver: ProviderDriver<
           Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
         ),
       });
+      let catalogGeneration = 0;
+      const openCode2CatalogStatKey =
+        isLocalBinary && binaryStatKey !== undefined
+          ? Effect.gen(function* () {
+              const binaryFp = yield* binaryStatKey;
+              if (binaryFp === null) return null;
+              const probed = Option.getOrUndefined(yield* runtimeProbe.lastSuccess);
+              const dbFilename = openCodeGoDatabaseFilename({
+                environment: processEnv,
+                ...(probed?.channel === undefined ? {} : { channel: probed.channel }),
+              });
+              if (dbFilename === undefined) return null;
+              const dataDir = pathService.resolve(
+                host.paths.cwd,
+                processEnv.XDG_DATA_HOME || pathService.join(home, ".local", "share"),
+                "opencode",
+              );
+              const configDir = pathService.resolve(
+                host.paths.cwd,
+                processEnv.XDG_CONFIG_HOME || pathService.join(home, ".config"),
+                "opencode",
+              );
+              const dbPath = pathService.resolve(dataDir, dbFilename);
+              const paths = [
+                dbPath,
+                `${dbPath}-wal`,
+                pathService.join(dataDir, "auth.json"),
+                pathService.join(configDir, "opencode.json"),
+                pathService.join(configDir, "opencode.jsonc"),
+                pathService.join(configDir, "config.json"),
+                ...(processEnv.OPENCODE_CONFIG?.trim()
+                  ? [pathService.resolve(host.paths.cwd, processEnv.OPENCODE_CONFIG.trim())]
+                  : []),
+                pathService.join(host.paths.cwd, "opencode.json"),
+                pathService.join(host.paths.cwd, "opencode.jsonc"),
+              ];
+              const filesFp = yield* statPathsFingerprint(paths).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+              );
+              return filesFp === null ? null : `${catalogGeneration}:${binaryFp}:${filesFp}`;
+            })
+          : undefined;
       const loadOpenCode2Models = yield* makeOpenCode2ModelLoader(
         openCode2Server.withConnection(({ client, external }) =>
           loadOpenCode2Catalog(client, external ? undefined : host.paths.cwd),
         ),
         // The same instance on the same OpenCode keeps its last list when a
         // settings change rebuilds it.
-        { key: [instanceId, effectiveConfig.binaryPath, effectiveConfig.serverUrl].join("\n") },
+        {
+          key: [instanceId, effectiveConfig.binaryPath, effectiveConfig.serverUrl].join("\n"),
+          ...(openCode2CatalogStatKey ? { statKey: openCode2CatalogStatKey } : {}),
+        },
       );
       // A 2.x server lists skills and commands per directory, so one server
       // answers every workspace. Its event stream says when a directory it had
@@ -557,9 +628,12 @@ export const OpenCodeDriver: ProviderDriver<
               ),
             );
       const loadWorkspaceForCwd = (cwd: string) => withOpenCode1Client(cwd, loadWorkspaceInventory);
-      const invalidateCaches = Effect.all([serverOwner.retire, openCode2Server.retire], {
-        discard: true,
-      });
+      const invalidateCaches = Effect.sync(() => {
+        catalogGeneration += 1;
+      }).pipe(
+        Effect.andThen(runtimeProbe.invalidate),
+        Effect.andThen(Effect.all([serverOwner.retire, openCode2Server.retire], { discard: true })),
+      );
       const identifyApiKeyStore = (probed: ProbedOpenCode) =>
         openCodeApiKeyStoreId({
           instanceId,

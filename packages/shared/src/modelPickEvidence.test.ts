@@ -393,7 +393,10 @@ describe("buildModelPicks", () => {
     unpricedRecords: 0,
     sessions: 1,
   });
-  const environment = (buckets: ReadonlyArray<ReturnType<typeof bucket>>) =>
+  const environment = (
+    buckets: ReadonlyArray<ReturnType<typeof bucket>>,
+    source = { provider: "codex", instanceId: "codex", displayName: "Codex" },
+  ) =>
     ({
       environmentId: "env",
       label: "Mac",
@@ -403,12 +406,12 @@ describe("buildModelPicks", () => {
         timeZone: "UTC",
         sinceDay: "2026-10-12",
         untilDay: "2026-11-10",
-        buckets,
+        buckets: buckets.map((entry) => ({ ...entry, provider: source.provider })),
         sources: [
           {
             fingerprint: {
               hostId: "mac",
-              provider: "codex",
+              provider: source.provider,
               resolvedHomePath: "/home/.codex",
               volumeId: "vol-mac",
             },
@@ -416,8 +419,8 @@ describe("buildModelPicks", () => {
             scannedFiles: 1,
             skippedFiles: 0,
             distinctSessions: 1,
-            instanceId: "codex",
-            displayName: "Codex",
+            instanceId: source.instanceId,
+            displayName: source.displayName,
           },
         ],
         pricing: { status: "fresh", source: "test" },

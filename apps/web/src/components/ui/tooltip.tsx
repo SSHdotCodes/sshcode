@@ -479,7 +479,8 @@ function TooltipScrollDismissArea({ onScrollCapture, ...props }: ComponentProps<
 }
 
 function EagerTooltip<Payload>(props: TooltipPrimitive.Root.Props<Payload>) {
-  const hovered = use(TooltipScrollContext);
+  // A ref: the `Ref` suffix tells the React Compiler, which cannot see that through context.
+  const hoveredRef = use(TooltipScrollContext);
   const localActionsRef = useRef<TooltipPrimitive.Root.Actions | null>(null);
   const actionsRef = props.actionsRef ?? localActionsRef;
   const closeSelf = useCallback(() => {
@@ -503,9 +504,9 @@ function EagerTooltip<Payload>(props: TooltipPrimitive.Root.Props<Payload>) {
     }
     return () => {
       unregisterActiveTooltip(closeSelf);
-      if (hovered?.current?.actionsRef === actionsRef) hovered.current = null;
+      if (hoveredRef?.current?.actionsRef === actionsRef) hoveredRef.current = null;
     };
-  }, [actionsRef, closeSelf, hovered, initialDefaultOpen]);
+  }, [actionsRef, closeSelf, hoveredRef, initialDefaultOpen]);
 
   // Inside a lazy tooltip's subtree, this tooltip's trigger and popup must not
   // pick up the outer lazy controller.
@@ -523,8 +524,8 @@ function EagerTooltip<Payload>(props: TooltipPrimitive.Root.Props<Payload>) {
                 registerActiveTooltip(closeSelf);
               } else if (!open && !details.isCanceled) {
                 unregisterActiveTooltip(closeSelf);
-                if (hovered?.current?.actionsRef === actionsRef) {
-                  hovered.current = null;
+                if (hoveredRef?.current?.actionsRef === actionsRef) {
+                  hoveredRef.current = null;
                 }
               }
             }}
@@ -811,7 +812,7 @@ function LazyTooltipTrigger({
 }
 
 function EagerTooltipTrigger(props: TooltipPrimitive.Trigger.Props) {
-  const hovered = use(TooltipScrollContext);
+  const hoveredRef = use(TooltipScrollContext);
   const actionsRef = use(TooltipHoverContext);
   useEffect(
     () => () => {
@@ -819,7 +820,7 @@ function EagerTooltipTrigger(props: TooltipPrimitive.Trigger.Props) {
     },
     [actionsRef],
   );
-  if (!hovered || !actionsRef) {
+  if (!hoveredRef || !actionsRef) {
     return <TooltipPrimitive.Trigger data-slot="tooltip-trigger" {...props} />;
   }
   return (
@@ -828,7 +829,7 @@ function EagerTooltipTrigger(props: TooltipPrimitive.Trigger.Props) {
       {...props}
       onMouseEnter={(event) => {
         props.onMouseEnter?.(event);
-        hovered.current = { trigger: event.currentTarget, actionsRef };
+        hoveredRef.current = { trigger: event.currentTarget, actionsRef };
       }}
     />
   );

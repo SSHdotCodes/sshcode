@@ -268,3 +268,42 @@ it("ignores malformed UTF-16 notification ids", () => {
     ),
   ).toBeNull();
 });
+
+it("blocks cross-profile and signed-out notification navigation when payload carries an account id", () => {
+  const response = responseWithData({
+    userId: "account-a",
+    deepLink: "/threads/env-1/thread-1",
+  });
+  expect(extractAgentNotificationDeepLink(response, { activeAccountId: "account-a" })).toBe(
+    "/threads/env-1/thread-1",
+  );
+  expect(extractAgentNotificationDeepLink(response, { activeAccountId: "account-b" })).toBeNull();
+  expect(extractAgentNotificationDeepLink(response, { activeAccountId: null })).toBeNull();
+
+  const navigations: Array<string> = [];
+  routeAgentNotificationResponseOnce({
+    handledResponseIds: new Set(),
+    response: responseWithData({ user_id: "account-a", environmentId: "env-1", threadId: "t-1" }),
+    activeAccountId: "account-b",
+    navigate: (deepLink) => navigations.push(deepLink),
+  });
+  expect(navigations).toEqual([]);
+});
+
+it("rejects query, fragment, and control-character smuggling in notification ids", () => {
+  expect(
+    extractAgentNotificationDeepLink(
+      responseWithData({ environmentId: "env-1", threadId: "t-1?token=secret" }),
+    ),
+  ).toBeNull();
+  expect(
+    extractAgentNotificationDeepLink(
+      responseWithData({ environmentId: "env-1#frag", threadId: "t-1" }),
+    ),
+  ).toBeNull();
+  expect(
+    extractAgentNotificationDeepLink(
+      responseWithData({ environmentId: "env-1\n", threadId: "t-1" }),
+    ),
+  ).toBeNull();
+});

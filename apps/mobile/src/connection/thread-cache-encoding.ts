@@ -446,9 +446,28 @@ const hydrateVisibleTurnItems = Effect.fnUntraced(function* (rawRows: ReadonlyAr
   return result;
 });
 
-/** A display-only tail; the complete copy below retains every row and cursor. */
+/** Sixteen tool calls may render as one short row. Include the last exchange
+ * so opening an active chat doesn't show only a single tool or history button.
+ * This is display-only. The resumable snapshot keeps all of the intervening work. */
+export function firstScreenRows<T extends { readonly item: { readonly type: string } }>(
+  rows: ReadonlyArray<T>,
+) {
+  const isMessage = (row: T) =>
+    row.item.type === "user_message" || row.item.type === "assistant_message";
+  const tail = rows.slice(-16);
+  let missing = 2 - tail.filter(isMessage).length;
+  for (let index = rows.length - 17; missing > 0 && index >= 0; index--) {
+    const row = rows[index]!;
+    if (isMessage(row)) {
+      tail.unshift(row);
+      missing--;
+    }
+  }
+  return tail;
+}
+
 function firstScreenProjection(projection: OrchestrationV2ThreadProjection) {
-  const visibleTurnItems = projection.visibleTurnItems.slice(-16);
+  const visibleTurnItems = firstScreenRows(projection.visibleTurnItems);
   const items = new Set(visibleTurnItems.map((row) => row.sourceItemId));
   const runIds = new Set(visibleTurnItems.map((row) => row.item.runId));
   const runs = projection.runs.filter(
@@ -550,7 +569,7 @@ export function makeStoredThreadSnapshotEncoder() {
       },
     });
     if (full.length > MAX_JSON_LENGTH) return undefined;
-    if (full.length <= 64 * 1024) return full;
+    if (full.length <= 64 * 1024) return { payload: full, firstScreen: undefined };
     const first = dedupeSnapshotBodies(firstScreenProjection(stored.snapshot.projection));
     const compactFirst = compactLocalItems(first);
     const encodedFirst = yield* encodeProjection(compactFirst ?? first);
@@ -565,10 +584,11 @@ export function makeStoredThreadSnapshotEncoder() {
         ...(compactFirst === null ? {} : { turnItemsOmitLocalVisible: true }),
       },
     });
-    // Both values are encoded objects. Append the optional field without parsing
-    // and validating the complete snapshot a second time during persistence.
-    const payload = `${full.slice(0, -1)},"firstScreen":${JSON.stringify(firstScreen)}}`;
-    return payload.length > MAX_JSON_LENGTH ? undefined : payload;
+    // The database saves both strings in one transaction. A preview is
+    // never serialized into or parsed out of a multi-megabyte transcript.
+    return full.length + firstScreen.length > MAX_JSON_LENGTH
+      ? undefined
+      : { payload: full, firstScreen };
   });
 }
 

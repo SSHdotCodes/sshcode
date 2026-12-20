@@ -22,7 +22,11 @@ const watchCallerSteer = Effect.fnUntraced(function* (scope: McpInvocationScope)
     .pipe(Effect.mapError(watchError));
   const shell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(watchError));
   const runId = shell?.activeRunId;
-  if (runId == null || shell?.providerInstanceId !== scope.thread.providerInstanceId)
+  if (
+    runId == null ||
+    (shell?.activeRunProviderInstanceId ?? shell?.providerInstanceId) !==
+      scope.thread.providerInstanceId
+  )
     return Effect.never;
   return threads
     .streamStoredEventsFrom({ threadId, afterSequence, eventType: "turn-item.updated" })

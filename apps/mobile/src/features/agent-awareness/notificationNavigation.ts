@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import * as Notifications from "expo-notifications";
 import { useLinkTo } from "@react-navigation/native";
+import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
@@ -11,6 +12,7 @@ import { environmentThreads } from "../../state/threads";
 import { setAndroidThreadOnScreen } from "./androidNotifications";
 import { foregroundNotificationBehavior } from "./foregroundNotificationBehavior";
 import { routeAgentNotificationResponseOnce, threadDeepLinkOnScreen } from "./notificationPayload";
+import { registerSensitiveNotificationCategories } from "./notificationCategories";
 import { consumeLastAgentNotificationResponse } from "./notificationResponseConsumer";
 
 function threadHasLiveFeed(deepLink: string): boolean {
@@ -25,6 +27,16 @@ function threadHasLiveFeed(deepLink: string): boolean {
     environmentThreads.stateAtom(environmentId, ThreadId.make(decodeURIComponent(thread))),
   );
   return Option.exists(AsyncResult.value(result), ({ status }) => status === "live");
+}
+
+function currentCloudAccountId(): string | null {
+  const session = appAtomRegistry.get(managedRelaySessionAtom);
+  return session &&
+    typeof session === "object" &&
+    "accountId" in session &&
+    typeof session.accountId === "string"
+    ? session.accountId
+    : null;
 }
 
 export function useAgentNotificationNavigation(pathname: string): void {
@@ -42,10 +54,16 @@ export function useAgentNotificationNavigation(pathname: string): void {
   }, [pathname]);
 
   useEffect(() => {
+    void registerSensitiveNotificationCategories();
     Notifications.setNotificationHandler({
       handleNotification: (notification) =>
         Promise.resolve(
-          foregroundNotificationBehavior(notification, deepLinkOnScreen.current, threadHasLiveFeed),
+          foregroundNotificationBehavior(
+            notification,
+            deepLinkOnScreen.current,
+            threadHasLiveFeed,
+            currentCloudAccountId(),
+          ),
         ),
     });
     return () => {
@@ -59,6 +77,7 @@ export function useAgentNotificationNavigation(pathname: string): void {
         handledResponseIds: handledResponseIds.current,
         response,
         navigate: linkTo,
+        activeAccountId: currentCloudAccountId(),
       });
     };
 

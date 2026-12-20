@@ -3,10 +3,14 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ANTIGRAVITY_DEFAULT_MODEL,
+  type ChatAttachment,
   ChatFileAttachment,
+  CheckpointId,
   MessageId,
   NodeId,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderThreadNativeMetadata,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -42,7 +46,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
-import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
   makeAntigravityAcpRuntime,
   type AntigravityAcpRuntimeInput,
@@ -64,6 +68,7 @@ import {
   makeAntigravityAcpAdapterFlavor,
   makeAntigravityAdapterV2,
 } from "./AntigravityAdapterV2.ts";
+import { ANTIGRAVITY_MEDIA_LIMIT_CODE } from "../../provider/acp/AntigravityProtocol.ts";
 
 const flavor = makeAntigravityAcpAdapterFlavor({
   instanceId: ProviderInstanceId.make("antigravity-test"),
@@ -3059,6 +3064,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     "other-signature",
     "silent-gateway",
     "http",
+    "media-limit",
   ] as const;
   it.effect.each(errorScenarios)(
     "reads the native conversation's current error step (%s)",
@@ -3126,6 +3132,8 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
             "other-signature": "messages.2.content.1.tool.signature: Field required",
             "silent-gateway": gateway,
             http: "HTTP 403 Forbidden: stream reading error: unexpected EOF",
+            "media-limit":
+              "agent executor error: generating and executing: resolving message[205] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824",
           }[scenario];
           add.run(4, 17, Buffer.from(`\u0012n${payload}\nError ID: fixture`));
         });
@@ -3162,10 +3170,19 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         const terminal = settled.at(-1);
         assert.equal(terminal?.type, "turn.terminal");
         if (terminal?.type !== "turn.terminal") return;
-        if (scenario === "missing-signature" || scenario === "invalid-signature") {
+        if (
+          scenario === "missing-signature" ||
+          scenario === "invalid-signature" ||
+          scenario === "media-limit"
+        ) {
           assert.equal(terminal.status, "failed");
           assert.equal(terminal.threadDisposition, "broken");
-          assert.deepInclude(terminal.failure, { code: "INVALID_THINKING_SIGNATURE" });
+          assert.deepInclude(terminal.failure, {
+            code:
+              scenario === "media-limit"
+                ? ANTIGRAVITY_MEDIA_LIMIT_CODE
+                : "INVALID_THINKING_SIGNATURE",
+          });
           const update = settled.findLast((event) => event.type === "provider_thread.updated");
           assert.ok(update?.type === "provider_thread.updated");
           assert.equal(
@@ -5742,6 +5759,14 @@ describe("AntigravityAdapterV2 quota stops", () => {
       name: "works on after the notice",
       updates: [chunk(ultraNotice), usage, read, chunk("Retried on Gemini; the tests pass.")],
     },
+    {
+      name: "quotes the media-limit warning in its answer",
+      updates: [
+        chunk(
+          `agy printed "⚠ agent executor error: generating and executing: resolving message[205] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824" earlier.`,
+        ),
+      ],
+    },
   ])("completes a turn whose agent $name", ({ updates }) =>
     Effect.gen(function* () {
       const { terminal } = yield* runTurn([...updates, usage]);
@@ -5749,6 +5774,26 @@ describe("AntigravityAdapterV2 quota stops", () => {
       assert.isNull(terminal.failure);
       // It ended on its prompt's response, so nothing more follows by itself.
       assert.notProperty(terminal, "continuationExpected");
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  // agy 1.5.31 after real tools: its whole reply is the warning, on an ordinary end_turn.
+  it.effect("fails agy's media-limit reply and retires the session it ran on", () =>
+    Effect.gen(function* () {
+      const { terminal } = yield* runTurn([
+        read,
+        chunk(
+          "\n⚠ agent executor error: generating and executing: resolving message[205] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n",
+        ),
+        usage,
+      ]);
+      assert.equal(terminal.status, "failed");
+      assert.equal(terminal.threadDisposition, "broken");
+      assert.deepInclude(terminal.failure, {
+        class: "provider_error",
+        code: ANTIGRAVITY_MEDIA_LIMIT_CODE,
+        retryable: false,
+      });
     }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });
@@ -7758,6 +7803,677 @@ describe("AntigravityAdapterV2 agy >= 1.5.15 open-prompt background waiting", ()
               event.providerThread.waitingOnBackgroundWork === true,
           ),
         );
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+});
+
+describe("AntigravityAdapterV2 inline media reload, steering, interrupt, and wake retirement", () => {
+  const mediaLimitWarning =
+    "\n⚠ agent executor error: generating and executing: resolving message[205] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n";
+  const mediaLimitDetail =
+    "agent executor error: generating and executing: resolving message[205] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824";
+
+  it.effect(
+    "preserves inline media headroom across interrupt/restart, process reload, repeated huge images, refused steer -> queued send, and resets on rollback",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const host = yield* ProviderHost.ProviderHost;
+        const resolve = (attachment: ChatAttachment) =>
+          resolveAttachmentPath({ attachmentsDir: host.paths.attachmentsDir, attachment });
+        const hugeImage: ChatAttachment = {
+          type: "image",
+          id: "huge-jpeg",
+          name: "huge.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: 9 * 1024 * 1024,
+        };
+        const fitImage: ChatAttachment = {
+          type: "image",
+          id: "fit-jpeg",
+          name: "fit.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: 3 * 1024 * 1024,
+        };
+        const hugePath = resolve(hugeImage)!;
+        const fitPath = resolve(fitImage)!;
+        yield* fs.writeFile(hugePath, new Uint8Array(0));
+        yield* fs.truncate(hugePath, 9 * 1024 * 1024);
+        yield* fs.writeFile(fitPath, new Uint8Array(0));
+        yield* fs.truncate(fitPath, 3 * 1024 * 1024);
+
+        const instanceId = ProviderInstanceId.make("antigravity-media-rejoin");
+        const threadId = ThreadId.make("thread-antigravity-media-rejoin");
+        const modelSelection = { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: host.paths.baseDir,
+        });
+
+        const openFake = (
+          initialSessionId: string,
+          saved?: OrchestrationV2ProviderThreadNativeMetadata,
+          rollbackSessionId?: string,
+        ) =>
+          Effect.gen(function* () {
+            const requests = yield* Queue.unbounded<{
+              readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+              readonly isSteer: boolean;
+              readonly reply: Deferred.Deferred<
+                { readonly mode: "ok" } | { readonly mode: "cancel" } | { readonly mode: "refuse" }
+              >;
+            }>();
+            const resumedIds: Array<string | undefined> = [];
+            let spawnCount = 0;
+            const adapter = yield* makeAntigravityAdapterV2({
+              instanceId,
+              selfInvocation: yield* resolveSelfInvocation(),
+              withProcess: (_stop, task) => task,
+              defaultModel: Effect.undefined,
+              makeRuntime: (runtimeInput) =>
+                Effect.gen(function* () {
+                  spawnCount += 1;
+                  resumedIds.push(runtimeInput.resumeSessionId);
+                  const sessionId =
+                    runtimeInput.resumeSessionId ??
+                    (spawnCount > 1 && rollbackSessionId !== undefined
+                      ? rollbackSessionId
+                      : initialSessionId);
+                  let update: Parameters<
+                    AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]
+                  >[0] = () => Effect.void;
+                  let currentReply:
+                    | Deferred.Deferred<
+                        | { readonly mode: "ok" }
+                        | { readonly mode: "cancel" }
+                        | { readonly mode: "refuse" }
+                      >
+                    | undefined;
+                  const mockLayer = Layer.mock(AcpSessionRuntime.AcpSessionRuntime)({
+                    processContainment: "none",
+                    start: () =>
+                      Effect.succeed({
+                        sessionId,
+                        modelConfigId: undefined,
+                        sessionSetupResult: { sessionId },
+                        initializeResult: {
+                          protocolVersion: 1,
+                          agentInfo: { name: "agy", version: "1.5.31" },
+                          agentCapabilities: {
+                            sessionCapabilities: { resume: {} },
+                            promptCapabilities: { image: true, audio: true, embeddedContext: true },
+                          },
+                        },
+                      }),
+                    setMode: () => Effect.succeed({}),
+                    getModeState: Effect.undefined,
+                    getConfigOptions: Effect.succeed([]),
+                    getEvents: () => Stream.empty,
+                    drainEvents: Effect.void,
+                    handleReadTextFile: () => Effect.void,
+                    handleRequestPermission: () => Effect.void,
+                    handleElicitation: () => Effect.void,
+                    handleSessionUpdate: (handler) =>
+                      Effect.sync(() => {
+                        update = handler;
+                      }),
+                    cancel: Effect.suspend(() =>
+                      currentReply === undefined
+                        ? Effect.void
+                        : Deferred.succeed(currentReply, { mode: "cancel" } as const).pipe(
+                            Effect.asVoid,
+                          ),
+                    ),
+                    prompt: ({ prompt }, options) =>
+                      Effect.gen(function* () {
+                        const reply = yield* Deferred.make<
+                          | { readonly mode: "ok" }
+                          | { readonly mode: "cancel" }
+                          | { readonly mode: "refuse" }
+                        >();
+                        currentReply = reply;
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        yield* Queue.offer(requests, {
+                          prompt,
+                          isSteer: options?.isSteer === true,
+                          reply,
+                        });
+                        const decision = yield* Deferred.await(reply);
+                        if (decision.mode === "refuse") {
+                          return yield* new EffectAcpErrors.AcpRequestError({
+                            code: -32603,
+                            errorMessage: "Agent busy; cannot steer right now",
+                          });
+                        }
+                        if (decision.mode === "cancel") {
+                          return { stopReason: "cancelled" as const };
+                        }
+                        yield* update({
+                          sessionId,
+                          update: {
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: "Done." },
+                          },
+                        });
+                        return { stopReason: "end_turn" as const };
+                      }),
+                  });
+                  return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
+                    Effect.provide(mockLayer),
+                  );
+                }),
+            }).pipe(
+              Effect.provideService(ProviderHost.ProviderHost, {
+                ...host,
+                resolveAttachmentPath: resolve,
+              }),
+            );
+            const input = { threadId, modelSelection, runtimePolicy };
+            const session = yield* adapter.openSession({
+              ...input,
+              providerSessionId: ProviderSessionId.make(`media-rejoin-${initialSessionId}`),
+              ...(saved === undefined ? {} : { initialNativeThreadId: initialSessionId }),
+            });
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+            yield* session.events.pipe(
+              Stream.runForEach((event) => Queue.offer(events, event)),
+              Effect.forkScoped,
+            );
+            const initial = yield* session.ensureThread(input);
+            const providerThread =
+              saved === undefined
+                ? initial
+                : yield* session.resumeThread({
+                    providerThread: { ...initial, nativeMetadata: saved },
+                  });
+            const takeThrough = (
+              predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean,
+            ) =>
+              Effect.gen(function* () {
+                const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+                while (true) {
+                  const event = yield* Queue.take(events);
+                  seen.push(event);
+                  if (predicate(event)) return seen;
+                }
+              });
+            return { session, providerThread, requests, resumedIds, takeThrough };
+          });
+
+        // 1. Fresh session sends a 9 MiB image (12 MiB base64), then user clicks Stop (interrupt + restart).
+        const first = yield* openFake("media-rejoin-1");
+        assert.deepEqual(first.providerThread.nativeMetadata?.acpInlineMedia, {
+          sessionId: "media-rejoin-1",
+          bytes: 0,
+        });
+        const turn1 = makeTurnInput({
+          threadId,
+          providerThread: first.providerThread,
+          instanceId,
+          modelSelection,
+          runtimePolicy,
+          ordinal: 1,
+          now: yield* DateTime.now,
+        });
+        yield* first.session.startTurn({
+          ...turn1,
+          nativeThreadHasTurns: false,
+          message: { ...turn1.message, attachments: [hugeImage] },
+        });
+        const req1 = yield* Queue.take(first.requests);
+        assert.isTrue(req1.prompt.some((block) => block.type === "image"));
+        const started1 = yield* first.takeThrough(
+          (event) => event.type === "provider_turn.updated",
+        );
+        const turn1Id = started1.find((event) => event.type === "provider_turn.updated")!
+          .providerTurn.id;
+        yield* first.session.interruptTurn({
+          providerThread: first.providerThread,
+          providerTurnId: turn1Id,
+          requestRuntimeRestart: true,
+        });
+        const interrupted1 = yield* first.takeThrough((event) => event.type === "turn.terminal");
+        assert.equal(interrupted1.at(-1)?.type, "turn.terminal");
+        const savedAfterInterrupt = interrupted1.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread.nativeMetadata;
+        assert.deepEqual(savedAfterInterrupt?.acpInlineMedia, {
+          sessionId: "media-rejoin-1",
+          bytes: 12 * 1024 * 1024,
+        });
+
+        // Verify in-process restart after Stop resumes "media-rejoin-1" and still enforces remaining 4 MiB.
+        const turn1b = makeTurnInput({
+          threadId,
+          providerThread: {
+            ...first.providerThread,
+            nativeMetadata: savedAfterInterrupt ?? null,
+          },
+          instanceId,
+          modelSelection,
+          runtimePolicy,
+          ordinal: 2,
+          now: yield* DateTime.now,
+        });
+        yield* first.session.startTurn({
+          ...turn1b,
+          nativeThreadHasTurns: true,
+          message: { ...turn1b.message, attachments: [hugeImage] },
+        });
+        const req1b = yield* Queue.take(first.requests);
+        assert.deepEqual(first.resumedIds, [undefined, "media-rejoin-1"]);
+        assert.isFalse(req1b.prompt.some((block) => block.type === "image"));
+        assert.isTrue(
+          req1b.prompt.some(
+            (block) => block.type === "text" && block.text.includes(`Use read_file on ${hugePath}`),
+          ),
+        );
+        yield* Deferred.succeed(req1b.reply, { mode: "ok" } as const);
+        const finished1b = yield* first.takeThrough((event) => event.type === "turn.terminal");
+        const savedAfterRestart = finished1b.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread.nativeMetadata;
+        assert.deepEqual(savedAfterRestart?.acpInlineMedia, {
+          sessionId: "media-rejoin-1",
+          bytes: 12 * 1024 * 1024,
+        });
+
+        // 2. Reload into a fresh adapter process: repeated huge image on turn + steer stays path-only,
+        // while a refused steer with a fitting 3 MiB image is conservatively charged before queued resend.
+        const reloaded = yield* openFake(
+          "media-rejoin-1",
+          savedAfterRestart ?? undefined,
+          "media-rejoin-2",
+        );
+        const turn2 = makeTurnInput({
+          threadId,
+          providerThread: reloaded.providerThread,
+          instanceId,
+          modelSelection,
+          runtimePolicy,
+          ordinal: 3,
+          now: yield* DateTime.now,
+        });
+        yield* reloaded.session.startTurn({
+          ...turn2,
+          nativeThreadHasTurns: true,
+          message: { ...turn2.message, attachments: [hugeImage] },
+        });
+        const req2 = yield* Queue.take(reloaded.requests);
+        assert.isFalse(req2.prompt.some((block) => block.type === "image"));
+        assert.isTrue(
+          req2.prompt.some(
+            (block) => block.type === "text" && block.text.includes(`Use read_file on ${hugePath}`),
+          ),
+        );
+        const started2 = yield* reloaded.takeThrough(
+          (event) => event.type === "provider_turn.updated",
+        );
+        const turn2Id = started2.find((event) => event.type === "provider_turn.updated")!
+          .providerTurn.id;
+
+        // Steer with repeated huge image: must stay path-only.
+        const hugeSteerFiber = yield* reloaded.session
+          .steerTurn({
+            threadId,
+            runId: turn2.runId,
+            providerThread: reloaded.providerThread,
+            providerTurnId: turn2Id,
+            message: {
+              ...turn2.message,
+              messageId: MessageId.make("steer-huge"),
+              attachments: [hugeImage],
+            },
+          })
+          .pipe(Effect.forkScoped);
+        const steerHugeReq = yield* Queue.take(reloaded.requests);
+        assert.isTrue(steerHugeReq.isSteer);
+        assert.isFalse(steerHugeReq.prompt.some((block) => block.type === "image"));
+        assert.isTrue(
+          steerHugeReq.prompt.some(
+            (block) => block.type === "text" && block.text.includes(`Use read_file on ${hugePath}`),
+          ),
+        );
+        yield* Deferred.succeed(req2.reply, { mode: "ok" } as const);
+        yield* Fiber.join(hugeSteerFiber);
+
+        // Steer with fitting 3 MiB image (4 MiB base64) that agy refuses -> queued send must not exceed 16 MiB.
+        const refusedSteerFiber = yield* reloaded.session
+          .steerTurn({
+            threadId,
+            runId: turn2.runId,
+            providerThread: reloaded.providerThread,
+            providerTurnId: turn2Id,
+            message: {
+              ...turn2.message,
+              messageId: MessageId.make("steer-fit-refused"),
+              attachments: [fitImage],
+            },
+          })
+          .pipe(Effect.flip, Effect.forkScoped);
+        const steerFitReq = yield* Queue.take(reloaded.requests);
+        assert.isTrue(steerFitReq.prompt.some((block) => block.type === "image"));
+        yield* Deferred.succeed(steerFitReq.reply, { mode: "refuse" } as const);
+        const steerError = yield* Fiber.join(refusedSteerFiber);
+        assert.instanceOf(steerError, ProviderAdapter.ProviderAdapterSteerRunUnsupportedError);
+        assert.isTrue(steerError.refused === true);
+
+        yield* Deferred.succeed(steerHugeReq.reply, { mode: "ok" } as const);
+        const finished2 = yield* reloaded.takeThrough((event) => event.type === "turn.terminal");
+        const savedAfterSteer = finished2.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread.nativeMetadata;
+        assert.deepEqual(savedAfterSteer?.acpInlineMedia, {
+          sessionId: "media-rejoin-1",
+          bytes: 16 * 1024 * 1024,
+        });
+
+        // Queued resend after refusal sees 0 remaining bytes and sends local path instead of overflowing.
+        const turn3 = makeTurnInput({
+          threadId,
+          providerThread: { ...reloaded.providerThread, nativeMetadata: savedAfterSteer ?? null },
+          instanceId,
+          modelSelection,
+          runtimePolicy,
+          ordinal: 4,
+          now: yield* DateTime.now,
+        });
+        yield* reloaded.session.startTurn({
+          ...turn3,
+          nativeThreadHasTurns: true,
+          message: { ...turn3.message, attachments: [fitImage] },
+        });
+        const req3 = yield* Queue.take(reloaded.requests);
+        assert.isFalse(req3.prompt.some((block) => block.type === "image"));
+        assert.isTrue(
+          req3.prompt.some(
+            (block) => block.type === "text" && block.text.includes(`Use read_file on ${fitPath}`),
+          ),
+        );
+        yield* Deferred.succeed(req3.reply, { mode: "ok" } as const);
+        yield* reloaded.takeThrough((event) => event.type === "turn.terminal");
+
+        // 3. Rollback starts a fresh replacement session whose media budget resets to 0 across reload.
+        const rolledBack = yield* reloaded.session.rollbackThread({
+          providerThread: { ...reloaded.providerThread, nativeMetadata: savedAfterSteer ?? null },
+          providerThreadTurns: [],
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("checkpoint-media-rejoin"),
+            appRunOrdinal: 0,
+          },
+        });
+        assert.equal(rolledBack.providerThread.nativeThreadRef?.nativeId, "media-rejoin-2");
+        assert.deepEqual(rolledBack.providerThread.nativeMetadata?.acpInlineMedia, {
+          sessionId: "media-rejoin-2",
+          bytes: 0,
+        });
+
+        const afterRollbackReload = yield* openFake(
+          "media-rejoin-2",
+          rolledBack.providerThread.nativeMetadata ?? undefined,
+        );
+        const turn4 = makeTurnInput({
+          threadId,
+          providerThread: afterRollbackReload.providerThread,
+          instanceId,
+          modelSelection,
+          runtimePolicy,
+          ordinal: 5,
+          now: yield* DateTime.now,
+        });
+        yield* afterRollbackReload.session.startTurn({
+          ...turn4,
+          nativeThreadHasTurns: true,
+          message: { ...turn4.message, attachments: [hugeImage] },
+        });
+        const req4 = yield* Queue.take(afterRollbackReload.requests);
+        assert.isTrue(req4.prompt.some((block) => block.type === "image"));
+        yield* Deferred.succeed(req4.reply, { mode: "ok" } as const);
+        yield* afterRollbackReload.takeThrough((event) => event.type === "turn.terminal");
+
+        // Original attachments on disk were never mutated.
+        assert.equal(Number((yield* fs.stat(hugePath)).size), 9 * 1024 * 1024);
+        assert.equal(Number((yield* fs.stat(fitPath)).size), 3 * 1024 * 1024);
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.effect.each([
+    { name: "deferred background command wake with usage", mode: "deferred-with-usage" as const },
+    {
+      name: "deferred background command wake without usage",
+      mode: "deferred-without-usage" as const,
+    },
+    { name: "provider continuation wake", mode: "continuation-warning" as const },
+    { name: "provider continuation wake quoting warning", mode: "continuation-quote" as const },
+  ])("handles agy's 24 MiB media limit on $name without replaying external work", ({ mode }) =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand({});
+      const promptCountBefore = opened.acceptedPrompts.length;
+      if (mode === "deferred-with-usage" || mode === "deferred-without-usage") {
+        yield* opened.startTurn(1, false);
+        yield* opened.awaitBackgroundHold;
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: mediaLimitWarning },
+        });
+        if (mode === "deferred-with-usage") {
+          yield* opened.send(opened.usage);
+          yield* TestClock.adjust("5 seconds");
+        } else {
+          yield* TestClock.adjust("3 minutes");
+        }
+        const settled = yield* opened.throughTerminal;
+        const terminal = settled.at(-1);
+        assert.equal(terminal?.type, "turn.terminal");
+        if (terminal?.type !== "turn.terminal") return;
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.threadDisposition, "broken");
+        assert.notProperty(terminal, "continuationExpected");
+        assert.deepInclude(terminal.failure, {
+          class: "provider_error",
+          code: ANTIGRAVITY_MEDIA_LIMIT_CODE,
+          retryable: false,
+        });
+        const updated = settled.findLast((event) => event.type === "provider_thread.updated");
+        assert.ok(updated?.type === "provider_thread.updated");
+        assert.equal(
+          updated.providerThread.nativeMetadata?.invalidatedAcpSessionId,
+          opened.providerThread.nativeThreadRef?.nativeId,
+        );
+        assert.isFalse(opened.session.canReuseLoadedThread?.(updated.providerThread));
+        assert.instanceOf(
+          yield* Effect.flip(
+            opened.session.resumeThread({ providerThread: updated.providerThread }),
+          ),
+          ProviderAdapter.ProviderAdapterResumeThreadError,
+        );
+        // Exactly one prompt (the user's original turn): zero automatic replay.
+        assert.equal(opened.acceptedPrompts.length, promptCountBefore + 1);
+        return;
+      }
+
+      // Finish Turn 1 cleanly, then inject an unsolicited background wake into a continuation turn.
+      yield* opened.startTurn(1, false);
+      yield* opened.awaitBackgroundHold;
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: opened.command.toolCallId,
+        status: "completed",
+      });
+      yield* opened.send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Background command finished." },
+      });
+      yield* opened.send(opened.usage);
+      yield* TestClock.adjust("5 seconds");
+      const firstSettled = yield* opened.throughTerminal;
+      assert.equal(firstSettled.at(-1)?.type, "turn.terminal");
+      assert.equal(opened.acceptedPrompts.length, 1);
+
+      const wakeText =
+        mode === "continuation-warning"
+          ? mediaLimitWarning
+          : `Earlier log mentioned "${mediaLimitWarning.trim()}".`;
+      yield* opened.send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: wakeText },
+      });
+      yield* opened.send(opened.usage);
+      yield* opened.awaitOffer;
+      yield* opened.startTurn(2, true);
+      yield* TestClock.adjust("5 seconds");
+      const wakeSettled = yield* opened.throughTerminal;
+      const terminal = wakeSettled.at(-1);
+      assert.equal(terminal?.type, "turn.terminal");
+      if (terminal?.type !== "turn.terminal") return;
+      // Provider continuation never sends a new prompt to agy.
+      assert.equal(opened.acceptedPrompts.length, 1);
+
+      const updated = wakeSettled.findLast((event) => event.type === "provider_thread.updated");
+      assert.ok(updated?.type === "provider_thread.updated");
+      if (mode === "continuation-warning") {
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.threadDisposition, "broken");
+        assert.notProperty(terminal, "continuationExpected");
+        assert.deepInclude(terminal.failure, {
+          class: "provider_error",
+          code: ANTIGRAVITY_MEDIA_LIMIT_CODE,
+          retryable: false,
+        });
+        assert.equal(
+          updated.providerThread.nativeMetadata?.invalidatedAcpSessionId,
+          opened.providerThread.nativeThreadRef?.nativeId,
+        );
+        assert.isFalse(opened.session.canReuseLoadedThread?.(updated.providerThread));
+        assert.instanceOf(
+          yield* Effect.flip(
+            opened.session.resumeThread({ providerThread: updated.providerThread }),
+          ),
+          ProviderAdapter.ProviderAdapterResumeThreadError,
+        );
+      } else {
+        assert.equal(terminal.status, "completed");
+        assert.equal(terminal.threadDisposition, "reusable");
+        assert.isUndefined(updated.providerThread.nativeMetadata?.invalidatedAcpSessionId);
+      }
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.effect(
+    "retires the session when session/prompt rejects with a JSON-RPC media-limit error",
+    () =>
+      Effect.gen(function* () {
+        const host = yield* ProviderHost.ProviderHost;
+        const instanceId = ProviderInstanceId.make("antigravity-rpc-media-limit");
+        const threadId = ThreadId.make("thread-antigravity-rpc-media-limit");
+        const modelSelection = { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: host.paths.baseDir,
+        });
+        let promptCalls = 0;
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          makeRuntime: () =>
+            Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
+              Effect.provide(
+                Layer.mock(AcpSessionRuntime.AcpSessionRuntime)({
+                  processContainment: "none",
+                  start: () =>
+                    Effect.succeed({
+                      sessionId: "rpc-media-limit-session",
+                      modelConfigId: undefined,
+                      sessionSetupResult: { sessionId: "rpc-media-limit-session" },
+                      initializeResult: {
+                        protocolVersion: 1,
+                        agentInfo: { name: "agy", version: "1.5.31" },
+                        agentCapabilities: { sessionCapabilities: { resume: {} } },
+                      },
+                    }),
+                  setMode: () => Effect.succeed({}),
+                  getModeState: Effect.undefined,
+                  getConfigOptions: Effect.succeed([]),
+                  getEvents: () => Stream.empty,
+                  drainEvents: Effect.void,
+                  handleReadTextFile: () => Effect.void,
+                  handleRequestPermission: () => Effect.void,
+                  handleElicitation: () => Effect.void,
+                  handleSessionUpdate: () => Effect.void,
+                  prompt: (_payload, options) =>
+                    Effect.gen(function* () {
+                      promptCalls += 1;
+                      if (options?.dispatched)
+                        yield* Deferred.succeed(options.dispatched, undefined);
+                      return yield* new EffectAcpErrors.AcpRequestError({
+                        code: -32603,
+                        errorMessage: "Internal error",
+                        data: { details: mediaLimitDetail },
+                      });
+                    }),
+                }),
+              ),
+            ),
+        });
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-rpc-media-limit"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            ordinal: 1,
+            now: yield* DateTime.now,
+          }),
+        );
+        const events = yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const terminal = events.at(-1);
+        assert.equal(terminal?.type, "turn.terminal");
+        if (terminal?.type !== "turn.terminal") return;
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.threadDisposition, "broken");
+        assert.deepInclude(terminal.failure, {
+          class: "provider_error",
+          code: ANTIGRAVITY_MEDIA_LIMIT_CODE,
+          retryable: false,
+        });
+        const updated = events.findLast((event) => event.type === "provider_thread.updated");
+        assert.ok(updated?.type === "provider_thread.updated");
+        assert.equal(
+          updated.providerThread.nativeMetadata?.invalidatedAcpSessionId,
+          "rpc-media-limit-session",
+        );
+        assert.isFalse(session.canReuseLoadedThread?.(updated.providerThread));
+        assert.instanceOf(
+          yield* Effect.flip(session.resumeThread({ providerThread: updated.providerThread })),
+          ProviderAdapter.ProviderAdapterResumeThreadError,
+        );
+        assert.equal(promptCalls, 1);
       }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });

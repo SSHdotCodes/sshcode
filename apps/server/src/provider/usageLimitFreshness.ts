@@ -44,7 +44,12 @@ export function usageReadingWhileRefreshing(
   const readAt = Date.parse(last.checkedAt);
   if (!Number.isFinite(readAt) || readAt > now) return undefined;
   const windows = usableWindows(last, readAt, now).map(
-    ({ recentPercentPerHour: _pace, ...window }) => window,
+    ({
+      recentPercentPerHour: _pace,
+      recentUsageFlat: _flat,
+      recentPaceComparison: _comparison,
+      ...window
+    }) => window,
   );
   const balance = usableBalance(last, readAt, now);
   if (windows.length === 0 && balance === undefined) return undefined;
@@ -98,7 +103,12 @@ export function withLastUsageReading(
   }
   // The measured pace belonged to that moment; pace warnings must not fire from it.
   const windows = usableWindows(last, readAt, now).map(
-    ({ recentPercentPerHour: _pace, ...window }) => window,
+    ({
+      recentPercentPerHour: _pace,
+      recentUsageFlat: _flat,
+      recentPaceComparison: _comparison,
+      ...window
+    }) => window,
   );
   const balance = usableBalance(last, readAt, now);
   if (windows.length === 0 && balance === undefined) return failed;

@@ -218,3 +218,20 @@ export function createQuestionHistoryProjector() {
     return result;
   };
 }
+
+/**
+ * One frame shape for a card's option pictures, from the pictures' own sizes, so tall
+ * screenshots get a tall frame instead of shrinking inside a wide one. The middle shape wins
+ * and is kept between 3:4 and 2:1 so a sliver or a strip still reads.
+ */
+export function questionTileAspectRatio(
+  images: ReadonlyArray<
+    { readonly width?: number | undefined; readonly height?: number | undefined } | undefined
+  >,
+): number {
+  const ratios = images
+    .flatMap((image) => (image?.width && image.height ? [image.width / image.height] : []))
+    .sort((a, b) => a - b);
+  const middle = ratios[Math.floor(ratios.length / 2)];
+  return middle === undefined ? 16 / 10 : Math.min(2, Math.max(3 / 4, middle));
+}

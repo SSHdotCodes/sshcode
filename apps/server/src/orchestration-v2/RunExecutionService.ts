@@ -377,6 +377,53 @@ export function makeProviderEventRoutingState(input: {
   };
 }
 
+// The pump can run ahead of ingestion. Keep every possible child from the point it is
+// announced, even across handoffs. The ordered router still checks ownership at consumption.
+export function makeProviderSnapshotFilter(
+  identity: ProviderEventRouteIdentity,
+  relatedThreadIds: ReadonlyArray<ThreadId> = [],
+  initialTurnId: ProviderTurnId | null = null,
+) {
+  const threads = new Set([identity.threadId, ...relatedThreadIds]);
+  let rootTurnId = initialTurnId;
+  let ended = false;
+  const possibleOwner = (item: {
+    readonly threadId: ThreadId;
+    readonly runId: OrchestrationV2Run["id"] | null;
+  }) => item.runId === identity.runId || threads.has(item.threadId);
+  return (event: ProviderAdapter.ProviderAdapterV2Event) => {
+    // Once the root ends, even a rejected event can wake a pending background-work check.
+    if (ended) return true;
+    switch (event.type) {
+      case "app_thread.created": {
+        const parent = event.appThread.lineage.parentThreadId;
+        if (parent !== null && threads.has(parent)) threads.add(event.appThread.id);
+        break;
+      }
+      case "subagent.updated":
+        if (event.subagent.runId === identity.runId && event.subagent.childThreadId !== null)
+          threads.add(event.subagent.childThreadId);
+        break;
+      case "provider_turn.updated":
+        if (event.providerTurn.runAttemptId === identity.attemptId)
+          rootTurnId = event.providerTurn.id;
+        break;
+      case "turn.terminal":
+        if (event.providerTurnId === rootTurnId) ended = true;
+        break;
+      case "message.updated":
+        return possibleOwner(event.message);
+      case "turn_item.updated":
+        return possibleOwner(event.turnItem);
+      case "node.updated":
+        return possibleOwner(event.node);
+      case "plan.updated":
+        return possibleOwner(event.plan);
+    }
+    return true;
+  };
+}
+
 export function routeProviderEvent(
   event: ProviderAdapter.ProviderAdapterV2Event,
   input: ProviderEventRouteIdentity,
@@ -1105,9 +1152,19 @@ export const layer: Layer.Layer<
             providerThreadId: input.providerThread.id,
           };
           const eventSubscription =
-            input.session.subscribeEvents === undefined
-              ? { events: input.session.events, close: Effect.void }
-              : yield* input.session.subscribeEvents;
+            input.session.subscribeFilteredEvents &&
+            input.session.providerSession.capabilities.sessions
+              .supportsMultipleProviderThreadsPerSession
+              ? yield* input.session.subscribeFilteredEvents(
+                  makeProviderSnapshotFilter(
+                    routeIdentity,
+                    input.relatedThreadIds,
+                    input.attempt.providerTurnId,
+                  ),
+                )
+              : input.session.subscribeEvents === undefined
+                ? { events: input.session.events, close: Effect.void }
+                : yield* input.session.subscribeEvents;
           const inheritedBackgroundTurnItems = yield* (
             input.loadInheritedBackgroundTurnItems?.() ?? Effect.succeed([])
           ).pipe(
@@ -1533,8 +1590,23 @@ export const layer: Layer.Layer<
             }
             return true;
           });
+          const consumerReleased = yield* Ref.make(false);
+          const releaseConsumer = Ref.modify(consumerReleased, (released) => [
+            !released,
+            true,
+          ]).pipe(
+            Effect.flatMap((shouldRelease) =>
+              shouldRelease
+                ? eventSubscription.close.pipe(
+                    Effect.andThen(
+                      McpSessionRegistry.clearActiveMcpRun(input.run.threadId, input.run.id),
+                    ),
+                  )
+                : Effect.void,
+            ),
+          );
           const filterAssistantEvent = makeAssistantStreamingFilter(responseStreamingMode);
-          const providerEventFiber = yield* eventSubscription.events.pipe(
+          const consumeEvents = eventSubscription.events.pipe(
             Stream.filterEffect((event) =>
               Ref.modify(eventRouting, (state) => routeProviderEvent(event, routeIdentity, state)),
             ),
@@ -1782,44 +1854,72 @@ export const layer: Layer.Layer<
             ),
             // The subscription closes once the run has settled: whatever
             // waits for the close may read the run straight after it.
-            Effect.ensuring(eventSubscription.close),
-            Effect.forkDetach,
+            Effect.ensuring(releaseConsumer),
           );
 
-          // A provider turn is a sign that the session is still alive. Keep
-          // its already-issued MCP credential valid even when the agent goes
-          // a long time between browser-tool calls.
-          yield* McpSessionRegistry.touchActiveMcpThread(input.run.threadId);
-          // A context read that fails costs the agent the apps' notes for
-          // this turn, not the turn itself.
-          const overviewQuestion = isOverviewThreadId(input.run.threadId);
-          const appContext = (
-            overviewQuestion
-              ? []
-              : yield* mcpAppModelContext
-                  .forThread(input.run.threadId)
-                  .pipe(
-                    Effect.catch((cause) =>
-                      Effect.logWarning("Failed to read MCP app model context.", { cause }).pipe(
-                        Effect.as([]),
-                      ),
-                    ),
-                  )
-          ).map((entry) => ({
-            // The item id alone is unique and needs no escaping; server and
-            // tool names are free text that would break the tag Codex wraps
-            // the context in.
-            key: `mcp_app_${entry.itemId.replace(/[^\w.-]/g, "_")}`,
-            text: entry.text,
-          }));
-          // Overview starts every turn knowing what every chat is doing.
-          const overviewText = yield* overviewStatus.forThread(input.run.threadId, input.run.id);
-          if (overviewText !== null) {
-            appContext.unshift({
-              key: OverviewStatus.OVERVIEW_STATUS_CONTEXT_KEY,
-              text: overviewText,
-            });
-          }
+          // Install the consumer's finalizers before Stop can interrupt startup. Bind the active
+          // MCP run before starting the consumer so a fast-ending stream never clears before bind.
+          // Once we submit the turn, the consumer must outlive the startup worker.
+          const prepared = yield* Effect.acquireUseRelease(
+            Effect.gen(function* () {
+              // A provider turn is a sign that the session is still alive. Keep
+              // its already-issued MCP credential valid even when the agent goes
+              // a long time between browser-tool calls, and bind it to this run.
+              yield* McpSessionRegistry.touchActiveMcpThread(input.run.threadId);
+              yield* McpSessionRegistry.bindActiveMcpRun(input.run.threadId, input.run.id);
+              return yield* consumeEvents.pipe(Effect.forkDetach);
+            }),
+            (providerEventFiber) =>
+              Effect.gen(function* () {
+                // A context read that fails costs the agent the apps' notes for
+                // this turn, not the turn itself.
+                const overviewQuestion = isOverviewThreadId(input.run.threadId);
+                const appContext = (
+                  overviewQuestion
+                    ? []
+                    : yield* mcpAppModelContext
+                        .forThread(input.run.threadId)
+                        .pipe(
+                          Effect.catch((cause) =>
+                            Effect.logWarning("Failed to read MCP app model context.", {
+                              cause,
+                            }).pipe(Effect.as([])),
+                          ),
+                        )
+                ).map((entry) => ({
+                  // The item id alone is unique and needs no escaping; server and
+                  // tool names are free text that would break the tag Codex wraps
+                  // the context in.
+                  key: `mcp_app_${entry.itemId.replace(/[^\w.-]/g, "_")}`,
+                  text: entry.text,
+                }));
+                // Overview starts every turn knowing what every chat is doing.
+                const overviewText = yield* overviewStatus.forThread(
+                  input.run.threadId,
+                  input.run.id,
+                );
+                if (overviewText !== null) {
+                  appContext.unshift({
+                    key: OverviewStatus.OVERVIEW_STATUS_CONTEXT_KEY,
+                    text: overviewText,
+                  });
+                }
+                // Check after the context read: ingestion can settle the run while
+                // it awaits. A failed ownership read fails the start below.
+                const shouldStart =
+                  input.shouldStartProviderTurn === undefined
+                    ? Exit.succeed(true)
+                    : yield* Effect.exit(input.shouldStartProviderTurn());
+                if (Exit.isSuccess(shouldStart) && !shouldStart.value) return null;
+                return { providerEventFiber, overviewQuestion, appContext, shouldStart };
+              }),
+            (fiber, exit) =>
+              Exit.isFailure(exit) || exit.value === null
+                ? Fiber.interrupt(fiber).pipe(Effect.andThen(releaseConsumer))
+                : Effect.void,
+          );
+          if (prepared === null) return;
+          const { providerEventFiber, overviewQuestion, appContext, shouldStart } = prepared;
           const turnInput = {
             appThread: input.appThread,
             threadId: input.run.threadId,
@@ -1858,16 +1958,6 @@ export const layer: Layer.Layer<
               : { recoveryHistory: input.recoveryHistory }),
             ...(appContext.length === 0 ? {} : { appContext }),
           };
-          // Check after the context read: ingestion can settle the run while
-          // it awaits. A failed ownership read fails the start below.
-          const shouldStart =
-            input.shouldStartProviderTurn === undefined
-              ? Exit.succeed(true)
-              : yield* Effect.exit(input.shouldStartProviderTurn());
-          if (Exit.isSuccess(shouldStart) && !shouldStart.value) {
-            yield* Fiber.interrupt(providerEventFiber);
-            return;
-          }
 
           const compact =
             input.message.attachments.length === 0 &&

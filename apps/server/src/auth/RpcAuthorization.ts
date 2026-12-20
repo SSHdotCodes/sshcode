@@ -28,6 +28,7 @@ import {
   type AuthEnvironmentScope,
   EnvironmentAuthorizationError,
   RpcScopeAuthorization,
+  scopesGrant,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -59,6 +60,7 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.searchThread]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.searchThreadStream]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.getThreadCatchUp]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: AuthOrchestrationReadScope,
@@ -66,6 +68,8 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.launchThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.startSubagent]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.subagentTakeoverSources]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.takeOverSubagents]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeArchivedShell]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: AuthOrchestrationReadScope,
@@ -176,6 +180,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.projectsEnsureScratch]: AuthOrchestrationOperateScope,
   [WS_METHODS.projectsCreateNew]: AuthOrchestrationOperateScope,
   [WS_METHODS.shellOpenInEditor]: AuthOrchestrationOperateScope,
+  // Which owner apps are installed on this Mac: owner devices only, like opening them.
+  [WS_METHODS.shellMacAppStatus]: AuthSettingsWriteScope,
   [WS_METHODS.filesystemBrowse]: AuthFilesystemReadScope,
   [WS_METHODS.filesystemGetMetadata]: AuthFilesystemReadScope,
   [WS_METHODS.nativeSessionsDiscover]: AuthOrchestrationReadScope,
@@ -296,14 +302,6 @@ export const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {
-  if (
-    method === WS_METHODS.apiKeysManage &&
-    typeof payload === "object" &&
-    payload !== null &&
-    "action" in payload &&
-    payload.action === "list"
-  )
-    return [AuthOrchestrationReadScope];
   if (method === WS_METHODS.serverRetryResourceTelemetry) {
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }
@@ -328,12 +326,86 @@ export const requiredScopesForRpcCall = (
   return [requiredScopeForRpcMethod(method)];
 };
 
+// Only the authenticated outer transport knows whether the owner arrived
+// directly. Neither the RPC payload nor broad provider or terminal scopes
+// establish that fact. The same rule applies to stream subscriptions.
+export const directOwnerMethods: ReadonlySet<string> = new Set([
+  WS_METHODS.providerAuthStart,
+  WS_METHODS.providerAuthRespond,
+  WS_METHODS.providerAuthComplete,
+  WS_METHODS.providerAuthCancel,
+  WS_METHODS.providerAuthLogout,
+  WS_METHODS.providerAuthSubscribe,
+  WS_METHODS.chatGptReconnectProfile,
+  WS_METHODS.chatGptImportProfile,
+  WS_METHODS.chatGptHandoffSubscribe,
+  WS_METHODS.codexAuthCallbackSubscribe,
+  WS_METHODS.serverReplaceProviderCredential,
+  WS_METHODS.serverAcceptAcpRegistryUrlAuth,
+  WS_METHODS.apiKeysManage,
+  WS_METHODS.secretsAnswerRequest,
+  WS_METHODS.ownerPhonesList,
+  WS_METHODS.ownerPhonesRemove,
+  WS_METHODS.ownerPhonesStartPairing,
+  WS_METHODS.serverGetProcessDiagnostics,
+  WS_METHODS.serverGetTraceDiagnostics,
+  WS_METHODS.serverSignalProcess,
+  WS_METHODS.serverGetProcessResourceHistory,
+  WS_METHODS.scheduledTasksRotateWebhookToken,
+  WS_METHODS.previewOpen,
+  WS_METHODS.previewNavigate,
+  WS_METHODS.previewResize,
+  WS_METHODS.previewAdjust,
+  WS_METHODS.previewRefresh,
+  WS_METHODS.previewClose,
+  WS_METHODS.previewList,
+  WS_METHODS.previewClearProfile,
+  WS_METHODS.previewReportProfiles,
+  WS_METHODS.previewReportStatus,
+  WS_METHODS.subscribePreviewEvents,
+]);
+
+/**
+ * The descriptor one connection receives. Only the direct owner may list, drive or stream the
+ * server's browser tabs, so no other connection is told the server hosts them: its client
+ * would offer the browser and ask for tabs on every chat it opens, and be refused each time.
+ */
+export const descriptorForConnection = <
+  D extends {
+    readonly capabilities: {
+      readonly serverBrowser?: boolean;
+      readonly directOwnerConnection?: boolean;
+    };
+  },
+>(
+  descriptor: D,
+  directOwner: boolean,
+): D => {
+  // Clients show "approve on your Mac" instead of an owner action this connection can't do.
+  if (directOwner)
+    return {
+      ...descriptor,
+      capabilities: { ...descriptor.capabilities, directOwnerConnection: true },
+    };
+  const { serverBrowser: _, ...capabilities } = descriptor.capabilities;
+  return { ...descriptor, capabilities: { ...capabilities, directOwnerConnection: false } };
+};
+
 /** Authorizes every RPC on one connection against that connection's session scopes. */
-export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, directOwner = false) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
-    const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
-    return requiredScope === undefined ? effect : Effect.fail(rpcAuthorizationError(requiredScope));
+    const requiredScope = requiredScopes.find((scope) => !scopesGrant(scopes, scope));
+    if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
+    if (!directOwner && directOwnerMethods.has(rpc._tag)) {
+      return Effect.fail(
+        new EnvironmentAuthorizationError({
+          message: "Use a direct owner connection for this action.",
+          ...authScopeRequiredResponse(requiredScopes[0] ?? AuthSettingsWriteScope),
+        }),
+      );
+    }
+    return effect;
   });
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */

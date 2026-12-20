@@ -3,6 +3,7 @@ import { CommandId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 // The dependency-free leaf re-exported by @t3tools/shared/sessionBoxes. Importing
 // the whole barrel here would initialize its classifiers in every wire decoder.
 import { SESSION_AURA_EFFECTS } from "../../shared/src/sessionBoxes/aura.ts";
+import { titleLook } from "../../shared/src/sessionBoxes/titleLook.ts";
 
 export const THREAD_PICTURE_MAX_BYTES = 1024 * 1024;
 const ImageMime = Schema.Literals([
@@ -26,9 +27,14 @@ export const ThreadBackground = Schema.Struct({
   color: Schema.Union([Schema.Literal("auto"), HexColor]),
 });
 export type ThreadBackground = typeof ThreadBackground.Type;
+export const ThreadTitleLook = Schema.String.check(
+  Schema.makeFilter((code) => titleLook(code) !== null),
+);
 export const ThreadAppearance = Schema.Struct({
   picture: Schema.optional(ThreadPicture),
   background: Schema.optional(ThreadBackground),
+  /** Only used for the fields the owner left on Auto. */
+  titleLook: Schema.optional(ThreadTitleLook),
 });
 export type ThreadAppearance = typeof ThreadAppearance.Type;
 export const DetectedThreadPicture = Schema.Struct({

@@ -67,6 +67,7 @@ export interface VerifiedSession {
 }
 
 export interface VerifiedWebSocketTicket extends VerifiedSession {
+  readonly ownerMediaRoute?: string;
   readonly audience?: AuthWebSocketTicketUse;
 }
 
@@ -403,6 +404,7 @@ export class SessionStore extends Context.Service<
       input?: {
         readonly ttl?: Duration.Duration;
         readonly audience?: AuthWebSocketTicketUse;
+        readonly ownerMediaRoute?: string;
         readonly proofKeyThumbprint?: string;
       },
     ) => Effect.Effect<
@@ -467,6 +469,7 @@ const WebSocketClaims = Schema.Struct({
   kind: Schema.Literal("websocket"),
   sid: AuthSessionId,
   aud: Schema.optionalKey(AuthWebSocketTicketUse),
+  omr: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/))),
   jkt: Schema.optionalKey(Schema.String),
   iat: Schema.Number,
   exp: Schema.Number,
@@ -698,6 +701,14 @@ export const make = Effect.gen(function* () {
           cause: new Error("Refused while this Mac requires end-to-end encryption."),
         });
       }
+      if (
+        input?.method === "dpop-access-token" &&
+        (!input.proofKeyThumbprint || input.proofKeyThumbprint.trim().length === 0)
+      ) {
+        return yield* new SessionCredentialIssueError({
+          cause: new Error("DPoP access tokens require a non-empty proof key thumbprint."),
+        });
+      }
       const sessionId = AuthSessionId.make(
         yield* crypto
           .randomUUIDv4()
@@ -878,6 +889,14 @@ export const make = Effect.gen(function* () {
       const claims = yield* decodeSessionClaims(base64UrlDecodeUtf8(encodedPayload)).pipe(
         Effect.mapError((cause) => new InvalidSessionTokenPayloadError({ cause })),
       );
+      if (
+        claims.method === "dpop-access-token" &&
+        (!claims.jkt || claims.jkt.trim().length === 0)
+      ) {
+        return yield* new InvalidSessionTokenPayloadError({
+          cause: new Error("DPoP session token is missing proof key thumbprint."),
+        });
+      }
 
       const observedAt = yield* DateTime.now;
       const expiresAt = DateTime.make(claims.exp);
@@ -895,6 +914,9 @@ export const make = Effect.gen(function* () {
           ),
         );
       if (Option.isNone(row)) {
+        return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
+      }
+      if (row.value.subject !== claims.sub || row.value.method !== claims.method) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
       if (row.value.revokedAt !== null) {
@@ -920,13 +942,15 @@ export const make = Effect.gen(function* () {
       }
 
       // Revocation takes precedence even after a paired session reaches its expiry.
-      if (claims.exp <= observedAt.epochMilliseconds) {
+      const effectiveExpiresAt =
+        row.value.expiresAt.epochMilliseconds < claims.exp ? row.value.expiresAt : expiresAt.value;
+      if (effectiveExpiresAt.epochMilliseconds <= observedAt.epochMilliseconds) {
         return yield* new SessionTokenExpiredError({
           sessionId: claims.sid,
           ...(claims.method === "bearer-access-token" && claims.sub === "one-time-token"
             ? { pairedBearer: true }
             : {}),
-          expiresAt: expiresAt.value,
+          expiresAt: effectiveExpiresAt,
           observedAt,
         });
       }
@@ -936,7 +960,7 @@ export const make = Effect.gen(function* () {
         token,
         method: claims.method,
         client: toClientMetadata(row.value.client),
-        expiresAt: expiresAt.value,
+        expiresAt: effectiveExpiresAt,
         subject: claims.sub,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
@@ -958,6 +982,9 @@ export const make = Effect.gen(function* () {
       kind: "websocket",
       sid: sessionId,
       ...(input?.audience ? { aud: input.audience } : {}),
+      ...(input?.audience === "media" && input.ownerMediaRoute
+        ? { omr: input.ownerMediaRoute }
+        : {}),
       ...(input?.proofKeyThumbprint ? { jkt: input.proofKeyThumbprint } : {}),
       iat: issuedAt.epochMilliseconds,
       exp: expiresAt.epochMilliseconds,
@@ -1069,6 +1096,7 @@ export const make = Effect.gen(function* () {
       subject: row.value.subject,
       scopes: row.value.scopes,
       ...(claims.aud ? { audience: claims.aud } : {}),
+      ...(claims.aud === "media" && claims.omr ? { ownerMediaRoute: claims.omr } : {}),
       ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
     } satisfies VerifiedWebSocketTicket;
   });

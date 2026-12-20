@@ -4,7 +4,14 @@ import {
   effortChoices,
   effortDisplay,
   effortGauge,
+  retainedModelDisplay,
 } from "./composerModelDisplay.ts";
+
+describe("retained picker selection", () => {
+  it("returns undefined for non-retained instances", () => {
+    expect(retainedModelDisplay("opencode", "anthropic/claude-sonnet-4-6", [])).toBeUndefined();
+  });
+});
 
 describe("composer model name", () => {
   it("prefers the catalog short name exactly as provided", () => {
@@ -14,6 +21,9 @@ describe("composer model name", () => {
   });
 
   it.each([
+    ["glm-5-3", "GLM 5.3"],
+    ["GLM 5.4 (Mistral Hosted)", "GLM 5.4"],
+    ["deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash"],
     ["Claude Opus 5.5", "Opus 5.5"],
     ["Anthropic Claude Opus 5.5", "Claude Opus 5.5"],
     ["Anthropic Opus 5.5", "Opus 5.5"],
@@ -23,6 +33,8 @@ describe("composer model name", () => {
     ["GPT-6.2", "GPT-6.2"],
     ["GPT-5.4 Mini", "GPT-5.4 Mini"],
     ["Gemini 4 Neon", "Neon 4"],
+    ["Gemini Helium", "Helium"],
+    ["Gemini Pro", "Gemini Pro"],
     ["Gemini 3.1 Pro (High)", "Gemini 3.1 Pro (High)"],
     ["Gemini 3.8 Flash", "Gemini 3.8 Flash"],
     ["Muse Ember", "Ember"],

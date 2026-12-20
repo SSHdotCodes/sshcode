@@ -10,6 +10,11 @@ import * as Effect from "effect/Effect";
 
 type Requests = Pick<OrchestrationV2ThreadProjection, "runtimeRequests">;
 
+export const pendingUserQuestionIds = ({ runtimeRequests }: Requests) =>
+  runtimeRequests
+    .filter((request) => request.kind === "user_input" && request.status === "pending")
+    .map((request) => request.id);
+
 export const pendingUserQuestion = (
   projection: Requests & Pick<OrchestrationV2ThreadProjection, "turnItems">,
   requestId: RuntimeRequestId,

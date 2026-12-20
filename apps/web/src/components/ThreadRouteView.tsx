@@ -9,6 +9,7 @@ import ChatView from "./ChatView";
 import { ModelComparisonView } from "./ModelComparisonView";
 import { resolveDraftPromotionNavigationTarget, threadHasStarted } from "./ChatView.logic";
 import { waitForDraftHeroTransition } from "./chat/draftHeroTransition";
+import { EnvironmentRecoveryScreen } from "./chat/EnvironmentRecovery";
 import { SidebarInset } from "./ui/sidebar";
 import {
   finalizePromotedDraftThreadByRef,
@@ -24,6 +25,9 @@ import {
   useThreadStatus,
 } from "../state/entities";
 import { environmentShell } from "../state/shell";
+import { environmentCatalog } from "../connection/catalog";
+import { useEnvironmentPresentation } from "../state/presentation";
+import { useAtomCommand } from "../state/use-atom-command";
 import {
   buildThreadRouteParams,
   isThreadRouteSnapshotAuthoritative,
@@ -101,6 +105,11 @@ export function ThreadRouteView({
     serverThreadRef === null ? shellNotReadyAtom : shellReadyAtom(serverThreadRef.environmentId),
   );
   const serverThreadShell = serverThread;
+  // A chat this client never loaded has nothing cached to show while its environment is away.
+  const { presentation: unloadedEnvironment } = useEnvironmentPresentation(
+    target.kind === "server" && serverThreadShell === null ? target.threadRef.environmentId : null,
+  );
+  const retryEnvironment = useAtomCommand(environmentCatalog.retryNow);
   const environmentThreadRefs = useEnvironmentThreadRefs(serverThreadRef?.environmentId ?? null);
   const promotedDraftId = useComposerDraftStore((store) =>
     target.kind === "server" ? store.getDraftIdByRef(target.threadRef) : null,
@@ -209,6 +218,15 @@ export function ThreadRouteView({
         />
       );
     }
+  } else if (renderState === "loading" && serverThreadShell === null && unloadedEnvironment) {
+    const { environmentId, label } = unloadedEnvironment.entry.target;
+    view = (
+      <EnvironmentRecoveryScreen
+        label={label}
+        connection={unloadedEnvironment.connection}
+        onRetry={() => void retryEnvironment(environmentId)}
+      />
+    );
   } else if (renderState === "ready" || (renderState === "loading" && serverThreadShell !== null)) {
     view = serverThreadShell?.source.comparison ? (
       <ModelComparisonView

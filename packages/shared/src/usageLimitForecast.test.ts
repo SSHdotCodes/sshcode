@@ -124,6 +124,26 @@ describe("forecast", () => {
     expect(poolForecast(windows, friday)).toBeNull();
   });
 
+  it("separates a confirmed pause from missing history without suppressing real limits", () => {
+    const busy = weekly(85, at(21, 8));
+    expect(usageWindowForecast(busy, friday)?.kind).toBe("runsOut");
+    const paused = { ...busy, recentUsageFlat: true as const };
+    const forecast = usageWindowForecast(paused, friday)!;
+    expect(forecast.kind).toBe("steady");
+    expect(describeLimitForecast(forecast, friday).warn).toBe(false);
+    expect(limitPaceWarning({ ...paused, recentPercentPerHour: 30 }, friday)).toBeNull();
+    expect(
+      bankedResetTip({ windows: [paused], resetCredits: { availableCount: 1 } }, friday),
+    ).toBeNull();
+    expect(usageWindowForecast({ ...paused, limited: true }, friday)?.kind).toBe("out");
+    expect(usageWindowForecast({ ...paused, usedPercent: 99.5 }, friday)?.kind).toBe("almostOut");
+    const pooled = pool([claude([paused]), claude([{ ...busy, recentPercentPerHour: 15 }], "b")]);
+    expect(poolForecast(pooled.windows, friday)).toMatchObject({
+      kind: "runsOut",
+      at: friday + 2 * 3_600_000,
+    });
+  });
+
   it("uses the recent burst when the weekly average would promise enough room", () => {
     const window = { ...weekly(87, at(17, 9)), recentPercentPerHour: 12 };
     expect(usageWindowForecast({ ...window, recentPercentPerHour: undefined }, friday)?.kind).toBe(

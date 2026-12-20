@@ -59,6 +59,7 @@ export interface LiveReport {
     earliestEventAt: string | null;
     threads: number;
     completedTasks: number;
+    originalTaskLinks: number;
     queries: number;
     parsedPayloadBytes: number;
     skippedPayloads: number;
@@ -200,6 +201,7 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
       earliestEventAt: null,
       threads: 0,
       completedTasks: 0,
+      originalTaskLinks: 0,
       queries: 0,
       parsedPayloadBytes: 0,
       skippedPayloads: 0,
@@ -288,6 +290,10 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
   };
   const payload =
     "CASE WHEN octet_length(payload_json)<=? THEN payload_json ELSE NULL END AS payload_json";
+  // Keep all rows in the bounded partition for cap detection. Only message
+  // and tool rows can contribute to either of the item metrics.
+  const itemPayload =
+    "CASE WHEN type IN ('assistant_message','dynamic_tool') AND octet_length(payload_json)<=? THEN payload_json ELSE NULL END AS payload_json";
   // The materialized inner LIMIT bounds *examined* rows even when time is not indexed.
   const partition = (spec: {
     name: string;
@@ -313,7 +319,7 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
     const rows = query(
       spec.name,
       `WITH bounded AS MATERIALIZED (
-      SELECT ${spec.columns.join(",")}, ${payload} FROM ${spec.table} INDEXED BY ${spec.index}
+      SELECT ${spec.columns.join(",")}, ${spec.table === "orchestration_v2_projection_turn_items" ? itemPayload : payload} FROM ${spec.table} INDEXED BY ${spec.index}
       WHERE ${spec.key}=? ORDER BY ${spec.order} DESC LIMIT ?
     ) SELECT ${columns.join(",")}, 0 AS sampled FROM bounded ${timeFilter}
       UNION ALL SELECT ${columns.map(() => "NULL").join(",")}, COUNT(*) AS sampled FROM bounded LIMIT ?`,
@@ -332,12 +338,13 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
     const tables = new Set(
       db
         .prepare(
-          "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('orchestration_events','orchestration_v2_projection_subagents','orchestration_v2_projection_runs','orchestration_v2_projection_provider_turns','orchestration_v2_projection_run_attempts','orchestration_v2_projection_turn_items') LIMIT 6",
+          "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('orchestration_events','orchestration_v2_projection_subagents','orchestration_v2_projection_runs','orchestration_v2_projection_provider_turns','orchestration_v2_projection_run_attempts','orchestration_v2_projection_turn_items','orchestration_v2_projection_threads') LIMIT 7",
         )
         .all()
         .map((r) => r.name),
     );
-    if (tables.size !== 6)
+    const canReadLineage = tables.has("orchestration_v2_projection_threads");
+    if (tables.size !== (canReadLineage ? 7 : 6))
       throw new Error("Unsupported analytics schema; required v2 tables are unavailable.");
     const latest = query(
       "event-high-water",
@@ -432,6 +439,41 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
           : { rows: [], complete: true };
         const parsedRuns = runs.rows.map((row) => ({ row, data: parse(row) }));
         const attributed = parsedRuns.filter((run) => run.data?.delegatedTaskId === id);
+        // A new child's initial assignment lives on the fork node. Later
+        // assignments in that same chat carry delegatedTaskId on the run.
+        // Do not guess from shared child ids, timestamps, or similar prompts.
+        const first = parsedRuns[0];
+        if (
+          canReadLineage &&
+          child &&
+          task.origin === "app_owned" &&
+          data !== null &&
+          data.remote === undefined &&
+          runs.complete &&
+          parsedRuns.length === 1 &&
+          first?.row.ordinal === 1 &&
+          first.data !== null &&
+          first.data.delegatedTaskId === undefined
+        ) {
+          const [owner] = query(
+            "original-task-owner",
+            `SELECT ${payload} FROM orchestration_v2_projection_threads WHERE thread_id=? LIMIT 1`,
+            [bounds.maxPayloadBytes, child],
+          );
+          const metadata = owner ? parse(owner) : null;
+          const fork = obj(metadata?.forkedFrom);
+          const lineage = obj(metadata?.lineage);
+          if (
+            fork.type === "node" &&
+            fork.nodeId === id &&
+            lineage.relationshipToParent === "subagent" &&
+            lineage.parentThreadId === thread &&
+            lineage.parentEnvironmentId == null
+          ) {
+            attributed.push(first);
+            coverage.originalTaskLinks++;
+          }
+        }
         const runModels = new Set(
           attributed.map((run) => label(obj(run.data?.modelSelection).model)),
         );
@@ -559,6 +601,11 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
           itemsComplete &&= found.complete;
           let lastOrdinal = -1;
           for (const row of found.rows) {
+            if (
+              row.type !== "dynamic_tool" &&
+              (row.type !== "assistant_message" || itemKey.value !== finalRun?.row.run_id)
+            )
+              continue;
             const item = parse(row);
             if (!item) {
               itemsComplete = false;
@@ -570,6 +617,7 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
               if (
                 name &&
                 (name.startsWith("mcp__") ||
+                  name.startsWith("t3-code.") ||
                   source.kind === "integration" ||
                   str(source.key)?.startsWith("mcp:"))
               ) {
@@ -657,7 +705,7 @@ export function renderLiveMarkdown(report: LiveReport): string {
     "",
     `${report.window.from} to ${report.window.to} (exclusive). Source: ${report.source}.`,
     "",
-    `Coverage: ${report.coverage.events} events, ${report.coverage.threads} threads, ${report.coverage.completedTasks} completed tasks; capped=${report.coverage.capped}.`,
+    `Coverage: ${report.coverage.events} events, ${report.coverage.threads} threads, ${report.coverage.completedTasks} completed tasks including ${report.coverage.originalTaskLinks} first runs linked by fork. Capped=${report.coverage.capped}.`,
     `Server-version grouping unavailable: ${report.serverVersion.reason}`,
     "",
     table(report.groups),

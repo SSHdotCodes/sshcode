@@ -109,10 +109,12 @@ export function requestRow(
         id: question.id,
         header: question.header,
         question: question.question,
+        ...(question.image === undefined ? {} : { image: question.image }),
         options: question.options.map((option) => ({
           label: option.label,
           description: option.description,
           ...(option.value === undefined ? {} : { value: option.value }),
+          ...(option.image === undefined ? {} : { image: option.image }),
         })),
         ...(question.multiSelect === undefined ? {} : { multiSelect: question.multiSelect }),
       })),

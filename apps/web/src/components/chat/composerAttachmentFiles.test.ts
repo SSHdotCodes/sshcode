@@ -1,3 +1,4 @@
+import { audioInputLabel } from "@t3tools/shared/audioInput";
 import { EnvironmentId, PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -17,6 +18,30 @@ import {
 } from "./composerAttachmentFiles";
 
 describe("composer attachment files", () => {
+  it("keeps all inline recordings as files and only labels them for a listening model", () => {
+    const files = [
+      ["voice.WAV", "application/octet-stream"],
+      ["dictation.ogg", "audio/ogg"],
+      ["memo.m4a", "audio/mp4"],
+      ["clip.mp3", "audio/mpeg"],
+      ["mic.webm", "audio/webm;codecs=opus"],
+    ].map(([name, type]) => {
+      expect(classifyComposerAttachmentFile({ name: name!, type: type! })).toBe("file");
+      return { type: "file", name: name!, mimeType: type!, sizeBytes: 42 };
+    });
+    expect(audioInputLabel(files, true)).toBe("Audio input · 5 clips");
+    expect(audioInputLabel(files, false)).toBeNull();
+    expect(
+      audioInputLabel(
+        [
+          { ...files[0]!, mimeType: "text/plain" },
+          { ...files[0]!, name: "video.webm", mimeType: "video/webm" },
+        ],
+        true,
+      ),
+    ).toBeNull();
+  });
+
   it("keeps inline non-media files out of the legacy attachment row", () => {
     const environmentId = EnvironmentId.make("env-1");
     const files = [

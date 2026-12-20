@@ -2121,6 +2121,160 @@ it.effect("an agent's auto send steers past its explicitly queued message", () =
   ),
 );
 
+it.effect(
+  "local MCP auto promotes in order behind a starting turn while explicit queue stays queued and compact keeps FIFO",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const name = "mcp-auto-starting-and-compact-fifo";
+        const { steered, layer } = yield* nextTurnSelectionHarness(name);
+        const managerLayer = ThreadManagementService.layer.pipe(
+          Layer.provideMerge(layer),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const manager = yield* ThreadManagementService.ThreadManagementService;
+          const projectId = ProjectId.make(`project:${name}`);
+          const threadId = ThreadId.make(`thread:${name}`);
+          const senderId = ThreadId.make("thread:local-peer-sender");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${name}`),
+            threadId,
+            projectId,
+            title: "Local MCP starting parity",
+            modelSelection: runSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          // First turn is starting (worker not drained yet).
+          const lead = yield* manager.sendToThread({
+            projectId,
+            threadId,
+            commandId: CommandId.make("lead-start"),
+            messageId: MessageId.make("lead-start"),
+            text: "Start lead turn",
+            attachments: [],
+            mode: "auto",
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.equal(lead.run.status, "starting");
+
+          const send = (text: string, mode: "auto" | "queue" | "steer") =>
+            manager.sendToThread({
+              projectId,
+              threadId,
+              commandId: CommandId.make(text),
+              messageId: MessageId.make(text),
+              text,
+              attachments: [],
+              mode,
+              createdBy: "agent",
+              creationSource: "mcp",
+              senderThreadId: senderId,
+            });
+          const explicitQueue = yield* send("explicit-queue", "queue");
+          const autoOne = yield* send("auto-one", "auto");
+          const autoTwo = yield* send("auto-two", "auto");
+          const beforeLive = yield* orchestrator.getThreadProjection(threadId);
+          assert.isTrue(
+            beforeLive.runs.find((run) => run.id === explicitQueue.run.id)?.explicitQueue,
+          );
+          assert.isUndefined(
+            beforeLive.runs.find((run) => run.id === explicitQueue.run.id)?.steerWhenLiveRunId,
+          );
+          assert.equal(
+            beforeLive.runs.find((run) => run.id === autoOne.run.id)?.steerWhenLiveRunId,
+            lead.run.id,
+          );
+          assert.equal(
+            beforeLive.runs.find((run) => run.id === autoTwo.run.id)?.steerWhenLiveRunId,
+            lead.run.id,
+          );
+
+          const promoted = yield* orchestrator
+            .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "turn-item.updated" })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "turn-item.updated" &&
+                  event.payload.type === "user_message" &&
+                  event.payload.messageId === autoTwo.message.id &&
+                  event.payload.inputIntent === "promoted_queued_to_steer",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped({ startImmediately: true }),
+            );
+          yield* worker.drain();
+          yield* Fiber.join(promoted);
+          yield* worker.drain();
+          assert.deepEqual(
+            steered.map((text) => text.split("\n").at(-1)),
+            ["auto-one", "auto-two"],
+          );
+          const afterLive = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            afterLive.runs.filter((run) => run.status === "queued").map((run) => run.id),
+            [explicitQueue.run.id],
+          );
+
+          // On a /compact turn, agent auto messages do NOT set steerWhenLiveRunId and stay FIFO.
+          const compactThreadId = ThreadId.make(`thread:${name}:compact`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${name}:compact`),
+            threadId: compactThreadId,
+            projectId,
+            title: "Compact thread",
+            modelSelection: runSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* manager.sendToThread({
+            projectId,
+            threadId: compactThreadId,
+            commandId: CommandId.make("compact-start"),
+            messageId: MessageId.make("compact-start"),
+            text: "/compact",
+            attachments: [],
+            mode: "auto",
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const behindCompact = yield* manager.sendToThread({
+            projectId,
+            threadId: compactThreadId,
+            commandId: CommandId.make("behind-compact"),
+            messageId: MessageId.make("behind-compact"),
+            text: "After compact",
+            attachments: [],
+            mode: "auto",
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId: senderId,
+          });
+          assert.equal(behindCompact.delivery, "queued");
+          assert.isUndefined(behindCompact.run.steerWhenLiveRunId);
+        }).pipe(Effect.provide(managerLayer));
+      }),
+    ),
+);
+
 it.effect.each(["user", "agent"] as const)(
   "delivers a missed steer on the saved next-turn selection · %s",
   (actor) =>

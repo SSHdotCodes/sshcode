@@ -405,7 +405,6 @@ it.effect("rejects invalid snapshot options with the reason, before selecting a 
       ["includeImage", "false"],
       ["includeImage", 0],
       ["includeImage", null],
-      ["maxChars", 80_000],
     ] as const) {
       const result = yield* server
         .callTool({
@@ -743,6 +742,47 @@ it.effect("bounds explicit diagnostics while retaining semantic refs and task co
         diagnostics: expect.any(Object),
         omitted: expect.any(Array),
       });
+    }),
+  ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("clamps out-of-range snapshot maxChars instead of rejecting", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const longTree = Array.from(
+        { length: 40 },
+        (_, i) => `- button "Item ${i}" [ref=t3-page-e${i}]`,
+      ).join("\n");
+      yield* serveSnapshots("mcp-clamp-maxchars-client", {
+        ...snapshotResult,
+        accessibilityTree: longTree,
+      });
+
+      const low = yield* callSnapshot({ maxChars: 300 });
+      expect(low.isError).toBe(false);
+      expect(low.structuredContent).toMatchObject({
+        omitted: expect.arrayContaining(["maxChars clamped to 500"]),
+      });
+      expect((low.structuredContent as { tree: string }).tree.length).toBeLessThanOrEqual(500);
+      expect((low.structuredContent as { tree: string }).tree.length).toBeGreaterThan(300);
+
+      const high = yield* callSnapshot({ maxChars: 80_000 });
+      expect(high.isError).toBe(false);
+      expect(high.structuredContent).toMatchObject({
+        omitted: expect.arrayContaining(["maxChars clamped to 20000"]),
+      });
+
+      const inRange = yield* callSnapshot({ maxChars: 500 });
+      expect(inRange.isError).toBe(false);
+      expect(
+        ((inRange.structuredContent as { omitted?: readonly string[] }).omitted ?? []).join(" "),
+      ).not.toContain("clamped");
+
+      const maxInRange = yield* callSnapshot({ maxChars: 20_000 });
+      expect(maxInRange.isError).toBe(false);
+      expect(
+        (maxInRange.structuredContent as { omitted?: readonly string[] }).omitted,
+      ).toBeUndefined();
     }),
   ).pipe(Effect.provide(layerTest)),
 );

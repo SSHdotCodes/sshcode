@@ -14,11 +14,15 @@ import * as Path from "effect/Path";
 import { HttpPlatform, HttpServerRequest, HttpServerResponse, Multipart } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 
+import type { PreviewChannel } from "../e2e/E2eSocket.ts";
+import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import { authenticateMediaRequest } from "../auth/http.ts";
+import { canUseOwnerBrowser } from "./OwnerMediaRoute.ts";
 import { assetResponseHeaders } from "../http.ts";
 import { addRoute, defineDispatch, useRouter } from "../http/routeRegistry.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
+import * as E2eRequestSession from "../auth/E2eRequestSession.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 
 const PREVIEW_STREAM_ROUTE_PREFIX = "/api/preview-stream";
@@ -94,17 +98,102 @@ const makeHandler = (browser: ServerBrowser.ServerBrowser["Service"]) =>
     }
     const session = yield* authenticateMediaRequest(AuthOrchestrationReadScope);
     const sessions = yield* SessionStore.SessionStore;
-    const params = url.value.searchParams;
+    return yield* serveSocket(browser, request, session, dispatch, url.value.searchParams).pipe(
+      Effect.raceFirst(
+        sessions
+          .awaitInvalidation(session.sessionId)
+          .pipe(Effect.ignore, Effect.as(HttpServerResponse.empty())),
+      ),
+    );
+  });
+
+/** Called only after the channel matched this exact route, thread and tab.
+ * The outer socket owns revocation. No outer headers or URL credentials apply. */
+export const servePreviewChannel = (
+  browser: ServerBrowser.ServerBrowser["Service"],
+  channel: PreviewChannel,
+) =>
+  Effect.gen(function* () {
+    const { session } = yield* E2eRequestSession.E2eRequestSession;
+    const url = new URL(channel.path, "https://channel.e2e.invalid");
+    const request = HttpServerRequest.fromWeb(
+      new Request(url, { headers: { upgrade: "websocket", connection: "upgrade" } }),
+    );
+    const dispatch = dispatchPreviewStream(request, url);
+    const response =
+      dispatch.branch === "socket" && channel.scopes.includes(AuthOrchestrationReadScope)
+        ? yield* serveSocket(browser, request, session, dispatch, url.searchParams, channel)
+        : HttpServerResponse.empty({ status: 403 });
+    if (response.status >= 400)
+      yield* Effect.promise(() =>
+        channel.stream.respond({ s: response.status }, true).catch(() => undefined),
+      );
+  });
+
+const upgradeSocket = (request: HttpServerRequest.HttpServerRequest) =>
+  Effect.gen(function* () {
+    const incoming = NodeHttpServerRequest.toIncomingMessage(request);
+    // JPEGs are already compressed. Keep pending writes in the bounded socket buffer.
+    delete incoming.headers["sec-websocket-extensions"];
+    const socket = yield* request.upgrade;
+    yield* Effect.addFinalizer(() => Effect.sync(() => incoming.socket.destroy()));
+    const reader = yield* socket.reader;
+    const writer = yield* socket.writer;
+    return { reader, writer, transport: incoming.socket };
+  });
+
+const upgradeChannel = (channel: PreviewChannel) =>
+  Effect.gen(function* () {
+    const { stream, messages } = channel;
+    yield* Effect.tryPromise(() => stream.respond({ s: 101 }));
+    return {
+      // Channel writes wait for stream credit and the outer socket's buffer gate.
+      transport: undefined,
+      reader: {
+        pull: Queue.take(messages).pipe(
+          Effect.map((event): readonly [string | Uint8Array] => {
+            event.take();
+            return [event.message];
+          }),
+        ),
+      },
+      writer: {
+        write: (data: string | Uint8Array | Socket.CloseEvent) =>
+          Effect.tryPromise({
+            try: () =>
+              Socket.isCloseEvent(data)
+                ? stream.closeSocket(data.code, data.reason)
+                : stream.writeMessage(data),
+            catch: (cause) =>
+              new Socket.SocketError({ reason: new Socket.SocketWriteError({ cause }) }),
+          }),
+      },
+    };
+  });
+
+const serveSocket = (
+  browser: ServerBrowser.ServerBrowser["Service"],
+  request: HttpServerRequest.HttpServerRequest,
+  session: AuthenticatedSession,
+  dispatch: Extract<ReturnType<typeof dispatchPreviewStream>, { branch: "socket" }>,
+  params: URLSearchParams,
+  channel?: PreviewChannel,
+) =>
+  Effect.gen(function* () {
+    const encrypted = yield* E2eRequestSession.isInside;
+    if (!canUseOwnerBrowser(session, request, { encrypted }))
+      return HttpServerResponse.empty({ status: 403 });
     // Watching needs read access; driving the page is a preview mutation.
     const canOperate =
-      session.scopes.includes(AuthPreviewOperateScope) && params.get("interactive") !== "false";
+      session.scopes.includes(AuthPreviewOperateScope) &&
+      (!channel || channel.scopes.includes(AuthPreviewOperateScope)) &&
+      params.get("interactive") !== "false";
     const { threadId, tabId } = dispatch;
     if (threadId.length === 0 || tabId.length === 0) {
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        const transport = NodeHttpServerRequest.toIncomingMessage(request).socket;
         const attached = yield* browser
           .attachViewer({
             threadId,
@@ -126,15 +215,9 @@ const makeHandler = (browser: ServerBrowser.ServerBrowser["Service"]) =>
               },
             }),
           );
-        const incoming = NodeHttpServerRequest.toIncomingMessage(request);
-        // JPEGs are already compressed. Disabling deflate also keeps all
-        // pending writes in the socket buffer we bound below, not a zlib queue.
-        delete incoming.headers["sec-websocket-extensions"];
-        const socket = yield* request.upgrade;
-        yield* Effect.addFinalizer(() => Effect.sync(() => transport.destroy()));
-        // The reader performs the upgrade; writes wait for it.
-        const reader = yield* socket.reader;
-        const writer = yield* socket.writer;
+        const { reader, writer, transport } = channel
+          ? yield* upgradeChannel(channel)
+          : yield* upgradeSocket(request);
         // A refused upgrade reads as an auth failure to ticket clients, so a
         // missing tab is a close code they stop on.
         const gone = writer.write(new Socket.CloseEvent(TAB_GONE_CODE, "tab closed"));
@@ -152,14 +235,14 @@ const makeHandler = (browser: ServerBrowser.ServerBrowser["Service"]) =>
         // `write` returns once the frame is queued, so Chromium's ack for each
         // frame waits for the viewer's `ack` message instead.
         const unacknowledged: Array<Effect.Effect<void>> = [];
-        const disconnectSlowViewer = Effect.sync(() => transport.destroy()).pipe(
+        const disconnectSlowViewer = Effect.sync(() => transport?.destroy()).pipe(
           Effect.andThen(Effect.interrupt),
         );
         const write = (data: Uint8Array | string) =>
           Effect.suspend(() => {
             const bytes = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
             // Include the WebSocket frame header in the budget.
-            if (transport.writableLength + bytes + 14 > MAX_SOCKET_BUFFER_BYTES) {
+            if ((transport?.writableLength ?? 0) + bytes + 14 > MAX_SOCKET_BUFFER_BYTES) {
               return disconnectSlowViewer;
             }
             return writer.write(data);
@@ -207,17 +290,13 @@ const makeHandler = (browser: ServerBrowser.ServerBrowser["Service"]) =>
           // Forked: Chromium acks are paced and must not hold up input.
           return ack ? Effect.forkScoped(ack).pipe(Effect.asVoid) : Effect.void;
         };
-        const receiveInput = reader.pull.pipe(
-          Effect.flatMap((chunks) => Effect.forEach(chunks, receive, { discard: true })),
-        );
+        const receiveInput = Effect.gen(function* () {
+          const chunks = yield* reader.pull;
+          yield* Effect.forEach(chunks, receive, { discard: true });
+        });
         return yield* Effect.raceFirst(Effect.forever(sendOutput), Effect.forever(receiveInput));
       }),
     ).pipe(
-      Effect.raceFirst(
-        sessions
-          .awaitInvalidation(session.sessionId)
-          .pipe(Effect.ignore, Effect.as(HttpServerResponse.empty())),
-      ),
       Effect.catchTags({
         ServerBrowserLaunchError: (error) =>
           Effect.logWarning("server preview browser failed to start", { cause: error.cause }).pipe(
@@ -243,7 +322,12 @@ const encodeHostSetup = Schema.encodeSync(Schema.fromJsonString(PreviewStreamHos
 /** `GET /api/preview-stream/download?threadId&tabId&id`: a file a server tab downloaded. */
 const serveDownload = (browser: ServerBrowser.ServerBrowser["Service"], params: URLSearchParams) =>
   Effect.gen(function* () {
-    yield* authenticateMediaRequest(AuthOrchestrationReadScope);
+    const session = yield* authenticateMediaRequest(AuthOrchestrationReadScope);
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    // Inside the encrypted socket, the owner's added phone key counts.
+    const encrypted = yield* E2eRequestSession.isInside;
+    if (!canUseOwnerBrowser(session, request, { encrypted }))
+      return HttpServerResponse.empty({ status: 403 });
     const download = yield* browser.openDownload({
       threadId: params.get("threadId") ?? "",
       tabId: params.get("tabId") ?? "",
@@ -267,8 +351,12 @@ const UPLOAD_MAX_FILES = 20;
  */
 const receiveUpload = (browser: ServerBrowser.ServerBrowser["Service"], params: URLSearchParams) =>
   Effect.gen(function* () {
-    yield* authenticateMediaRequest(AuthPreviewOperateScope);
+    const session = yield* authenticateMediaRequest(AuthPreviewOperateScope);
     const request = yield* HttpServerRequest.HttpServerRequest;
+    // Inside the encrypted socket, the owner's added phone key counts.
+    const encrypted = yield* E2eRequestSession.isInside;
+    if (!canUseOwnerBrowser(session, request, { encrypted }))
+      return HttpServerResponse.empty({ status: 403 });
     const fs = yield* FileSystem.FileSystem;
     const parts = yield* request.multipart.pipe(
       Effect.provideContext(

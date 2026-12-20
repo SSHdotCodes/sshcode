@@ -33,6 +33,13 @@ export type AppNativeStackNavigationOptions = Omit<
   readonly unstable_navigationItemStyle?: unknown;
 };
 
+/**
+ * A screen that pads its own content by the side safe area. Its background, scroll views and
+ * UIKit's header edge effect then run under a side strip, such as the folded iPhone Duo's
+ * status column, instead of stopping short of it like an inset column does.
+ */
+export const SELF_INSET_SCREEN_OPTIONS = { nativeContentInsetHorizontally: false };
+
 function useNativeStackNavigation(): NativeStackNavigationProp<ParamListBase> | null {
   return useNavigation<NativeStackNavigationProp<ParamListBase>>();
 }

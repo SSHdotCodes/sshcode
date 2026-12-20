@@ -1,4 +1,4 @@
-import { hasSavedBearerRoute } from "@t3tools/client-runtime/connection";
+import { hasSavedBearerRoute, routeInUseDisplayUrl } from "@t3tools/client-runtime/connection";
 import { environmentPresentations } from "../../state/presentation";
 import { ConnectionTraceId } from "./ConnectionTraceId";
 import { SymbolView } from "../../components/AppSymbol";
@@ -6,6 +6,7 @@ import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { useCallback, useState } from "react";
 import { Platform, Alert, Pressable, View } from "react-native";
@@ -19,6 +20,7 @@ import { ThemedSwitch } from "../../components/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
 import { environmentStatusText } from "./environmentStatusText";
@@ -55,10 +57,23 @@ export function ConnectionEnvironmentRow(props: {
   const presentation = useAtomValue(
     environmentPresentations.presentationAtom(props.environment.environmentId),
   );
+  const prepared = useAtomValue(
+    environmentSession.preparedConnectionValueAtom(props.environment.environmentId),
+  );
   const [label, setLabel] = useState(presentation?.entry.target.label ?? "");
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const enabled = props.environment.isEnabled && !unsupported;
   const statusLabel = connectionStatusLabel(props.environment);
+  // The header names the route in use; the URL field still edits the saved preferred route.
+  const address =
+    presentation === null
+      ? props.environment.displayUrl
+      : (routeInUseDisplayUrl(
+          presentation.entry,
+          props.environment.connectionState === "connected"
+            ? (Option.getOrNull(prepared)?.target ?? null)
+            : null,
+        ) ?? "");
   const statusTraceId = enabled ? props.environment.connectionErrorTraceId : null;
   // Unsupported is a compatibility note, not a failure, so it stays muted.
   const hasConnectionFailure = enabled && props.environment.connectionError !== null;
@@ -111,9 +126,9 @@ export function ConnectionEnvironmentRow(props: {
               {props.environment.environmentLabel}
             </Text>
           </View>
-          {!props.environment.isRelayManaged && props.environment.displayUrl.trim() ? (
+          {!props.environment.isRelayManaged && address.trim() ? (
             <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-              {props.environment.displayUrl}
+              {address}
             </Text>
           ) : null}
           {statusLabel ? (

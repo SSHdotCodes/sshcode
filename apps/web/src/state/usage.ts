@@ -16,6 +16,7 @@ import {
   type UsageProviderKind,
   type UsageSummaryInput,
 } from "@t3tools/contracts";
+import { createPlanActivityAtom } from "@t3tools/client-runtime/state/usage-contributors";
 import { needsCursorKeychainAccess, refreshUsage } from "@t3tools/client-runtime/state/usage";
 import { resolveUsageAccess } from "@t3tools/client-runtime/state/usage-access";
 import * as Option from "effect/Option";
@@ -28,6 +29,12 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentPresentations } from "./presentation";
 import { serverEnvironment } from "./server";
 import { environmentSession, readEnvironmentScope } from "./session";
+
+export const planActivityAtom = createPlanActivityAtom(
+  serverEnvironment,
+  environmentPresentations,
+  environmentSession,
+);
 
 export interface EnvironmentUsageStatus {
   readonly environmentId: EnvironmentId;

@@ -2,6 +2,8 @@ import { assert, describe, it } from "@effect/vitest";
 import { NodeId, ProviderInstanceId } from "@t3tools/contracts";
 import { Tool } from "effect/ai";
 import * as Context from "effect/Context";
+import * as Schema from "effect/Schema";
+import { deferMcpCatalogFor } from "../../DeferredMcpCatalog.ts";
 import { withCompactAgentCatalog } from "../../EagerAgentToolCatalog.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import { compactDelegateTaskResult } from "../../delegateTaskDetails.ts";
@@ -63,6 +65,24 @@ describe("orchestrator MCP tool guidance", () => {
 
   // These left the always-on orchestration rules on 2026-11-13: the tool an agent loads before
   // calling it carries them, so they must stay in these descriptions.
+  it("gives the same effort rule in full and compact delegation and catalog tools", () => {
+    const line =
+      "Effort defaults to the level the user uses on that model. Keep it unless you have a very specific reason.";
+    for (const tool of [
+      OrchestratorToolkit.tools.delegate_task,
+      OrchestratorToolkit.tools.orchestrator_capabilities,
+    ]) {
+      const description = Tool.getDescription(tool) ?? "";
+      assert.include(description, line);
+      const compact = withCompactAgentCatalog({
+        name: tool.name,
+        description,
+        inputSchema: Tool.getJsonSchema(tool),
+      });
+      assert.include(String(compact.description), line);
+    }
+  });
+
   it("carries the card, monitor and secret rules the orchestration rules leave to tools", () => {
     const text = (tool: Tool.Any) => JSON.stringify(Tool.getJsonSchema(tool)) + tool.description;
     const tools = OrchestratorToolkit.tools;
@@ -156,7 +176,22 @@ describe("orchestrator MCP tool guidance", () => {
     assert.include(OrchestratorToolkit.tools.task_cancel.description ?? "", "later child turns");
   });
 
-  it("advertises auto as required for cross-computer sends in both catalogs", () => {
+  it("keeps queue, team and pace discoverable with cards and live team boards", () => {
+    const tools = ["t3_thread_update", "task_status", "usage_limits"].map((name) => ({ name }));
+    for (const eagerCards of [false, true]) {
+      for (const eagerTeamBoard of [false, true]) {
+        const index = JSON.stringify(
+          deferMcpCatalogFor({ low: true, eagerCards, eagerTeamBoard })(tools),
+        );
+        assert.include(index, "Edit chat metadata & queue");
+        assert.include(index, "next model");
+        assert.include(index, "Read subagent status/report/team");
+        assert.include(index, "Quotas, pace and resets");
+      }
+    }
+  });
+
+  it("advertises auto, steer, and queue (never restart) for cross-computer sends in both catalogs", () => {
     const tool = OrchestratorToolkit.tools.t3_thread_send;
     const definition = {
       name: tool.name,
@@ -166,8 +201,10 @@ describe("orchestrator MCP tool guidance", () => {
     const compact = withCompactAgentCatalog(definition);
     const compactMode = (compact.inputSchema as { properties: { mode: { description?: string } } })
       .properties.mode;
-    assert.include(definition.description ?? "", "Use auto across computers");
-    assert.include(compactMode.description ?? "", "Use auto across computers");
+    assert.include(definition.description ?? "", "Across computers use auto, steer, or queue");
+    assert.include(definition.description ?? "", "never restart");
+    assert.include(compactMode.description ?? "", "Across computers use auto, steer, or queue");
+    assert.include(compactMode.description ?? "", "never restart");
   });
 
   it("documents wait timeout as a parent budget, not a child failure", () => {
@@ -214,10 +251,23 @@ describe("orchestrator MCP tool guidance", () => {
       "Self-contained subagent brief (goal, files/base, constraints, verification).",
       "Task kind: implementation, research, review, design, test, or general.",
       "Absolute checkout path to use or copy",
+      "Default on if shared except research/review. Worktrees opt in.",
       "Exact model id from orchestrator_capabilities",
       "Instance id from orchestrator_capabilities",
     ])
       assert.include(schema, guidance);
+  });
+
+  it("includes research and review exceptions in both delegation catalogs", () => {
+    const definition = {
+      name: DelegateTaskTool.name,
+      description: Tool.getDescription(DelegateTaskTool),
+      inputSchema: advertisedJsonSchema(DelegateTaskTool),
+    };
+    for (const entry of [definition, withCompactAgentCatalog(definition)]) {
+      const schema = entry.inputSchema as { properties: { teamBoard: { description: string } } };
+      assert.match(schema.properties.teamBoard.description, /shared except research\/review/);
+    }
   });
 
   it("publishes an actionable schedule schema and compatibility string branch", () => {
@@ -259,7 +309,7 @@ describe("orchestrator MCP tool guidance", () => {
       >;
     };
     assert.deepEqual(schema.required ?? [], []);
-    assert.hasAllKeys(schema.properties ?? {}, ["name", "names"]);
+    assert.hasAllKeys(schema.properties ?? {}, ["name", "names", "connect"]);
     const names = schema.properties?.names?.anyOf?.find((branch) => branch.type === "array");
     assert.equal(names?.minItems, 1);
     assert.equal(names?.maxItems, 20);
@@ -279,12 +329,16 @@ describe("orchestrator MCP tool guidance", () => {
     assert.hasAllKeys(schema.properties ?? {}, [
       "threadId",
       "action",
+      "target",
       "title",
       "pullRequest",
       "runId",
+      "cursor",
       "clientRequestId",
     ]);
     assert.include(ThreadUpdateTool.description ?? "", "Workspace and branch unsupported");
+    assert.include(ThreadUpdateTool.description ?? "", "target.userNamedModel=true");
+    assert.notInclude(JSON.stringify(schema.properties?.target), "modelPick");
   });
 
   it("discourages polling in task_status and t3_thread_wait and avoids 'helper' wording", () => {
@@ -293,6 +347,9 @@ describe("orchestrator MCP tool guidance", () => {
       "Don't poll running tasks",
     );
     assert.include(OrchestratorToolkit.tools.t3_thread_wait.description ?? "", "Prefer wakes");
+    const status = OrchestratorToolkit.tools.task_status.description ?? "";
+    for (const part of ["team=true", "team=nextCursor", "ack delivery. Team reads never do."])
+      assert.include(status, part);
     for (const tool of Object.values(OrchestratorToolkit.tools)) {
       assert.notInclude((tool.description ?? "").toLowerCase(), "helper", tool.name);
     }

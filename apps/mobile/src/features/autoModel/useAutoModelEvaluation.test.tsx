@@ -169,7 +169,9 @@ it("asks the server's decision model and lets a hard verdict withdraw the quick 
   const key = `draft-${draftKey}`;
   act(() => root.render(<App draftKey={key} text={`  ${PROMPT}  `} />));
   act(() => vi.advanceTimersByTime(AUTO_MODEL_DEBOUNCE_MS));
-  expect(harness.asked).toEqual([{ environmentId, input: { text: PROMPT, attachmentCount: 0 } }]);
+  expect(harness.asked).toEqual([
+    { environmentId, input: { text: PROMPT, attachmentCount: 0, personalize: true } },
+  ]);
   expect(harness.classified).toBe(0);
   await settle();
   expect(harness.decisions).toEqual([0.02]);

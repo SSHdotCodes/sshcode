@@ -8,6 +8,7 @@ import {
   type ThreadLinkedPullRequest,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { cloneElement, type ReactElement, type ReactNode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
@@ -227,6 +228,30 @@ it("does not launch an editor after revocation during a native context menu", as
     choose("open");
   });
   expect(state.openEditor).not.toHaveBeenCalled();
+});
+
+it("says once that a file could not open, whether the editor fails or throws", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  state.openEditor.mockResolvedValueOnce(
+    AsyncResult.failure(Cause.fail(new Error("Editor exited"))),
+  );
+  state.choose.mockResolvedValue("open");
+  await renderMarkdown("[Readme](docs/readme.md)");
+  await openContextMenu();
+  expect(state.toast).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "error",
+      title: "Unable to open file",
+      description: "Editor exited",
+    }),
+  );
+
+  state.openEditor.mockRejectedValueOnce(new Error("Bridge closed"));
+  await openContextMenu();
+  expect(state.toast).toHaveBeenCalledTimes(2);
+  expect(state.toast).toHaveBeenLastCalledWith(
+    expect.objectContaining({ title: "Unable to open file", description: "Bridge closed" }),
+  );
 });
 
 it("does not reveal a file after revocation during its workspace lookup", async () => {

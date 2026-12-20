@@ -5,11 +5,14 @@ import { useSyncedAgentBehavior } from "./agents/useSyncedAgentBehavior";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { useAuth, useUser } from "@clerk/expo";
 import { useNavigation } from "@react-navigation/native";
-import type { ReactNode } from "react";
-import { Platform, View } from "react-native";
+import { useMemo, useState, type ReactNode } from "react";
+import { Platform, Pressable, TextInput, View } from "react-native";
 import { deriveProjectGroupLabel } from "@t3tools/client-runtime/state/project-grouping";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { SymbolView } from "../../components/AppSymbol";
+import { AppText as Text } from "../../components/AppText";
+import { usePrivacyLabel } from "../../state/use-privacy-mode";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { NativeHeaderToolbar, NativeStackScreenOptions } from "../../native/StackHeader";
@@ -25,6 +28,12 @@ import {
   SettingsEnvironmentFilterHeader,
 } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
+import {
+  describeSettingsReach,
+  filterSettingsIndexSections,
+  visibleSettingsIndexSections,
+  type SettingsIndexEntry,
+} from "./settingsIndex.logic";
 
 export function SettingsRouteScreen() {
   const navigation = useNavigation();
@@ -75,7 +84,6 @@ function ConfiguredSettingsRouteScreen() {
 
   return (
     <SettingsIndexSections
-      showNotifications
       accountRow={
         <SettingsRow
           icon="person.crop.circle"
@@ -147,24 +155,333 @@ function OverviewSwitchRow() {
       icon={{ ios: "binoculars", android: "visibility" }}
       iconTint={SETTINGS_TINT.red}
       label="Overview"
-      subtitle="What waits on you across your chats, and questions about them."
+      subtitle="See job updates across computers, answer requests and ask about your chats."
       value={enabled}
       onValueChange={setEnabled}
     />
   );
 }
 
-function SettingsIndexSections(props: {
-  readonly accountRow?: ReactNode;
-  readonly showNotifications?: boolean;
-}) {
-  const insets = useSafeAreaInsets();
-  const { savedConnectionsById } = useSavedRemoteConnections();
-  const navigation = useNavigation();
-  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
+/** Workflows' switch; saved on the selected environments. */
+function WorkflowsSwitchRow(props: { readonly disabledForProject: boolean }) {
+  const { selectedTargets } = useSettingsEnvironmentFilter();
   const [workflowsEnabled, setWorkflowsEnabled, canEditWorkflows] = useWorkflowsEnabled(
     selectedTargets.map((target) => target.environmentId),
   );
+  return (
+    <SettingsSwitchRow
+      icon="arrow.triangle.branch"
+      iconTint={SETTINGS_TINT.teal}
+      label="Workflows (beta)"
+      subtitle="Draw a team of agents and follow its work."
+      value={workflowsEnabled}
+      disabled={!canEditWorkflows || props.disabledForProject}
+      onValueChange={setWorkflowsEnabled}
+    />
+  );
+}
+
+/** One landing row by id; `SETTINGS_INDEX_SECTIONS` decides order, label and availability. */
+function SettingsIndexEntryRow(props: {
+  readonly entry: SettingsIndexEntry;
+  readonly accountRow: ReactNode;
+  readonly noServerTargets: boolean;
+  readonly projectLabel: string;
+  readonly projectSelected: boolean;
+  readonly environmentCount: number;
+}) {
+  const navigation = useNavigation();
+  const { entry, noServerTargets } = props;
+  const label = entry.label;
+  switch (entry.id) {
+    case "project-overview":
+      return (
+        <SettingsRow
+          icon="folder"
+          tint={SETTINGS_TINT.blue}
+          label={label}
+          value={props.projectLabel}
+          valuePosition="below"
+          target="SettingsProjectOverview"
+        />
+      );
+    case "appearance":
+      return (
+        <SettingsRow
+          icon="paintpalette"
+          tint={SETTINGS_TINT.indigo}
+          label={label}
+          target="SettingsAppearance"
+        />
+      );
+    case "chats":
+      return (
+        <SettingsRow
+          icon="text.bubble"
+          tint={SETTINGS_TINT.blue}
+          label={label}
+          target="SettingsThreads"
+        />
+      );
+    case "notifications":
+      return (
+        <SettingsRow
+          icon="bell.badge"
+          tint={SETTINGS_TINT.red}
+          label={label}
+          target="SettingsNotifications"
+        />
+      );
+    case "keyboard":
+      return (
+        <SettingsRow
+          icon="keyboard"
+          tint={SETTINGS_TINT.gray}
+          label={label}
+          target="SettingsKeyboard"
+        />
+      );
+    case "microphone":
+      return (
+        <SettingsRow
+          icon="mic"
+          tint={SETTINGS_TINT.orange}
+          label={label}
+          target="SettingsMicrophone"
+        />
+      );
+    case "bottom-bar":
+      return (
+        <SettingsRow
+          icon="slider.horizontal.3"
+          tint={SETTINGS_TINT.teal}
+          label={label}
+          target="SettingsStatusAccessory"
+        />
+      );
+    case "archived":
+      return (
+        <SettingsRow
+          icon="archivebox"
+          tint={SETTINGS_TINT.brown}
+          label={label}
+          target="SettingsArchive"
+        />
+      );
+    case "agents":
+      return <AgentsSettingsRow disabled={noServerTargets} />;
+    case "bots":
+      return <BotsSettingsRow disabled={noServerTargets} />;
+    case "new-chats":
+      return (
+        <SettingsRow
+          icon="text.bubble"
+          tint={SETTINGS_TINT.green}
+          label={label}
+          target="SettingsEnvironmentNewThreads"
+          disabled={noServerTargets}
+        />
+      );
+    case "provider-accounts":
+      return (
+        <SettingsRow
+          icon="person.crop.circle"
+          tint={SETTINGS_TINT.cyan}
+          label={label}
+          target="SettingsProviderAccounts"
+          disabled={noServerTargets}
+        />
+      );
+    case "model-rankings":
+      return (
+        <SettingsRow
+          icon="star"
+          tint={SETTINGS_TINT.yellow}
+          label={label}
+          onPress={() =>
+            navigation.navigate("SettingsSheet", {
+              screen: "SettingsContent",
+              params: { screen: "SettingsModelRankings" },
+            })
+          }
+          disabled={noServerTargets}
+        />
+      );
+    case "tools":
+      return (
+        <SettingsRow
+          icon="hammer"
+          tint={SETTINGS_TINT.graphite}
+          label={label}
+          disabled={noServerTargets}
+          onPress={() =>
+            navigation.navigate("SettingsSheet", {
+              screen: "SettingsContent",
+              params: { screen: "SettingsTools" },
+            })
+          }
+        />
+      );
+    case "skills":
+      return (
+        <SettingsRow
+          icon="sparkles"
+          tint={SETTINGS_TINT.purple}
+          label={label}
+          onPress={() =>
+            navigation.navigate("SettingsSheet", {
+              screen: "SettingsContent",
+              params: { screen: "SettingsSkills" },
+            })
+          }
+        />
+      );
+    case "computer-use":
+      return (
+        <SettingsRow
+          icon="desktopcomputer"
+          tint={SETTINGS_TINT.indigo}
+          label={label}
+          disabled={noServerTargets}
+          onPress={() =>
+            navigation.navigate("SettingsSheet", {
+              screen: "SettingsContent",
+              params: { screen: "SettingsComputerUse" },
+            })
+          }
+        />
+      );
+    case "agent-behavior":
+      return (
+        <SettingsRow
+          icon="text.alignleft"
+          tint={SETTINGS_TINT.orange}
+          label={label}
+          target="SettingsEnvironmentAgentBehavior"
+          disabled={noServerTargets}
+        />
+      );
+    case "scheduled-tasks":
+      return (
+        <SettingsRow
+          icon="clock"
+          tint={SETTINGS_TINT.pink}
+          label={label}
+          target="SettingsScheduledTasks"
+        />
+      );
+    case "account":
+      return props.accountRow;
+    case "environments":
+      return (
+        <SettingsRow
+          icon="desktopcomputer"
+          tint={SETTINGS_TINT.blue}
+          label={label}
+          value={`${props.environmentCount}`}
+          valuePosition="trailing"
+          target="SettingsEnvironments"
+        />
+      );
+    case "maintenance":
+      return (
+        <SettingsRow
+          icon="arrow.clockwise"
+          tint={SETTINGS_TINT.gray}
+          label={label}
+          target="SettingsEnvironmentMaintenance"
+          disabled={noServerTargets}
+        />
+      );
+    case "source-control":
+      return (
+        <SettingsRow
+          icon="arrow.triangle.branch"
+          tint={SETTINGS_TINT.orange}
+          label={label}
+          target="SettingsEnvironmentSourceControl"
+          disabled={noServerTargets}
+        />
+      );
+    case "overview":
+      return <OverviewSwitchRow />;
+    case "workflows":
+      return <WorkflowsSwitchRow disabledForProject={props.projectSelected} />;
+    case "notes":
+      return (
+        <SettingsRow
+          icon="checklist"
+          tint={SETTINGS_TINT.yellow}
+          label={label}
+          target="SettingsNotes"
+        />
+      );
+    case "usage":
+      return (
+        <SettingsRow
+          icon="chart.bar.xaxis"
+          tint={SETTINGS_TINT.green}
+          label={label}
+          target="SettingsUsage"
+        />
+      );
+    case "about":
+      return (
+        <SettingsRow
+          icon="info.circle"
+          tint={SETTINGS_TINT.gray}
+          label={label}
+          target="SettingsAbout"
+        />
+      );
+  }
+}
+
+/** Narrows the landing in place; the field stays above the list like the Settings app's. */
+function SettingsIndexSearchField(props: {
+  readonly value: string;
+  readonly onChangeText: (value: string) => void;
+}) {
+  return (
+    <View className="min-h-11 flex-row items-center gap-2 rounded-full bg-grouped-card pl-3.5 pr-1">
+      <SymbolView
+        name="magnifyingglass"
+        size={16}
+        tintColorClassName="accent-icon-subtle"
+        type="monochrome"
+      />
+      <TextInput
+        accessibilityLabel="Search settings"
+        autoCapitalize="none"
+        autoCorrect={false}
+        className="min-h-11 min-w-0 flex-1 px-0 py-0 text-base text-foreground"
+        onChangeText={props.onChangeText}
+        placeholder="Search settings"
+        placeholderTextColorClassName="accent-placeholder"
+        returnKeyType="search"
+        value={props.value}
+      />
+      {props.value.length > 0 ? (
+        <Pressable
+          accessibilityLabel="Clear settings search"
+          accessibilityRole="button"
+          className="size-9 items-center justify-center"
+          hitSlop={4}
+          onPress={() => props.onChangeText("")}
+        >
+          <SymbolView name="xmark.circle.fill" size={17} tintColorClassName="accent-icon-subtle" />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function SettingsIndexSections(props: { readonly accountRow?: ReactNode }) {
+  const insets = useSafeAreaInsets();
+  const privateLabel = usePrivacyLabel();
+  const { savedConnectionsById } = useSavedRemoteConnections();
+  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
+  const [query, setQuery] = useState("");
   const noServerTargets = selectedTargets.length === 0;
   const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
   const scopedProjectMembers =
@@ -180,219 +497,86 @@ function SettingsIndexSections(props: {
           members: scopedProjectMembers,
         })
       : (selectedProject?.label ?? "Unavailable project");
+  const hasCloud = hasCloudPublicConfig();
+  const sections = useMemo(
+    () =>
+      visibleSettingsIndexSections({
+        hasProject: selectedProjectKey !== null,
+        hasCloud,
+        isIos: Platform.OS === "ios",
+        isPad: Platform.OS === "ios" && Platform.isPad,
+      }),
+    [hasCloud, selectedProjectKey],
+  );
+  const shownSections = useMemo(
+    () => filterSettingsIndexSections(query, sections),
+    [query, sections],
+  );
+  // The environments the server-backed rows edit, so a change's reach is
+  // visible before opening the scope filter.
+  const reach = describeSettingsReach({
+    environmentLabels: selectedTargets.map((target) =>
+      privateLabel("Computer", target.environmentId, target.label),
+    ),
+    projectLabel:
+      selectedProjectKey === null
+        ? null
+        : privateLabel("Project", selectedProjectKey, projectLabel),
+  });
   return (
     <View collapsable={false} className="flex-1 bg-sheet">
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
+        keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         className="flex-1"
         contentContainerClassName="gap-4 px-5 pt-4 ios:gap-5"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        {selectedProjectKey !== null ? (
-          <SettingsSection title="Project">
-            <SettingsRow
-              icon="folder"
-              tint={SETTINGS_TINT.blue}
-              label="Overview"
-              value={projectLabel}
-              valuePosition="below"
-              target="SettingsProjectOverview"
-            />
+        <View className="gap-2">
+          <SettingsIndexSearchField value={query} onChangeText={setQuery} />
+          <Text
+            className={
+              Platform.OS === "android"
+                ? "px-4 text-sm text-foreground-muted"
+                : "px-2 text-sm text-foreground-muted"
+            }
+          >
+            {reach}
+          </Text>
+        </View>
+
+        {shownSections.map((section) => (
+          <SettingsSection key={section.title} title={section.title} separated={section.separated}>
+            {section.entries.map((entry) => (
+              <SettingsIndexEntryRow
+                key={entry.id}
+                entry={entry}
+                accountRow={props.accountRow}
+                noServerTargets={noServerTargets}
+                projectLabel={projectLabel}
+                projectSelected={selectedProjectKey !== null}
+                environmentCount={Object.keys(savedConnectionsById).length}
+              />
+            ))}
           </SettingsSection>
+        ))}
+
+        {shownSections.length === 0 ? (
+          <View accessibilityLiveRegion="polite" className="items-center gap-2 px-6 py-10">
+            <Text className="text-center text-base text-foreground-muted">
+              No settings match “{query.trim()}”
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              className="min-h-11 justify-center px-4 active:opacity-60"
+              onPress={() => setQuery("")}
+            >
+              <Text className="font-t3-medium text-primary-text">Show all settings</Text>
+            </Pressable>
+          </View>
         ) : null}
-
-        <SettingsSection title="Basics" separated>
-          <SettingsRow
-            icon="paintpalette"
-            tint={SETTINGS_TINT.indigo}
-            label="Appearance"
-            target="SettingsAppearance"
-          />
-          <SettingsRow
-            icon="text.bubble"
-            tint={SETTINGS_TINT.blue}
-            label="Chats"
-            target="SettingsThreads"
-          />
-          {props.showNotifications ? (
-            <SettingsRow
-              icon="bell.badge"
-              tint={SETTINGS_TINT.red}
-              label="Notifications"
-              target="SettingsNotifications"
-            />
-          ) : null}
-          {Platform.OS === "ios" ? (
-            <SettingsRow
-              icon="keyboard"
-              tint={SETTINGS_TINT.gray}
-              label="Keyboard"
-              target="SettingsKeyboard"
-            />
-          ) : null}
-          {Platform.OS === "ios" ? (
-            <SettingsRow
-              icon="mic"
-              tint={SETTINGS_TINT.orange}
-              label="Microphone"
-              target="SettingsMicrophone"
-            />
-          ) : null}
-          {Platform.OS === "ios" && !Platform.isPad ? (
-            <SettingsRow
-              icon="slider.horizontal.3"
-              tint={SETTINGS_TINT.teal}
-              label="Bottom bar"
-              target="SettingsStatusAccessory"
-            />
-          ) : null}
-          <SettingsRow
-            icon="archivebox"
-            tint={SETTINGS_TINT.brown}
-            label="Archived chats"
-            target="SettingsArchive"
-          />
-        </SettingsSection>
-
-        <SettingsSection title="Agents & models" separated>
-          <AgentsSettingsRow disabled={noServerTargets} />
-          <BotsSettingsRow disabled={noServerTargets} />
-          <SettingsRow
-            icon="text.bubble"
-            tint={SETTINGS_TINT.green}
-            label="New chats"
-            target="SettingsEnvironmentNewThreads"
-            disabled={noServerTargets}
-          />
-          <SettingsRow
-            icon="person.crop.circle"
-            tint={SETTINGS_TINT.cyan}
-            label="Provider accounts"
-            target="SettingsProviderAccounts"
-            disabled={noServerTargets}
-          />
-          <SettingsRow
-            icon="star"
-            tint={SETTINGS_TINT.yellow}
-            label="Model family rankings"
-            onPress={() =>
-              navigation.navigate("SettingsSheet", {
-                screen: "SettingsContent",
-                params: { screen: "SettingsModelRankings" },
-              })
-            }
-            disabled={noServerTargets}
-          />
-          <SettingsRow
-            icon="hammer"
-            tint={SETTINGS_TINT.graphite}
-            label="Tools"
-            disabled={noServerTargets}
-            onPress={() =>
-              navigation.navigate("SettingsSheet", {
-                screen: "SettingsContent",
-                params: { screen: "SettingsTools" },
-              })
-            }
-          />
-          <SettingsRow
-            icon="sparkles"
-            tint={SETTINGS_TINT.purple}
-            label="Skills"
-            onPress={() =>
-              navigation.navigate("SettingsSheet", {
-                screen: "SettingsContent",
-                params: { screen: "SettingsSkills" },
-              })
-            }
-          />
-          <SettingsRow
-            icon="desktopcomputer"
-            tint={SETTINGS_TINT.indigo}
-            label="Computer use"
-            disabled={noServerTargets}
-            onPress={() =>
-              navigation.navigate("SettingsSheet", {
-                screen: "SettingsContent",
-                params: { screen: "SettingsComputerUse" },
-              })
-            }
-          />
-          <SettingsRow
-            icon="text.alignleft"
-            tint={SETTINGS_TINT.orange}
-            label="Agent behavior"
-            target="SettingsEnvironmentAgentBehavior"
-            disabled={noServerTargets}
-          />
-          <SettingsRow
-            icon="clock"
-            tint={SETTINGS_TINT.pink}
-            label="Scheduled tasks"
-            target="SettingsScheduledTasks"
-          />
-        </SettingsSection>
-
-        <SettingsSection title="Machines" separated>
-          {props.accountRow}
-          <SettingsRow
-            icon="desktopcomputer"
-            tint={SETTINGS_TINT.blue}
-            label="Environments"
-            value={`${Object.keys(savedConnectionsById).length}`}
-            valuePosition="trailing"
-            target="SettingsEnvironments"
-          />
-          <SettingsRow
-            icon="arrow.clockwise"
-            tint={SETTINGS_TINT.gray}
-            label="Maintenance"
-            target="SettingsEnvironmentMaintenance"
-            disabled={noServerTargets}
-          />
-        </SettingsSection>
-
-        <SettingsSection title="Integrations">
-          <SettingsRow
-            icon="arrow.triangle.branch"
-            tint={SETTINGS_TINT.orange}
-            label="Source control"
-            target="SettingsEnvironmentSourceControl"
-            disabled={noServerTargets}
-          />
-        </SettingsSection>
-
-        <SettingsSection title="More" separated>
-          <OverviewSwitchRow />
-          <SettingsSwitchRow
-            icon="arrow.triangle.branch"
-            iconTint={SETTINGS_TINT.teal}
-            label="Workflows (beta)"
-            subtitle="Draw a team of agents and follow its work."
-            value={workflowsEnabled}
-            disabled={!canEditWorkflows || selectedProjectKey !== null}
-            onValueChange={setWorkflowsEnabled}
-          />
-          <SettingsRow
-            icon="checklist"
-            tint={SETTINGS_TINT.yellow}
-            label="Notes"
-            target="SettingsNotes"
-          />
-          <SettingsRow
-            icon="chart.bar.xaxis"
-            tint={SETTINGS_TINT.green}
-            label="Usage"
-            target="SettingsUsage"
-          />
-          <SettingsRow
-            icon="info.circle"
-            tint={SETTINGS_TINT.gray}
-            label="About SSHCode"
-            target="SettingsAbout"
-          />
-        </SettingsSection>
       </ScrollView>
     </View>
   );

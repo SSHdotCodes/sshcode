@@ -22,14 +22,19 @@ import {
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
 import { type AppSymbolName, SymbolView } from "../../components/AppSymbol";
-import { MaskedView } from "@expo/ui/community/masked-view";
-import type { LegendListRef } from "@legendapp/list/react-native";
+import {
+  LiveWorkIndicator,
+  WorkRowVisibleContext,
+  WorkSweep,
+  useWorkMotion,
+} from "./LiveWorkIndicator";
+import { useViewabilityAmount, type LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
-import { StackActions, useIsFocused, useNavigation } from "@react-navigation/native";
+import { StackActions, useNavigation } from "@react-navigation/native";
 import {
   memo,
+  use,
   useCallback,
-  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -38,18 +43,11 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import {
-  AccessibilityInfo,
-  AppState,
-  type ColorValue,
-  Linking,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  View,
-} from "react-native";
+import { type ColorValue, Linking, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import {
+  AGENT_MODEL_NOTICE_PREFIX,
+  SUBAGENTS_MOVED_NOTICE_PREFIX,
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type EnvironmentId,
@@ -106,26 +104,18 @@ import type { MarkdownImageRenderer } from "../../native/SelectableMarkdownText"
 import type { FilePreviewSource } from "../../components/FilePreviewModal";
 import { FilePreviewGallery } from "../../components/FilePreviewGallery";
 import { ThreadMarkdownImage } from "./ThreadMarkdownImage";
+import { failedCommandExitCode, workLabelEllipsizeMode } from "./work-log-text";
 import Animated, {
-  cancelAnimation,
-  Easing,
   FadeIn,
   FadeOut,
   LinearTransition,
   ReduceMotion,
   useAnimatedStyle,
   useSharedValue,
-  withDelay,
-  withRepeat,
-  withSequence,
   withTiming,
 } from "react-native-reanimated";
 import { useMediaAssetUrl } from "../../state/useMediaAssetUrl";
 
-const SHIMMER_WIDTH = 72;
-const SHIMMER_SWEEP_MS = 1_350;
-const SHIMMER_PAUSE_MS = 1_450;
-const SHIMMER_ICON_AND_GAP_WIDTH = 30;
 export const THREAD_DISCLOSURE_TRANSITION_MS = 180;
 const WORK_LOG_LAYOUT_TRANSITION = LinearTransition.duration(
   THREAD_DISCLOSURE_TRANSITION_MS,
@@ -146,9 +136,8 @@ export function WorkLogIcon(props: {
   readonly icon: WorkContentIcon;
   readonly color: ColorValue;
   readonly colorClassName?: string;
-  readonly highlighted?: boolean;
 }) {
-  const colorClassName = props.highlighted ? "accent-foreground" : props.colorClassName;
+  const { colorClassName } = props;
   if (props.icon === "t3-code") {
     return (
       <AppMark height={10} {...(colorClassName ? { colorClassName } : { color: props.color })} />
@@ -224,60 +213,9 @@ export function ThreadDisclosureChevron(props: {
   );
 }
 
-function ShimmerWorkContent(props: {
-  readonly textClassName?: string;
-  readonly compact?: boolean;
-  readonly environmentId?: EnvironmentId;
-  readonly highlighted: boolean;
-  readonly icon: WorkContentIcon;
-  readonly iconSubtleColor: ColorValue;
-  readonly label: string;
-  readonly onTextLayout?: ComponentProps<typeof Text>["onTextLayout"];
-  readonly ellipsizeMode?: "head" | "tail";
-  readonly showIcon: boolean;
-  readonly themeAppearance?: "light" | "dark";
-  readonly toolIcon?: ToolActivityIcon;
-}) {
-  return (
-    <View className="flex-row items-center gap-1.5">
-      {props.showIcon ? (
-        <View className="h-6 w-6 shrink-0 items-center justify-center">
-          {props.toolIcon && props.environmentId ? (
-            <ToolActivityIconView
-              environmentId={props.environmentId}
-              icon={props.toolIcon}
-              fallback={props.icon}
-              fallbackColor={props.iconSubtleColor}
-              themeAppearance={props.themeAppearance ?? "light"}
-            />
-          ) : (
-            <WorkLogIcon
-              icon={props.icon}
-              color={props.iconSubtleColor}
-              highlighted={props.highlighted}
-            />
-          )}
-        </View>
-      ) : null}
-      <Text
-        className={cn(
-          "min-w-0 shrink",
-          props.compact ? "text-xs" : "text-sm",
-          props.highlighted ? "text-foreground" : "text-foreground-muted",
-          props.textClassName,
-        )}
-        numberOfLines={1}
-        ellipsizeMode={props.ellipsizeMode}
-        onTextLayout={props.onTextLayout}
-      >
-        {props.label}
-      </Text>
-    </View>
-  );
-}
-
 export function ShimmeringWorkContent(props: {
-  readonly ellipsizeMode?: "head" | "tail";
+  readonly visible?: boolean;
+  readonly ellipsizeMode?: "head" | "middle" | "tail";
   readonly className?: string;
   readonly textClassName?: string;
   /** Secondary line: no icon slot, caption size. */
@@ -290,131 +228,49 @@ export function ShimmeringWorkContent(props: {
   readonly themeAppearance?: "light" | "dark";
   readonly toolIcon?: ToolActivityIcon;
 }) {
-  const [availableWidth, setAvailableWidth] = useState(0);
-  const [textWidth, setTextWidth] = useState(0);
-  const [appIsActive, setAppIsActive] = useState(AppState.currentState === "active");
-  const [reducedMotion, setReducedMotion] = useState(true);
-  const screenIsFocused = useIsFocused();
-  const progress = useSharedValue(0);
-  const gradientId = `work-shimmer-${useId().replaceAll(":", "")}`;
-  const contentWidth = Math.min(
-    availableWidth,
-    (props.showIcon ? SHIMMER_ICON_AND_GAP_WIDTH : 0) + Math.ceil(textWidth),
-  );
-
-  useEffect(() => {
-    const subscription = AppState.addEventListener("change", (state) => {
-      setAppIsActive(state === "active");
-    });
-    return () => subscription.remove();
-  }, []);
-
-  useEffect(() => {
-    void AccessibilityInfo.isReduceMotionEnabled().then(setReducedMotion);
-    const subscription = AccessibilityInfo.addEventListener(
-      "reduceMotionChanged",
-      setReducedMotion,
-    );
-    return () => subscription.remove();
-  }, []);
-
-  useEffect(() => {
-    cancelAnimation(progress);
-    progress.value = 0;
-    if (contentWidth <= 0 || reducedMotion || !appIsActive || !screenIsFocused) return;
-
-    progress.value = withRepeat(
-      withSequence(
-        withTiming(1, {
-          duration: SHIMMER_SWEEP_MS,
-          easing: Easing.linear,
-          reduceMotion: ReduceMotion.Never,
-        }),
-        withDelay(
-          SHIMMER_PAUSE_MS,
-          withTiming(0, { duration: 0, reduceMotion: ReduceMotion.Never }),
-        ),
-      ),
-      -1,
-      false,
-      undefined,
-      ReduceMotion.Never,
-    );
-    return () => cancelAnimation(progress);
-  }, [appIsActive, contentWidth, progress, reducedMotion, screenIsFocused]);
-
-  const sweepStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: -SHIMMER_WIDTH + progress.value * (contentWidth + SHIMMER_WIDTH) }],
-  }));
-  const counterSweepStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: SHIMMER_WIDTH - progress.value * (contentWidth + SHIMMER_WIDTH) }],
-  }));
-
+  const { playState } = useWorkMotion(props.visible);
+  // Keep app and website artwork in its own slot. A foreground wash would
+  // obscure its colours and mounting it again in the mask would load it twice.
+  const artwork =
+    props.showIcon && props.toolIcon && props.environmentId ? (
+      <WorkLogIconSlot>
+        <ToolActivityIconView
+          environmentId={props.environmentId}
+          icon={props.toolIcon}
+          fallback={props.icon}
+          fallbackColor={props.iconSubtleColor}
+          themeAppearance={props.themeAppearance ?? "light"}
+        />
+      </WorkLogIconSlot>
+    ) : null;
   return (
     <View
-      className={cn("min-w-0 flex-1 overflow-hidden", props.className)}
-      onLayout={(event) => setAvailableWidth(event.nativeEvent.layout.width)}
+      className={cn(
+        "min-w-0 flex-1 flex-row items-center gap-1.5 overflow-hidden",
+        props.className,
+      )}
     >
-      <ShimmerWorkContent
-        textClassName={props.textClassName}
-        ellipsizeMode={props.ellipsizeMode}
-        compact={props.compact}
-        environmentId={props.environmentId}
-        highlighted={false}
-        icon={props.icon}
-        iconSubtleColor={props.iconSubtleColor}
-        label={props.label}
-        showIcon={props.showIcon}
-        themeAppearance={props.themeAppearance}
-        toolIcon={props.toolIcon}
-        onTextLayout={(event) => setTextWidth(event.nativeEvent.lines[0]?.width ?? 0)}
-      />
-      {!reducedMotion && appIsActive && screenIsFocused && contentWidth > 0 ? (
-        <Animated.View
-          className="absolute inset-y-0 left-0 overflow-hidden"
-          pointerEvents="none"
-          accessible={false}
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-          style={[{ width: SHIMMER_WIDTH }, sweepStyle]}
-        >
-          <MaskedView
-            style={StyleSheet.absoluteFill}
-            maskElement={
-              <Svg width="100%" height="100%">
-                <Defs>
-                  <LinearGradient id={gradientId} x1="0%" x2="100%" y1="0%" y2="0%">
-                    <Stop offset="0" stopColor="white" stopOpacity={0} />
-                    <Stop offset="0.15" stopColor="white" stopOpacity={0.12} />
-                    <Stop offset="0.35" stopColor="white" stopOpacity={0.55} />
-                    <Stop offset="0.5" stopColor="white" stopOpacity={1} />
-                    <Stop offset="0.65" stopColor="white" stopOpacity={0.55} />
-                    <Stop offset="0.85" stopColor="white" stopOpacity={0.12} />
-                    <Stop offset="1" stopColor="white" stopOpacity={0} />
-                  </LinearGradient>
-                </Defs>
-                <Rect width="100%" height="100%" fill={`url(#${gradientId})`} />
-              </Svg>
-            }
+      {artwork}
+      <WorkSweep playState={playState}>
+        <View className="flex-row items-center gap-1.5">
+          {props.showIcon && !artwork ? (
+            <WorkLogIconSlot>
+              <WorkLogIcon icon={props.icon} color={props.iconSubtleColor} />
+            </WorkLogIconSlot>
+          ) : null}
+          <Text
+            className={cn(
+              "min-w-0 shrink text-foreground-muted",
+              props.compact ? "text-xs" : "text-sm",
+              props.textClassName,
+            )}
+            numberOfLines={1}
+            ellipsizeMode={props.ellipsizeMode}
           >
-            <Animated.View style={[{ width: availableWidth }, counterSweepStyle]}>
-              <ShimmerWorkContent
-                textClassName={props.textClassName}
-                ellipsizeMode={props.ellipsizeMode}
-                compact={props.compact}
-                environmentId={props.environmentId}
-                highlighted
-                icon={props.icon}
-                iconSubtleColor={props.iconSubtleColor}
-                label={props.label}
-                showIcon={props.showIcon}
-                themeAppearance={props.themeAppearance}
-                toolIcon={props.toolIcon}
-              />
-            </Animated.View>
-          </MaskedView>
-        </Animated.View>
-      ) : null}
+            {props.label}
+          </Text>
+        </View>
+      </WorkSweep>
     </View>
   );
 }
@@ -590,6 +446,20 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
   );
 }
 
+const WORK_GROUP_VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 0 };
+
+// An expanded group scrolls independently of its containing feed row.
+function LiveGroupRowVisibility(props: { readonly children: ReactNode }) {
+  const groupVisible = use(WorkRowVisibleContext);
+  const [visible, setVisible] = useState(false);
+  useViewabilityAmount<ThreadFeedActivity>(
+    useCallback((token) => setVisible(token.sizeVisible > 0), []),
+  );
+  return (
+    <WorkRowVisibleContext value={groupVisible && visible}>{props.children}</WorkRowVisibleContext>
+  );
+}
+
 function ThreadWorkGroupList(props: {
   readonly activities: ReadonlyArray<ThreadFeedActivity>;
   readonly edgeFadeColor: string;
@@ -760,6 +630,7 @@ function ThreadWorkGroupList(props: {
         recycleItems={false}
         extraData={props.renderRow}
         renderItem={renderItem}
+        viewabilityConfig={WORK_GROUP_VIEWABILITY_CONFIG}
         sharedValues={sharedValues}
         onLayout={finishPendingAppend}
         onLoad={() => {
@@ -867,7 +738,7 @@ function WorkspacePreparationRetryButton(props: {
           input: { threadId: props.threadId, runId: props.runId },
         }).finally(() => setBusy(false));
       }}
-      className="ml-7 mt-2 min-h-11 flex-row items-center gap-1.5 self-start rounded-full border border-border px-4"
+      className="ml-7.5 mt-2 min-h-11 flex-row items-center gap-1.5 self-start rounded-full border border-border px-4"
       style={{ opacity: busy ? 0.5 : 1 }}
     >
       <SymbolView name="arrow.clockwise" size={13} tintColorClassName="accent-icon" />
@@ -1028,7 +899,8 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
       >
         <View className="flex-1 py-1">
-          <View className="flex-row items-center gap-1.5">
+          {/* A wrapped failure keeps its icon and time on the first line, like a tool row. */}
+          <View className="flex-row items-start gap-1.5">
             <WorkLogIconSlot>
               <WorkLogIcon
                 icon="exclamationmark.circle"
@@ -1039,32 +911,34 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
             <Text
               className={
                 warning
-                  ? "min-w-0 flex-1 font-t3-medium text-sm text-warning-foreground"
-                  : "min-w-0 flex-1 font-t3-medium text-sm text-adaptive-rose-600-400"
+                  ? "min-w-0 flex-1 py-px font-t3-medium text-sm text-warning-foreground"
+                  : "min-w-0 flex-1 py-px font-t3-medium text-sm text-adaptive-rose-600-400"
               }
             >
               {label}
             </Text>
-            {props.copied ? (
-              <Text className="pr-1 font-t3-medium text-3xs text-adaptive-emerald-600-400">
-                Copied
+            <View className="h-6 shrink-0 flex-row items-center">
+              {props.copied ? (
+                <Text className="pr-1 font-t3-medium text-3xs text-adaptive-emerald-600-400">
+                  Copied
+                </Text>
+              ) : null}
+              <Text
+                accessibilityLabel={formatTranscriptTimestamp(row.createdAt)}
+                className="text-2xs text-foreground-muted"
+                style={{ color: props.iconSubtleColor }}
+              >
+                {formatTranscriptTimestamp(row.createdAt)}
               </Text>
-            ) : null}
-            <Text
-              accessibilityLabel={formatTranscriptTimestamp(row.createdAt)}
-              className="shrink-0 text-2xs text-foreground-muted"
-              style={{ color: props.iconSubtleColor }}
-            >
-              {formatTranscriptTimestamp(row.createdAt)}
-            </Text>
+            </View>
           </View>
           {!warning ? (
-            <Text selectable className="ml-7 text-sm text-foreground">
+            <Text selectable className="ml-7.5 text-sm text-foreground">
               {message}
             </Text>
           ) : null}
           {errorDetail ? (
-            <View className="ml-7">
+            <View className="ml-7.5">
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ expanded }}
@@ -1083,7 +957,7 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
           {verificationUrl ? (
             <Pressable
               accessibilityRole="link"
-              className="ml-7 self-start py-2"
+              className="ml-7.5 self-start py-2"
               onPress={() => void Linking.openURL(verificationUrl).catch(() => undefined)}
             >
               <Text className="text-sm text-primary">Verify Google account</Text>
@@ -1098,7 +972,7 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
             />
           ) : null}
           {failureItem.runId !== null ? (
-            <View className="ml-7 flex-row flex-wrap items-center gap-x-2">
+            <View className="ml-7.5 flex-row flex-wrap items-center gap-x-2">
               <ReplaceProviderCredentialButton
                 environmentId={props.environmentId}
                 threadId={failureItem.threadId}
@@ -1138,10 +1012,9 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
           : expanded && shownItem.type === "web_search"
             ? toolCallLines({ args: { query: shownItem.patterns?.join(", ") } })
             : null;
-  const failedExitCode =
-    call && shownItem.type === "command_execution" && shownItem.exitCode
-      ? shownItem.exitCode
-      : null;
+  const failedExitCode = call ? failedCommandExitCode(shownItem) : null;
+  // The compact row keeps a failed command's exit in view; the detail repeats it below the output.
+  const rowExitCode = failedCommandExitCode(shownItem);
   // A thought collapses to its first sentence and expands to its full markdown.
   const reasoning = shownItem.type === "reasoning" ? shownItem : null;
   const checklist = shownItem.type === "todo_list" ? shownItem : null;
@@ -1179,7 +1052,9 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
   const answerPreview = row.workEntry.questionAnswer
     ? getQuestionAnswerPreview(row.workEntry.questionAnswer)
     : null;
-  const accessiblePreview = [previewText, answerPreview].filter(Boolean).join(": ");
+  const accessiblePreview =
+    [previewText, answerPreview].filter(Boolean).join(": ") +
+    (rowExitCode === null ? "" : `, exit ${rowExitCode}`);
   const displayText = reasoning
     ? expanded
       ? reasoning.streaming
@@ -1199,6 +1074,17 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
     !isSystemNotice && !isUsageLimit && (row.icon === "alert" || row.icon === "warning");
   const failed = row.status === "failure";
   const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon;
+  const boardNote = teamBoardNote(row.projectedItem.item) !== undefined;
+  const labelEllipsizeMode = workLabelEllipsizeMode(
+    displayText,
+    reasoning?.streaming && !expanded
+      ? "streaming-thought"
+      : reasoning || checklist || isSystemNotice || row.workEntry.questionAnswer
+        ? "prose"
+        : !toolPresentation && row.workEntry.command?.trim()
+          ? "command"
+          : "tool",
+  );
   const icon = checklist
     ? "checklist"
     : reasoning
@@ -1208,6 +1094,8 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
   if (
     row.projectedItem.item.type === "system_notice" &&
     (row.projectedItem.item.id.startsWith("terminal:") ||
+      row.projectedItem.item.id.startsWith(AGENT_MODEL_NOTICE_PREFIX) ||
+      row.projectedItem.item.id.startsWith(SUBAGENTS_MOVED_NOTICE_PREFIX) ||
       row.projectedItem.item.id.startsWith(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX))
   ) {
     return <NoticeDividerRow message={row.projectedItem.item.message} cutText={row.cutText} />;
@@ -1253,16 +1141,18 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
       >
         {row.live && !expanded ? (
-          <ShimmeringWorkContent
-            environmentId={props.environmentId}
-            icon={icon}
-            iconSubtleColor={props.iconSubtleColor}
-            label={displayText}
-            ellipsizeMode={reasoning?.streaming ? "head" : "tail"}
-            showIcon
-            themeAppearance={props.themeAppearance}
-            toolIcon={toolIcon}
-          />
+          <LiveGroupRowVisibility>
+            <ShimmeringWorkContent
+              environmentId={props.environmentId}
+              icon={icon}
+              iconSubtleColor={props.iconSubtleColor}
+              label={displayText}
+              ellipsizeMode={labelEllipsizeMode}
+              showIcon
+              themeAppearance={props.themeAppearance}
+              toolIcon={toolIcon}
+            />
+          </LiveGroupRowVisibility>
         ) : (
           <>
             <WorkLogIconSlot>
@@ -1292,10 +1182,11 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
             </WorkLogIconSlot>
             <WorkLogLabel
               tone={isUsageLimit ? "warning" : iconIsDestructive ? "danger" : "default"}
-              ellipsizeMode={reasoning?.streaming && !expanded ? "head" : "tail"}
+              // Android only honours a middle ellipsis on one line.
+              ellipsizeMode={boardNote ? "tail" : labelEllipsizeMode}
               emphasized={expanded}
               // A board note keeps a hand-off's commit, which comes last.
-              lines={teamBoardNote(row.projectedItem.item) === undefined ? 1 : 2}
+              lines={boardNote ? 2 : 1}
             >
               {isSystemNotice ? row.summary : displayText}
               {answerPreview ? (
@@ -1319,7 +1210,15 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
               Copied
             </Text>
           ) : null}
-          {failed && toolIcon !== undefined ? (
+          {rowExitCode !== null ? (
+            <Text
+              accessible={false}
+              numberOfLines={1}
+              className="pr-1 font-mono text-2xs text-danger-foreground/70"
+            >
+              exit {rowExitCode}
+            </Text>
+          ) : failed && toolIcon !== undefined ? (
             <View
               className="h-4 w-4 items-center justify-center"
               accessibilityElementsHidden
@@ -1499,6 +1398,7 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
 
 export function ThreadWorkGroupToggle(props: {
   readonly environmentId: EnvironmentId;
+  readonly visible?: boolean;
   readonly rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
   readonly expanded: boolean;
   readonly hiddenCount: number;
@@ -1528,6 +1428,7 @@ export function ThreadWorkGroupToggle(props: {
     (props.toolSurface
       ? workRowSymbolName(props.toolSurface)
       : toolGroupSummarySymbolName(props.summaryKind));
+  const summaryEllipsizeMode = workLabelEllipsizeMode(props.summary, "tool");
 
   return (
     <WorkLogBlock layout="group-header">
@@ -1545,10 +1446,12 @@ export function ThreadWorkGroupToggle(props: {
         {props.shimmer ? (
           <ShimmeringWorkContent
             key={props.rowSizing.textSizeKey}
+            visible={props.visible}
             environmentId={props.environmentId}
             icon={icon}
             iconSubtleColor={props.iconSubtleColor}
             label={props.summary}
+            ellipsizeMode={summaryEllipsizeMode}
             showIcon
             themeAppearance={props.themeAppearance}
             toolIcon={props.toolIcon}
@@ -1564,7 +1467,9 @@ export function ThreadWorkGroupToggle(props: {
                 themeAppearance={props.themeAppearance}
               />
             </WorkLogIconSlot>
-            <WorkLogLabel key={props.rowSizing.textSizeKey}>{props.summary}</WorkLogLabel>
+            <WorkLogLabel key={props.rowSizing.textSizeKey} ellipsizeMode={summaryEllipsizeMode}>
+              {props.summary}
+            </WorkLogLabel>
           </>
         )}
         <ThreadDisclosureChevron
@@ -1700,24 +1605,31 @@ export function ThreadWorkingRow(props: {
   readonly rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
   readonly iconSubtleColor: ColorValue;
   readonly label: string;
+  readonly startedAt: string;
+  readonly hideElapsed: boolean;
   readonly shimmer: boolean;
 }) {
-  const Content = props.shimmer ? ShimmeringWorkContent : ShimmerWorkContent;
   return (
     <View
-      accessible
-      accessibilityLabel={props.label}
+      accessible={props.shimmer}
+      accessibilityLabel={props.shimmer ? props.label : undefined}
       className="-mx-1 min-h-8 flex-row items-center px-1.5 py-0"
       style={{ minHeight: props.rowSizing.estimatedRowHeight }}
     >
-      <Content
-        highlighted={false}
-        key={props.rowSizing.textSizeKey}
-        icon="ellipsis"
-        iconSubtleColor={props.iconSubtleColor}
-        label={props.label}
-        showIcon={false}
-      />
+      {props.shimmer ? (
+        <ShimmeringWorkContent
+          icon="ellipsis"
+          iconSubtleColor={props.iconSubtleColor}
+          label={props.label}
+          showIcon={false}
+        />
+      ) : (
+        <LiveWorkIndicator
+          label={props.label}
+          startedAt={Date.parse(props.startedAt)}
+          hideElapsed={props.hideElapsed}
+        />
+      )}
     </View>
   );
 }

@@ -516,6 +516,94 @@ describe("queued task operation access", () => {
     expect(remaining()).toEqual([]);
   });
 
+  it("keeps an attachment queued across reconnect and replays the one request after an old in-flight failure", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.config.attachmentReceiptReplay = true;
+    const queued = message({
+      attachments: [
+        {
+          type: "file",
+          id: "proof-file",
+          name: "proof.pdf",
+          mimeType: "application/pdf",
+          sizeBytes: 4,
+          fileUri: "file:///proof.pdf",
+        },
+      ],
+    });
+    await state.manager.enqueue(queued);
+    const accepted = new Map<CommandId, number>();
+    const started = Promise.withResolvers<void>();
+    const oldDelivery =
+      Promise.withResolvers<AsyncResult.AsyncResult<{ sequence: number }, Error>>();
+    let firstInput: unknown;
+    state.start.mockImplementationOnce(({ input }) => {
+      firstInput = input;
+      accepted.set(input.commandId, 11);
+      started.resolve();
+      return oldDelivery.promise;
+    });
+    const draining = runDrain();
+    await started.promise;
+    expect(remaining()).toEqual([expect.objectContaining({ ...queued, attempted: firstInput })]);
+
+    // The phone reconnects and receives duplicate wake triggers while the old
+    // socket's request is still in flight.
+    state.connected = false;
+    useThreadOutboxDrain();
+    state.connected = true;
+    useThreadOutboxDrain();
+    useThreadOutboxDrain();
+    expect(state.start).toHaveBeenCalledOnce();
+
+    oldDelivery.resolve(AsyncResult.failure(Cause.fail(new Error("Socket closed before receipt"))));
+    await draining;
+    // The attachment row stays queued instead of being restored or dropped.
+    expect(remaining()).toEqual([expect.objectContaining({ ...queued, attempted: firstInput })]);
+    expect(state.draftText).toBe("Keep this draft separate");
+
+    state.start.mockImplementationOnce(async ({ input }) => {
+      expect(input).toEqual(firstInput);
+      const sequence = accepted.get(input.commandId);
+      if (sequence === undefined) throw new Error("unexpected command");
+      return AsyncResult.success({ sequence });
+    });
+    await runDrain();
+    expect(state.start).toHaveBeenCalledTimes(2);
+    expect(state.start.mock.calls[1]?.[0].input).toEqual(firstInput);
+    expect(accepted.size).toBe(1);
+    expect(remaining()).toEqual([]);
+  });
+
+  it("restores a refused queued attachment to the draft so it can be fixed and resent", async () => {
+    state.grantedEnvironments.add("secondary");
+    const queued = message({
+      attachments: [
+        {
+          type: "file",
+          id: "refused-file",
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 5,
+          fileUri: "file:///notes.txt",
+        },
+      ],
+    });
+    await state.manager.enqueue(queued);
+    state.start.mockResolvedValueOnce(
+      AsyncResult.failure(Cause.fail(new Error("Thread no longer exists"))),
+    );
+    await runDrain();
+    expect(state.start).toHaveBeenCalledOnce();
+    expect(remaining()).toEqual([]);
+    const { mergeComposerDraftContent } = await import("./use-composer-drafts");
+    expect(mergeComposerDraftContent).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ text: queued.text, attachments: queued.attachments }),
+    );
+    expect(state.draftText).toContain(queued.text);
+  });
+
   it("parks a connected read-only target, then delivers its unchanged queue after a grant", async () => {
     const queued = message();
     await state.manager.enqueue(queued);

@@ -1,3 +1,5 @@
+import { isPersonalPickerThread } from "@t3tools/shared/harnessDefaults";
+import type { ModelPickerChoice } from "@t3tools/contracts";
 import { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import {
   compatibleRuntimeModeForChoices,
@@ -95,7 +97,7 @@ function reconcileWhenModesLoad(
 export function useThreadModelPick(
   selectedThread: Pick<
     EnvironmentThreadShell,
-    "id" | "environmentId" | "modelSelection" | "runtimeMode" | "interactionMode"
+    "id" | "environmentId" | "modelSelection" | "runtimeMode" | "interactionMode" | "source"
   > | null,
   serverConfig: ServerConfig | null | undefined,
 ) {
@@ -105,7 +107,7 @@ export function useThreadModelPick(
   // Existing chat picks are thread commands, independent of the text draft.
   // The shared command scheduler orders a pick before a subsequent send.
   return useCallback(
-    (value: ModelSelection, options?: { remember?: boolean }) => {
+    (value: ModelSelection, options?: { remember?: boolean; modelPick?: ModelPickerChoice }) => {
       if (
         !selectedThread ||
         !readEnvironmentScope(selectedThread.environmentId, AuthOrchestrationOperateScope)
@@ -120,12 +122,14 @@ export function useThreadModelPick(
       const fallbackRuntimeMode = changed
         ? fallbackForPick(provider, value, selectedThread.runtimeMode)
         : undefined;
+      const remember = options?.remember !== false && isPersonalPickerThread(selectedThread.source);
       const published = pickThreadModel({
         environmentId: selectedThread.environmentId,
         input: {
           threadId: selectedThread.id,
           ...(fallbackRuntimeMode && { fallbackRuntimeMode }),
           modelSelection: modelSelectionForDispatch(serverConfig, value),
+          ...(options?.modelPick && remember && { modelPick: options.modelPick }),
         },
       });
       if (changed && !provider?.supportedRuntimeModes?.length) {
@@ -150,7 +154,7 @@ export function useThreadModelPick(
           input: { threadId: selectedThread.id, interactionMode: "default" },
         });
       }
-      if (options?.remember !== false) setStickyComposerModelSelection(value);
+      if (remember) setStickyComposerModelSelection(value);
     },
     [pickThreadModel, pickThreadInteractionMode, pickRuntime, serverConfig, selectedThread],
   );

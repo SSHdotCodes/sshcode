@@ -279,6 +279,206 @@ function cursorSource(summary: { readonly sources: readonly UsageSource[] }) {
 }
 
 describe("UsageService", () => {
+  it.effect(
+    "attributes finished turns to the account that ran them without rescanning transcripts",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(CURSOR_NOW);
+        const { home, settings } = yield* setup;
+        let fetched = false;
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const sql = yield* SqlClient.SqlClient;
+          const start = "2026-08-01T05:00:00.000Z";
+          const since = "2026-08-01T06:00:00.000Z";
+          const second = ProviderInstanceId.make("codex_work");
+          for (const id of ["main", "worker", "deleted"]) {
+            const lineage = { relationshipToParent: id === "worker" ? "subagent" : null };
+            yield* sql`INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+            VALUES (${id}, 'project', ${id}, 'codex', 'codex', 'full-access', 'default', ${start}, ${start}, ${id === "deleted" ? since : null}, ${JSON.stringify({ lineage })})`;
+            yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+            (provider_thread_id, thread_id, provider, provider_instance_id, status, updated_at, payload_json)
+            VALUES (${id}, ${id}, 'codex', 'codex', 'ready', ${start}, '{}')`;
+          }
+          yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+          (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, provider_instance_id, status, payload_json)
+          VALUES ('switched', 'main', 'run', 1, 'root', 'codex', 'main', ${second}, 'completed', '{}')`;
+          let ordinal = 0;
+          for (const [id, ended, tokens, attempt] of [
+            ["main", start, 900, null],
+            ["main", since, 10, null],
+            ["main", since, 70, "switched"],
+            ["worker", since, 50, null],
+            ["worker", null, 999, null],
+            ["worker", since, null, null],
+            ["deleted", since, 600, null],
+          ] as const) {
+            ordinal++;
+            const turnTokenUsage =
+              tokens === null
+                ? undefined
+                : {
+                    usageScope: "main_agent",
+                    usageStatus: "complete",
+                    inputTokens: tokens,
+                    cachedInputTokens: tokens - 1,
+                    outputTokens: 2,
+                    hasSubagents: false,
+                  };
+            yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
+            (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, started_at, completed_at, payload_json)
+            VALUES (${String(ordinal)}, ${id}, ${id}, 'node', ${attempt}, ${ordinal}, ${ended ? "completed" : "running"}, ${start}, ${ended}, ${JSON.stringify({ turnTokenUsage })})`;
+          }
+          const instanceIds = [ProviderInstanceId.make("codex")];
+          const result = yield* service.readContributors({ instanceIds, since });
+          assert.equal(result.totalTokens, 64);
+          assert.equal(result.cachedTokens, 58);
+          assert.equal(result.outputTokens, 4);
+          assert.deepEqual(result.recent?.chats, []);
+          assert.equal(result.subagentTokens, 52);
+          assert.equal(result.incompleteTurns, 1);
+          assert.deepEqual(
+            result.chats.map((c) => [c.title, c.tokens, c.subagent]),
+            [
+              ["worker", 52, true],
+              ["main", 12, false],
+            ],
+          );
+          const moved = yield* service.readContributors({ instanceIds: [second], since: null });
+          assert.equal(moved.totalTokens, 72);
+          const bad = yield* Effect.flip(
+            service.readContributors({ instanceIds, since: "2025-01-01T00:00:00.000Z" }),
+          );
+          assert.equal(bad.reason, "invalidWindow");
+          assert.isFalse(fetched);
+          assert.isFalse((yield* service.inMemoryCorpusStats).hasLatestThreadRecords);
+        }).pipe(
+          Effect.provide(
+            layerService({
+              prefix: "usage-contributors",
+              home,
+              settings,
+              onRatesFetch: () => {
+                fetched = true;
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+  it.effect(
+    "recovers interrupted and live turns from saved replies without counting moved copies or earlier weeks",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(CURSOR_NOW);
+        const { home, settings } = yield* setup;
+        let fetches = 0;
+        yield* Effect.gen(function* () {
+          const at = (time: string) => `2026-08-01T${time}:00.000Z`;
+          const since = at("06:00");
+          const sessions = NodePath.join(home, "codex", "sessions");
+          const content =
+            [
+              { type: "session_meta", payload: { id: "long-session" } },
+              { type: "turn_context", payload: { model: "gpt-5.6-sol" } },
+              ...(
+                [
+                  ["05:59", 1000],
+                  ["06:00", 10],
+                  ["06:04", 20],
+                  ["06:06", 40],
+                  ["06:12", 160],
+                  ["06:12", 80],
+                  ["06:12", 160],
+                  ["06:12", 160],
+                ] as const
+              ).map(([time, input]) => ({
+                type: "event_msg",
+                timestamp: at(time),
+                payload: {
+                  type: "token_count",
+                  info: {
+                    last_token_usage: {
+                      input_tokens: input,
+                      cached_input_tokens: 5,
+                      output_tokens: 1,
+                      reasoning_output_tokens: 1,
+                    },
+                  },
+                },
+              })),
+            ]
+              .map((line) => encodeUnknownJsonString(line))
+              .join("\n") + "\n";
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(sessions, { recursive: true });
+            for (const file of ["first.jsonl", "moved.jsonl"])
+              await NodeFSP.writeFile(NodePath.join(sessions, file), content);
+          });
+          const original = yield* UsageService.make;
+          yield* original.readSummary(WINDOW);
+          yield* original.awaitPersisted;
+          const before = fetches;
+          // A restarted service has only its durable cache. There is no transcript to scan.
+          yield* Effect.promise(() => NodeFSP.rm(sessions, { recursive: true }));
+          const service = yield* UsageService.make;
+          const sql = yield* SqlClient.SqlClient;
+          const start = at("05:00");
+          yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+          VALUES ('long','project','Browser training','codex','codex','full-access','default',${start},${start},NULL,'{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id,thread_id,provider,driver,provider_instance_id,status,updated_at,payload_json)
+          VALUES ('native','long','codex','codex','codex','ready',${start},'{"nativeThreadRef":{"nativeId":"long-session"}}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+          (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,provider_instance_id,status,payload_json)
+          VALUES ('other','long','run',1,'root','codex','native','codex_work','completed','{}')`;
+          const complete = encodeUnknownJsonString({
+            turnTokenUsage: {
+              usageStatus: "complete",
+              inputTokens: 550,
+              outputTokens: 5,
+              cachedInputTokens: 340,
+            },
+          });
+          for (const [ordinal, status, begin, end, attempt, body] of [
+            [1, "cancelled", start, at("06:05"), null, '{"tokenUsage":{"usedTokens":999999}}'],
+            [2, "completed", at("06:05"), at("06:09"), "other", complete],
+            [3, "running", at("06:10"), null, null, "{}"],
+          ] as const) {
+            yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
+            (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+            VALUES (${String(ordinal)},'long','native','node',${attempt},${ordinal},${status},${begin},${end},${body})`;
+          }
+          const account = (key: string) =>
+            service.readContributors({ since, instanceIds: [ProviderInstanceId.make(key)] });
+          const activity = yield* account("codex");
+          assert.equal(activity.totalTokens, 435);
+          assert.equal(activity.cachedTokens, 25);
+          assert.equal(activity.lastSampleAt, at("06:12"));
+          assert.equal(activity.incompleteTurns, 0);
+          // A day-old running turn has no saved replies in the last hour to split a pace by.
+          assert.deepEqual(activity.recent?.chats, []);
+          assert.equal(activity.chats.length, 1);
+          assert.equal(activity.chats[0]?.tokens, 435);
+          assert.equal((yield* account("codex_work")).totalTokens, 555);
+          assert.equal(fetches, before);
+          assert.isFalse((yield* service.inMemoryCorpusStats).hasLatestThreadRecords);
+        }).pipe(
+          Effect.provide(
+            layerService({
+              prefix: "usage-saved",
+              home,
+              settings,
+              onRatesFetch: () => {
+                fetches++;
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
   it.live("splits shared Claude history by the account on each historical run", () =>
     Effect.gen(function* () {
       const { home, transcript, settings } = yield* setup;
@@ -2588,6 +2788,50 @@ describe("UsageService", () => {
       assert.deepStrictEqual(later.buckets, []);
       assert.strictEqual(later.sources[0]?.status, "missing");
       assert.strictEqual(later.sources[0]?.scannedFiles, 0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("resolves independent transcript homes together and preserves source order", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        let active = 0;
+        let peak = 0;
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            realPath: (path) =>
+              Effect.gen(function* () {
+                if (
+                  !path.startsWith(home + NodePath.sep) ||
+                  !["sessions", "projects"].includes(NodePath.basename(path))
+                ) {
+                  return yield* fs.realPath(path);
+                }
+                peak = Math.max(peak, ++active);
+                yield* Effect.yieldNow;
+                return yield* fs.realPath(path).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      active--;
+                    }),
+                  ),
+                );
+              }),
+          }),
+        );
+        const summary = yield* service.readSummary(WINDOW);
+        assert.strictEqual(totalOutputTokens(summary), 5);
+        assert.isAbove(peak, 1);
+        assert.isAtMost(peak, 4);
+        const again = yield* service.readSummary(WINDOW);
+        assert.deepStrictEqual(again.sources, summary.sources);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerService({ prefix: "usage-home-concurrency", home, settings })),
+      );
     }).pipe(Effect.scoped),
   );
 

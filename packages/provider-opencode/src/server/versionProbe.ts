@@ -1,6 +1,7 @@
 /** Detects whether an OpenCode instance runs 1.x or 2.x, so the driver can pick its runtime. */
 import { parseSemver } from "@t3tools/shared/semver";
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -10,7 +11,10 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
-import { parseGenericCliVersion } from "@t3tools/provider-core/server/snapshotProbe";
+import {
+  PROVIDER_STAT_CACHE_MAX_AGE_MS,
+  parseGenericCliVersion,
+} from "@t3tools/provider-core/server/snapshotProbe";
 
 export interface ProbedOpenCode {
   readonly generation: "v1" | "v2";
@@ -211,20 +215,60 @@ export const probeOpenCodeRuntime = (
     ? probeOpenCodeServer(settings.serverUrl, settings.serverPassword)
     : probeOpenCodeBinary(settings.binaryPath, environment);
 
+/** Longest a binary version probe is reused while the executable stat looks unchanged. */
+export const OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS = PROVIDER_STAT_CACHE_MAX_AGE_MS;
+
 /**
  * One instance's runtime, remembered after the first successful probe. Settings changes rebuild
- * the driver; `refresh` re-probes (status checks use it, so an in-place upgrade re-routes). A
- * failed probe is never remembered. `lastSuccess` never probes, for calls too hot to wait on one.
+ * the driver; `refresh` re-probes when `statKey` changed or `maxAgeMs` elapsed (so an in-place
+ * upgrade re-routes without spawning `opencode --version` on every idle check). A failed probe
+ * is never remembered. `lastSuccess` never probes, for calls too hot to wait on one.
  */
-export const makeOpenCodeRuntimeProbe = <E>(probe: Effect.Effect<ProbedOpenCode, E>) =>
-  Effect.map(
-    Cache.makeWith(() => probe, {
+export const makeOpenCodeRuntimeProbe = <E>(
+  probe: Effect.Effect<ProbedOpenCode, E>,
+  options?: {
+    readonly statKey?: Effect.Effect<string | null>;
+    readonly maxAgeMs?: number;
+  },
+) =>
+  Effect.gen(function* () {
+    const maxAgeMs = options?.maxAgeMs ?? OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS;
+    let cached:
+      | {
+          readonly fingerprint: string;
+          readonly probedAt: number;
+          readonly value: ProbedOpenCode;
+        }
+      | undefined;
+
+    const runProbe = Effect.gen(function* () {
+      // Read stat before probing so an upgrade during the probe shows on the next check.
+      const fingerprint = options?.statKey ? yield* options.statKey : null;
+      const now = yield* Clock.currentTimeMillis;
+      if (
+        fingerprint !== null &&
+        cached !== undefined &&
+        cached.fingerprint === fingerprint &&
+        now - cached.probedAt < maxAgeMs
+      ) {
+        return cached.value;
+      }
+      const value = yield* probe;
+      cached = fingerprint !== null ? { fingerprint, probedAt: now, value } : undefined;
+      return value;
+    });
+
+    const cache = yield* Cache.makeWith(() => runProbe, {
       capacity: 1,
       timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
-    }),
-    (cache) => ({
+    });
+
+    return {
       get: Cache.get(cache, undefined),
       refresh: Cache.refresh(cache, undefined),
       lastSuccess: Cache.getSuccess(cache, undefined),
-    }),
-  );
+      invalidate: Effect.sync(() => {
+        cached = undefined;
+      }).pipe(Effect.andThen(Cache.invalidate(cache, undefined))),
+    };
+  });

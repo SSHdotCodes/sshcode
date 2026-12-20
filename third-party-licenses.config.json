@@ -141,7 +141,7 @@
       "generatedNotices": [
         {
           "licenseId": "Apache-2.0",
-          "copyrights": ["Copyright 2009, 2010, 2013 Andr\u00e9 Berg"]
+          "copyrights": ["Copyright 2009, 2010, 2013 André Berg"]
         }
       ]
     },
@@ -205,6 +205,20 @@
           ]
         }
       ]
+    },
+    {
+      "bundles": ["assets", "desktop", "web"],
+      "license": "MIT",
+      "name": "SymSpell English frequency dictionary",
+      "noticeFile": "apps/web/public/autocorrect/LICENSE",
+      "sourceUrl": "https://github.com/wolfgarbe/SymSpell"
+    },
+    {
+      "bundles": ["assets", "desktop", "web"],
+      "license": "MIT",
+      "name": "SCOWL (Spell Checker Oriented Word Lists) American English supplement",
+      "noticeFile": "apps/web/public/autocorrect/SCOWL-LICENSE",
+      "sourceUrl": "https://github.com/en-wl/wordlist"
     }
   ],
   "packageOverrides": [
@@ -703,6 +717,79 @@
       "generatedNotice": {
         "licenseId": "MIT",
         "copyrights": ["Copyright (c) 2019-present Fabio Spampinato, Andrew Maney"]
+      }
+    },
+    {
+      "name": "onnxruntime-common",
+      "sourceUrl": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Microsoft Corporation"]
+      }
+    },
+    {
+      "name": "onnxruntime-node",
+      "sourceUrl": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Microsoft Corporation"]
+      }
+    },
+    {
+      "name": "onnxruntime-web",
+      "sourceUrl": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Microsoft Corporation"]
+      }
+    },
+    {
+      "name": "guid-typescript",
+      "sourceUrl": "https://github.com/NicolasDeveloper/guid-typescript",
+      "generatedNotice": {
+        "licenseId": "ISC"
+      }
+    },
+    {
+      "name": "@img/sharp-libvips-darwin-arm64",
+      "sourceUrl": "https://github.com/lovell/sharp-libvips",
+      "generatedNotice": {
+        "licenseId": "LGPL-3.0-or-later"
+      }
+    },
+    {
+      "name": "@img/sharp-libvips-darwin-x64",
+      "sourceUrl": "https://github.com/lovell/sharp-libvips",
+      "generatedNotice": {
+        "licenseId": "LGPL-3.0-or-later"
+      }
+    },
+    {
+      "name": "@img/sharp-libvips-linux-arm64",
+      "sourceUrl": "https://github.com/lovell/sharp-libvips",
+      "generatedNotice": {
+        "licenseId": "LGPL-3.0-or-later"
+      }
+    },
+    {
+      "name": "@img/sharp-libvips-linux-x64",
+      "sourceUrl": "https://github.com/lovell/sharp-libvips",
+      "generatedNotice": {
+        "licenseId": "LGPL-3.0-or-later"
+      }
+    },
+    {
+      "name": "@img/sharp-libvips-linuxmusl-arm64",
+      "sourceUrl": "https://github.com/lovell/sharp-libvips",
+      "generatedNotice": {
+        "licenseId": "LGPL-3.0-or-later"
+      }
+    },
+    {
+      "name": "@img/sharp-libvips-linuxmusl-x64",
+      "sourceUrl": "https://github.com/lovell/sharp-libvips",
+      "generatedNotice": {
+        "licenseId": "LGPL-3.0-or-later"
       }
     }
   ]

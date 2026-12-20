@@ -596,7 +596,10 @@ export function UsagePage() {
         <WorkspacePageHeader electron={isElectron}>{topbarContent}</WorkspacePageHeader>
 
         <ScrollArea className="min-h-0 flex-1">
-          <WorkspacePageContainer width="wide">
+          <WorkspacePageContainer
+            width="wide"
+            className={showingLimits ? "max-w-[88rem]" : undefined}
+          >
             {selectedEnvironments.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {environments.length === 0
@@ -1009,6 +1012,7 @@ export function UsagePage() {
                                       className="flex items-center gap-2 text-left text-foreground outline-none after:absolute after:inset-0"
                                     >
                                       <ProviderMark
+                                        model={model.model}
                                         provider={model.provider}
                                         className="size-3.5"
                                       />
@@ -1321,15 +1325,18 @@ function CursorEnableLimits({
 
 /** Brand mark for the harness a row belongs to. */
 function ProviderMark({
+  model,
   provider,
   className,
 }: {
   readonly provider: UsageProviderKind;
+  readonly model?: string;
   readonly className: string;
 }) {
   const presentation = PROVIDER_PRESENTATION[provider];
   return (
     <ProviderInstanceIcon
+      model={model}
       driverKind={presentation.driverKind}
       acpRegistryAgentId={presentation.acpRegistryAgentId}
       displayName={presentation.label}

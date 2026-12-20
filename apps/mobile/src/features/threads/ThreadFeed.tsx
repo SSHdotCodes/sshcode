@@ -1,5 +1,8 @@
 import { assistantRowEnters, isFreshTimestamp } from "../../lib/feedEntrance";
-import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import { notificationWakeStamp } from "@t3tools/client-runtime/work-log/monitor-notification";
+import { createOpeningLayout, openingRows, type OpeningLayout } from "./thread-opening-layout";
+import { createOpeningHistoryFill } from "./openingHistory";
+import { createHistoryPrefetch } from "@t3tools/client-runtime/state/threads";
 import { BotInboundNote, BotWakeNote } from "../bots/BotChat";
 import { botInboundLines, botWakeMessageId } from "../bots/botInboundNotes";
 import { formatTranscriptTimestamp } from "../../lib/time";
@@ -23,6 +26,7 @@ import type { HarnessThemeView } from "@t3tools/shared/harnessThemes";
 import { useHarnessProseStyle } from "../settings/appearance/useHarnessProseStyle";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { ThreadMarkdownVideo, ThreadMediaVisibleContext } from "./ThreadMarkdownVideo";
+import { WorkRowVisibleContext } from "./LiveWorkIndicator";
 import { useMarkdownImageSource } from "../../native/useMarkdownImageSource";
 import { enrichedContextLinkPresentation } from "../../lib/enrichedLinkPresentation";
 import { ThreadContextDivider } from "./thread-context-divider";
@@ -126,7 +130,8 @@ import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { HeaderHeightContext } from "@react-navigation/elements";
-import { useFocusEffect, useNavigation, useRoute } from "@react-navigation/native";
+import { useNavigation, useRoute } from "@react-navigation/native";
+import { useFocusEffectWithDeps } from "../../lib/useFocusEffectWithDeps";
 import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspaceColumns";
 import {
   createContext,
@@ -149,6 +154,7 @@ import {
   Image,
   Platform,
   type LayoutChangeEvent,
+  type ViewInstance,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Pressable,
@@ -186,6 +192,7 @@ import Animated, {
   FadeIn,
   FadeInUp,
   ReduceMotion,
+  useAnimatedStyle,
   type SharedValue,
 } from "react-native-reanimated";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
@@ -285,6 +292,11 @@ import {
   type PendingThreadFeedEntry,
 } from "../../state/pending-thread-feed";
 import { useAtomValue } from "@effect/atom-react";
+import {
+  composerAttachmentUploadsAtom,
+  outboxUploadPercent,
+} from "../../state/active-composer-uploads";
+import { composerAttachmentUploadKey } from "../../lib/composerAttachmentUploadQueue";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { resolveThreadFeedFixedItemSize } from "./thread-feed-item-size";
 import {
@@ -379,7 +391,9 @@ const THREAD_FEED_ASSISTANT_ENTER = FadeIn.duration(180)
   .reduceMotion(ReduceMotion.System);
 
 export interface ThreadFeedHistoryControls {
+  readonly connected?: boolean;
   readonly hasMoreHistory: boolean;
+  readonly historyCursor: string | null;
   readonly loading: boolean;
   readonly error: string | null;
   readonly onLoadEarlier: () => void;
@@ -416,7 +430,7 @@ export interface ThreadFeedProps {
   readonly agentLabel: string;
   readonly agentDriver?: string | null;
   readonly agentAvatars?: ReadonlyMap<string, ReturnType<typeof discordAvatarIdentity>> | undefined;
-  readonly visitedAtOpen?: string | null;
+  readonly visitedAtOpen?: string | null | undefined;
   readonly latestRun: ThreadFeedLatestRun | null;
   readonly runs?: ReadonlyArray<import("../../lib/threadActivity").ThreadFeedRunTiming> | undefined;
   readonly activeWorkStartedAt: string | null;
@@ -431,6 +445,7 @@ export interface ThreadFeedProps {
   readonly historyControls?: ThreadFeedHistoryControls;
   readonly historyStart?: React.ReactNode;
   readonly contentMaxWidth?: number;
+  readonly initialViewportWidth?: number | undefined;
   readonly contentSideInsets?: { readonly left: number; readonly right: number };
   readonly layoutVariant?: LayoutVariant;
   readonly usesAutomaticContentInsets?: boolean;
@@ -584,6 +599,17 @@ function AssistantForkButton(props: {
   );
 }
 
+function PendingAttachmentLabel({ message }: { readonly message: QueuedThreadMessage }) {
+  const progress = useAtomValue(outboxUploadPercent(message.messageId));
+  const transfers = useAtomValue(composerAttachmentUploadsAtom);
+  const active = message.attachments
+    .map((item) => transfers[composerAttachmentUploadKey(message.environmentId, item.id)])
+    .find((s) => s?.status === "uploading");
+  if (message.attachments.length > 1) return active ? "Uploading…" : "Sending…";
+  const percent = progress ?? (active ? Math.min(99, Math.floor(active.progress * 100)) : null);
+  return percent === null ? "Sending…" : `Uploading ${percent}%`;
+}
+
 function MessageAttachmentImage(props: {
   readonly environmentId: EnvironmentId;
   readonly attachmentId: string;
@@ -591,6 +617,8 @@ function MessageAttachmentImage(props: {
   readonly mimeType: string;
   readonly original?: ChatImageOriginal;
   readonly sentSize?: ImageAttachmentDimensions;
+  /** Until delivery the outbox still owns this preview on the phone. */
+  readonly localPreview?: string;
   readonly className: string;
   /** Pixel size for grid tiles, which a class name cannot carry. */
   readonly size?: number;
@@ -607,7 +635,11 @@ function MessageAttachmentImage(props: {
     }),
     [props.attachmentId, props.name, props.mimeType],
   );
-  const uri = useMediaAssetUrl(props.environmentId, resource);
+  const [failedPreview, setFailedPreview] = useState<string | null>(null);
+  const local =
+    props.localPreview && props.localPreview !== failedPreview ? props.localPreview : null;
+  const remote = useMediaAssetUrl(props.environmentId, local ? null : resource);
+  const uri = local ?? remote;
   const refreshAssetUrl = useRefreshAssetUrl(props.environmentId, resource);
   const retriedImage = useRef(false);
   const imageStyle = useResolveClassNames(props.className);
@@ -640,8 +672,19 @@ function MessageAttachmentImage(props: {
           accessibilityRole="imagebutton"
           accessibilityLabel={`Open ${props.name}`}
           accessibilityHint="Touch and hold for media actions"
-          onPress={() =>
-            // The viewer mints its own URL from the resource so the image survives a refresh.
+          onPress={() => {
+            if (local) {
+              props.onPressPreview(
+                withGallery({
+                  kind: "image",
+                  name: props.name,
+                  uri: local,
+                  sourceIdentifier,
+                  actionsSource,
+                }),
+              );
+              return;
+            }
             props.onPressPreview(
               withGallery({
                 kind: "image",
@@ -651,8 +694,8 @@ function MessageAttachmentImage(props: {
                 sourceIdentifier,
                 actionsSource,
               }),
-            )
-          }
+            );
+          }}
         >
           <ExpoImage
             source={assetImageSource(props.environmentId, resource, uri)}
@@ -663,6 +706,10 @@ function MessageAttachmentImage(props: {
               retriedImage.current = false;
             }}
             onError={() => {
+              if (local) {
+                setFailedPreview(local);
+                return;
+              }
               if (retriedImage.current) return;
               retriedImage.current = true;
               void refreshAssetUrl();
@@ -773,68 +820,69 @@ function MessageAttachmentFile(props: {
   const openingRef = useRef<AbortController | null>(null);
   const [opening, setOpening] = useState(false);
 
-  useFocusEffect(
-    useCallback(() => {
-      setOpening(false);
-      return () => {
-        openingRef.current?.abort();
-        openingRef.current = null;
-      };
-    }, [props.environmentId, attachment.id, httpBaseUrl]),
-  );
+  // Another file or address also lets go of an open in flight.
+  useFocusEffectWithDeps(() => {
+    setOpening(false);
+    return () => {
+      openingRef.current?.abort();
+      openingRef.current = null;
+    };
+  }, [props.environmentId, attachment.id, httpBaseUrl]);
 
   const shareFile = (sourceIdentifier?: string) => {
     if (httpBaseUrl === null || openingRef.current) return;
     const controller = new AbortController();
     openingRef.current = controller;
     setOpening(true);
+    // A promise chain, not try/catch/finally: the React Compiler cannot compile a `finally`
+    // or a `throw` inside a `try`.
     void (async () => {
-      try {
-        const result = await createAssetUrl({
-          environmentId: props.environmentId,
-          input: {
-            resource: {
-              _tag: "attachment",
-              attachmentId: attachment.id,
-              fileName: attachment.name,
-              mimeType: attachment.mimeType,
-            },
-          },
-        });
-        if (controller.signal.aborted) return;
-        if (result._tag === "Failure") {
-          throw squashAtomCommandFailure(result);
-        }
-        const url = resolveAssetUrl(httpBaseUrl, result.value.relativeUrl);
-        if (url === null) {
-          throw new Error("The attachment could not be opened.");
-        }
-        await downloadAndShareAttachment({
-          url,
-          attachment,
+      const result = await createAssetUrl({
+        environmentId: props.environmentId,
+        input: {
           resource: {
             _tag: "attachment",
             attachmentId: attachment.id,
             fileName: attachment.name,
             mimeType: attachment.mimeType,
           },
-          signal: controller.signal,
-          sourceIdentifier,
-        });
-      } catch (error) {
+        },
+      });
+      if (controller.signal.aborted) return;
+      if (result._tag === "Failure") {
+        throw squashAtomCommandFailure(result);
+      }
+      const url = resolveAssetUrl(httpBaseUrl, result.value.relativeUrl);
+      if (url === null) {
+        throw new Error("The attachment could not be opened.");
+      }
+      await downloadAndShareAttachment({
+        url,
+        attachment,
+        resource: {
+          _tag: "attachment",
+          attachmentId: attachment.id,
+          fileName: attachment.name,
+          mimeType: attachment.mimeType,
+        },
+        signal: controller.signal,
+        sourceIdentifier,
+      });
+    })()
+      .catch((error: unknown) => {
         if (!controller.signal.aborted) {
           Alert.alert(
             "Could not open attachment",
             error instanceof Error ? error.message : "The attachment is unavailable.",
           );
         }
-      } finally {
+      })
+      .finally(() => {
         if (openingRef.current === controller) {
           openingRef.current = null;
           setOpening(false);
         }
-      }
-    })();
+      });
   };
 
   if (videoType !== null) {
@@ -940,12 +988,18 @@ function MessageAttachmentUnknown(props: { readonly name: string }) {
 // LegendList only computes hook visibility when the list has a viewability config.
 const THREAD_MEDIA_VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 0 };
 
-function ThreadMediaVisibility(props: { readonly children: ReactNode }) {
+function ThreadMediaVisibility(props: { readonly children: ReactNode; readonly opening: boolean }) {
   const [visible, setVisible] = useState(false);
   useViewabilityAmount<ThreadFeedEntry>(
     useCallback((token) => setVisible(token.sizeVisible > 0), []),
   );
-  return <ThreadMediaVisibleContext value={visible}>{props.children}</ThreadMediaVisibleContext>;
+  return (
+    <ThreadMediaVisibleContext value={visible}>
+      <WorkRowVisibleContext value={visible && !props.opening}>
+        {props.children}
+      </WorkRowVisibleContext>
+    </ThreadMediaVisibleContext>
+  );
 }
 
 interface MarkdownLinkHandlers {
@@ -1610,6 +1664,7 @@ function renderFeedEntry(
     | "rewindInProgress"
     | "onRewindingChange"
   > & {
+    readonly opening?: boolean;
     readonly copiedRowId: string | null;
     readonly expandedWorkRows: Record<string, boolean>;
     readonly userMessageExpanded: boolean;
@@ -1710,6 +1765,8 @@ function renderFeedEntry(
         rowSizing={props.workRowSizing}
         iconSubtleColor={iconSubtleColor}
         label={entry.label}
+        startedAt={entry.createdAt}
+        hideElapsed={entry.hideElapsed === true}
         shimmer={entry.shimmer === true}
       />
     );
@@ -1912,7 +1969,8 @@ function renderFeedEntry(
 
     if (isUser) {
       const isAgentMessage = presentation.attribution === "agent";
-      const enterAnimated = !isAgentMessage && isFreshTimestamp(message.createdAt);
+      const enterAnimated =
+        !props.opening && !isAgentMessage && isFreshTimestamp(message.createdAt);
       // An agent message's bubble sits inset under its row, so its share of the
       // width (numeric, or the "85%" iPhone columns use) is of the inset width.
       const userBubbleMaxWidth = isAgentMessage
@@ -2014,6 +2072,7 @@ function renderFeedEntry(
                   key={attachment.id}
                   environmentId={props.environmentId}
                   attachmentId={attachment.uploadedAttachmentId}
+                  localPreview={attachment.previewUri || attachment.dataUrl}
                   name={attachment.name}
                   mimeType={attachment.mimeType}
                   {...(attachment.originalUploaded && attachment.original
@@ -2172,13 +2231,18 @@ function renderFeedEntry(
               </Pressable>
             ) : null}
             <Text className="font-t3-medium text-xs text-foreground-secondary">
-              {entry.serverQueued
-                ? "Queued"
-                : entry.pendingMessage && !entry.acknowledged
-                  ? "Pending"
-                  : props.discord
-                    ? null
-                    : timestampLabel}
+              {entry.serverQueued ? (
+                "Queued"
+              ) : entry.pendingMessage && !entry.acknowledged ? (
+                entry.pendingMessage.attachments.length > 0 &&
+                entry.pendingMessage.messageId === props.dispatchingMessageId ? (
+                  <PendingAttachmentLabel message={entry.pendingMessage} />
+                ) : (
+                  "Pending"
+                )
+              ) : props.discord ? null : (
+                timestampLabel
+              )}
             </Text>
             {props.onEditPendingMessage !== null &&
             entry.pendingMessage &&
@@ -2258,7 +2322,7 @@ function renderFeedEntry(
     // bubbles: wide markdown blocks cause children to be positioned at
     // intrinsic width before the container is clamped, overlapping the
     // timestamp/copy button row. Pinning the width removes that pass.
-    const enterAnimated = assistantRowEnters(message);
+    const enterAnimated = !props.opening && assistantRowEnters(message);
     const assistantImageAttachments = attachments.filter(isImageAttachment);
     return (
       <Animated.View
@@ -2402,28 +2466,54 @@ function renderFeedEntry(
     );
   }
 
+  const notice = entry.activities.length === 1 ? entry.activities[0] : undefined;
+  const noticeItem = notice?.projectedItem.item;
   return (
-    <ThreadWorkLog
-      // Fixed native rows need fresh measurement after a text-size change.
-      // Anchors/details live in ThreadFeed and survive this group-only remount.
-      key={`${entry.id}:${props.workRowSizing.textSizeKey}`}
-      activities={entry.activities}
-      continuesWorkLog={entry.continuesWorkLog}
-      environmentId={props.environmentId}
-      anchorKey={entry.id}
-      copiedRowId={props.copiedRowId}
-      expandedRows={props.expandedWorkRows}
-      rowSizing={props.workRowSizing}
-      scrollPositions={props.workGroupScrollPositions}
-      iconSubtleColor={iconSubtleColor}
-      edgeFadeColor={props.screenColor}
-      themeAppearance={props.themeAppearance}
-      onCopyRow={props.onCopyWorkRow}
-      onToggleRow={props.onToggleWorkRow}
-      renderImage={props.renderViewedImage}
-      renderReasoning={props.renderReasoning}
-      onPressPreview={props.onPressPreview}
-    />
+    <>
+      {notice && noticeItem?.type === "notification" ? (
+        <NotificationWakeStamp item={noticeItem} reportedAt={notice.createdAt} />
+      ) : null}
+      <ThreadWorkLog
+        // Fixed native rows need fresh measurement after a text-size change.
+        // Anchors/details live in ThreadFeed and survive this group-only remount.
+        key={`${entry.id}:${props.workRowSizing.textSizeKey}`}
+        activities={entry.activities}
+        continuesWorkLog={entry.continuesWorkLog}
+        environmentId={props.environmentId}
+        anchorKey={entry.id}
+        copiedRowId={props.copiedRowId}
+        expandedRows={props.expandedWorkRows}
+        rowSizing={props.workRowSizing}
+        scrollPositions={props.workGroupScrollPositions}
+        iconSubtleColor={iconSubtleColor}
+        edgeFadeColor={props.screenColor}
+        themeAppearance={props.themeAppearance}
+        onCopyRow={props.onCopyWorkRow}
+        onToggleRow={props.onToggleWorkRow}
+        renderImage={props.renderViewedImage}
+        renderReasoning={props.renderReasoning}
+        onPressPreview={props.onPressPreview}
+      />
+    </>
+  );
+}
+
+// Only notification rows subscribe to run starts. Keep unrelated bubbles stable.
+const WakeRunsContext = createContext<ThreadFeedProps["runs"]>(undefined);
+
+function NotificationWakeStamp(props: {
+  item: Extract<import("@t3tools/contracts").OrchestrationV2TurnItem, { type: "notification" }>;
+  reportedAt: string;
+}) {
+  const stamp = notificationWakeStamp(props.item, useContext(WakeRunsContext), props.reportedAt);
+  if (!stamp) return null;
+  return (
+    <View className="flex-row items-center gap-2 px-2 pt-2 pb-0.5">
+      <Text className="shrink font-t3-medium text-xs text-primary">{stamp.label}</Text>
+      <Text className="font-t3 text-xs tabular-nums text-foreground-secondary">
+        {formatTranscriptTimestamp(stamp.at)}
+      </Text>
+    </View>
   );
 }
 
@@ -2836,22 +2926,41 @@ const EMPTY_RUN_ID_SET: ReadonlySet<RunId> = new Set();
 
 const ThreadFeedSharedRowContext = createContext<ThreadFeedSharedRowContextValue | null>(null);
 const ThreadFeedRowStoreContext = createContext<ThreadFeedRowStore | null>(null);
+const OpeningLayoutContext = createContext<OpeningLayout | null>(null);
 
 const ThreadFeedRow = memo(function ThreadFeedRow(props: {
   readonly item: PendingThreadFeedEntry;
+  readonly preview?: boolean;
 }) {
   const shared = useContext(ThreadFeedSharedRowContext);
   const rowStore = useContext(ThreadFeedRowStoreContext);
   if (!shared || !rowStore) return null;
-  return <ThreadFeedRowContent item={props.item} shared={shared} rowStore={rowStore} />;
+  return (
+    <ThreadFeedRowContent
+      item={props.item}
+      preview={props.preview === true}
+      shared={shared}
+      rowStore={rowStore}
+    />
+  );
 });
 
 const ThreadFeedRowContent = memo(function ThreadFeedRowContent(props: {
   readonly item: PendingThreadFeedEntry;
   readonly shared: ThreadFeedSharedRowContextValue;
   readonly rowStore: ThreadFeedRowStore;
+  readonly preview: boolean;
 }) {
-  const { item, shared, rowStore } = props;
+  const { item, shared, rowStore, preview } = props;
+  const opening = useContext(OpeningLayoutContext);
+  const frames = preview ? opening?.preview : opening?.list;
+  const registerFrame = useCallback(
+    (node: ViewInstance | null) => {
+      if (node) frames?.set(item.id, node);
+      else frames?.delete(item.id);
+    },
+    [frames, item.id],
+  );
   const slice = useThreadFeedRowVolatileSlice(rowStore, item);
   const syncRowLayout = useSyncLayout();
   useLayoutEffect(() => {
@@ -2872,9 +2981,11 @@ const ThreadFeedRowContent = memo(function ThreadFeedRowContent(props: {
     { item, index: 0 },
     {
       ...shared,
+      opening: opening !== null,
       copiedRowId: slice.copiedRowId,
+      // From the slice, not the store: memoized rows only see what re-rendered them.
       expandedWorkRows:
-        item.type === "activity-group" ? snapshot.expandedWorkRows : EMPTY_EXPANDED_WORK_ROWS,
+        item.type === "activity-group" ? slice.expandedWorkRows : EMPTY_EXPANDED_WORK_ROWS,
       userMessageExpanded: slice.userMessageExpanded,
       isEditingUserMessage: slice.isEditingUserMessage,
       dispatchingMessageId:
@@ -2895,12 +3006,13 @@ const ThreadFeedRowContent = memo(function ThreadFeedRowContent(props: {
   return (
     <Animated.View
       key={item.id}
+      ref={frames ? registerFrame : undefined}
       className={slice.searchJumpHighlighted ? "rounded-lg bg-primary/10" : undefined}
       entering={
         snapshot.disclosureToggleSettling ? THREAD_FEED_DISCLOSURE_ENTER_TRANSITION : undefined
       }
     >
-      <ThreadMediaVisibility>
+      <ThreadMediaVisibility opening={opening !== null}>
         <TimelineDividers decoration={decoration} />
         <FeedEntryModelSwitchDivider
           entry={item}
@@ -2948,7 +3060,56 @@ const ThreadFeedRowContent = memo(function ThreadFeedRowContent(props: {
   );
 });
 
+/** Natural flow gives the first screen its final wrapping and end alignment before
+ * the virtualized list knows the heights of the markdown and bubbles above it. */
+function OpeningMessages(props: {
+  readonly rows: ReadonlyArray<PendingThreadFeedEntry>;
+  readonly left: number;
+  readonly right: number;
+  readonly inset: SharedValue<number>;
+  readonly safeBottom: number;
+}) {
+  const { inset, safeBottom } = props;
+  const anchor = useAnimatedStyle(() => ({ bottom: inset.value + safeBottom }));
+  return (
+    <View
+      style={StyleSheet.absoluteFill}
+      className="overflow-hidden"
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
+      <Animated.View
+        style={[{ position: "absolute", left: props.left, right: props.right }, anchor]}
+      >
+        {props.rows.map((item) => (
+          <ThreadFeedRow key={item.id} item={item} preview />
+        ))}
+      </Animated.View>
+    </View>
+  );
+}
+
+/**
+ * A thread's remembered work group scroll positions. It takes the thread so the React Compiler
+ * makes one per thread: it would create an inline `new Map()` only once per mounted feed.
+ */
+function createWorkGroupScrollPositions(_threadKey: string) {
+  return new Map<string, ThreadWorkGroupScrollPosition>();
+}
+
 export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
+  return (
+    <WakeRunsContext value={props.runs}>
+      <ThreadFeedContent {...props} />
+    </WakeRunsContext>
+  );
+});
+
+function ThreadFeedContent(props: ThreadFeedProps) {
+  // Read off `props` once: a ref or a callback called as `props.x()` makes the React Compiler
+  // treat every `props` read as that ref, or the whole `props` as the callback's dependency.
+  const { listRef, onEndFollowEnabledChange, onHeaderMaterialVisibilityChange } = props;
   const queueWorkflow = useAtomValue(
     environmentThreadDetails.queueWorkflowAtom({
       environmentId: props.environmentId,
@@ -2988,10 +3149,16 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     previousTextSize.current = { key: workRowSizing.textSizeKey, discord };
     // Text-size changes invalidate the outer list's fixed-height cache too.
     // This never runs for scrolling, streamed output, or disclosure toggles.
-    props.listRef.current?.clearCaches({ mode: "sizes" });
-  }, [workRowSizing.textSizeKey, props.listRef, discord]);
-  const [viewportWidth, setViewportWidth] = useState(() =>
-    props.layoutVariant === "split" ? 0 : usableHorizontalWidth(windowWidth, insets),
+    listRef.current?.clearCaches({ mode: "sizes" });
+  }, [workRowSizing.textSizeKey, listRef, discord]);
+  const [viewportWidth, setViewportWidth] = useState(
+    () =>
+      props.initialViewportWidth ??
+      (props.layoutVariant === "split"
+        ? 0
+        : props.contentSideInsets
+          ? windowWidth
+          : usableHorizontalWidth(windowWidth, insets)),
   );
   const [viewportHeight, setViewportHeight] = useState(0);
   const isPhone = Platform.OS === "ios" && !Platform.isPad;
@@ -3011,6 +3178,11 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // momentum; scroll events only break follow inside that session, so MVCP
   // compensations and programmatic scrolls never strand a follower.
   const userScrollSessionRef = useRef(false);
+  const [prefetchEarlier] = useState(createHistoryPrefetch);
+  const [fillOpening] = useState(createOpeningHistoryFill);
+  const feedThreadKey = scopedThreadKey(props.environmentId, props.threadId);
+  const [openedFeed, setOpenedFeed] = useState<string | null>(null);
+  const [openingLayout] = useState(createOpeningLayout);
   const lastUserScrollAt = useRef<number | undefined>(undefined);
   const setEndFollow = useCallback(
     (enabled: boolean) => {
@@ -3019,9 +3191,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       }
       endFollowEnabledRef.current = enabled;
       setEndFollowEnabled(enabled);
-      props.onEndFollowEnabledChange?.(enabled);
+      onEndFollowEnabledChange?.(enabled);
     },
-    [props.onEndFollowEnabledChange],
+    [onEndFollowEnabledChange],
   );
   const transitionEndFollow = useCallback(
     (event: ThreadFeedLiveFollowEvent) => {
@@ -3063,7 +3235,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     // Wait a frame so LegendList has applied the data or size change.
     openingPinFrameRef.current = requestAnimationFrame(() => {
       openingPinFrameRef.current = null;
-      const list = props.listRef.current;
+      const list = listRef.current;
       const listState = list?.getState();
       if (
         openingPinActiveRef.current &&
@@ -3079,7 +3251,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         void list?.scrollToEnd({ animated: false });
       }
     });
-  }, [props.listRef, usesNativeAutomaticInsets]);
+  }, [listRef, usesNativeAutomaticInsets]);
   useEffect(() => endOpeningPin, [endOpeningPin]);
   const [interactionState, setInteractionState] = useState<{
     readonly copiedRowId: string | null;
@@ -3426,14 +3598,14 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         return;
       }
       headerMaterialVisibleRef.current = visible;
-      props.onHeaderMaterialVisibilityChange?.(visible);
+      onHeaderMaterialVisibilityChange?.(visible);
     },
-    [props.onHeaderMaterialVisibilityChange],
+    [onHeaderMaterialVisibilityChange],
   );
   const readIsAtEnd = useCallback(() => {
-    const state = props.listRef.current?.getState();
+    const state = listRef.current?.getState();
     return state ? (usesNativeAutomaticInsets ? threadFeedIsAtEnd(state) : state.isAtEnd) : false;
-  }, [props.listRef, usesNativeAutomaticInsets]);
+  }, [listRef, usesNativeAutomaticInsets]);
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (userScrollSessionRef.current) {
@@ -3446,8 +3618,20 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       // rests at contentOffset.y = -headerHeight (the inset lives only in
       // UIKit's adjustedContentInset, so topContentInset is 0 here). Add the
       // header height back or the material toggles a full header too late.
-      reportHeaderMaterialVisibility(event.nativeEvent.contentOffset.y + anchorTopInset > 6);
-      if (!props.listRef.current) return;
+      const top = event.nativeEvent.contentOffset.y + anchorTopInset;
+      reportHeaderMaterialVisibility(top > 6);
+      if (!listRef.current) return;
+      if (
+        prefetchEarlier(
+          feedThreadKey,
+          props.historyControls,
+          top,
+          event.nativeEvent.layoutMeasurement.height,
+          userScrollSessionRef.current && !props.mediaJump,
+        )
+      ) {
+        props.historyControls?.onLoadEarlier();
+      }
       // LegendList's state is current here. The follow state only needs that
       // full snapshot when a paused list can resume outside a user gesture.
       transitionEndFollow({
@@ -3459,7 +3643,11 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     [
       reportHeaderMaterialVisibility,
       anchorTopInset,
-      props.listRef,
+      feedThreadKey,
+      prefetchEarlier,
+      props.historyControls,
+      props.mediaJump,
+      listRef,
       readIsAtEnd,
       transitionEndFollow,
     ],
@@ -3470,16 +3658,37 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       userScrollSettleTimerRef.current = null;
     }
   }, []);
-  const handleScrollBeginDrag = useCallback(() => {
-    clearUserScrollSettle();
-    endOpeningPin();
-    lastUserScrollAt.current = undefined;
-    userScrollSessionRef.current = true;
-    cancelReflow();
-    // Pause before the first scroll event. Otherwise a stream update can run
-    // maintainScrollAtEnd between touch-down and the drag leaving its threshold.
-    transitionEndFollow({ type: "user-scroll-begin" });
-  }, [cancelReflow, clearUserScrollSettle, endOpeningPin, transitionEndFollow]);
+  const handleScrollBeginDrag = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      prefetchEarlier(
+        feedThreadKey,
+        props.historyControls,
+        event.nativeEvent.contentOffset.y + anchorTopInset,
+        event.nativeEvent.layoutMeasurement.height,
+        false,
+      );
+      clearUserScrollSettle();
+      endOpeningPin();
+      if (isPhone) setOpenedFeed(feedThreadKey);
+      lastUserScrollAt.current = undefined;
+      userScrollSessionRef.current = true;
+      cancelReflow();
+      // Pause before the first scroll event. Otherwise a stream update can run
+      // maintainScrollAtEnd between touch-down and the drag leaving its threshold.
+      transitionEndFollow({ type: "user-scroll-begin" });
+    },
+    [
+      anchorTopInset,
+      isPhone,
+      cancelReflow,
+      clearUserScrollSettle,
+      endOpeningPin,
+      feedThreadKey,
+      prefetchEarlier,
+      props.historyControls,
+      transitionEndFollow,
+    ],
+  );
   const finishUserScroll = useCallback(
     (releaseIsAtEnd?: boolean) => {
       clearUserScrollSettle();
@@ -3520,11 +3729,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // Thread identity is env-scoped: two environments can hold the same
   // ThreadId, and keying resets (or the list mount) on the bare id would
   // carry stale scroll/follow state across an environment switch.
-  const feedThreadKey = scopedThreadKey(props.environmentId, props.threadId);
   // Virtualized groups can unmount without losing the reader's place. This cache
   // belongs to this thread view only and never causes per-scroll React updates.
   const workGroupScrollPositions = useMemo(
-    () => new Map<string, ThreadWorkGroupScrollPosition>(),
+    () => createWorkGroupScrollPositions(feedThreadKey),
     [feedThreadKey],
   );
   // A thread switch opens pinned to the end; a send explicitly returns to the
@@ -3544,30 +3752,29 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       }),
     [feedNavigation, feedRouteKey],
   );
-  useFocusEffect(
-    useCallback(() => {
-      if (coveredOnBlurRef.current) {
-        coveredOnBlurRef.current = false;
-        return;
-      }
-      clearUserScrollSettle();
-      userScrollSessionRef.current = false;
-      cancelReflow();
-      transitionEndFollow({ type: "reset" });
-      openingPinActiveRef.current = true;
-      // Navigation can retain this screen, including a scroll position from the
-      // last visit. Reopen at the latest even when the thread key is unchanged.
-      pinOpeningToEnd();
-      return endOpeningPin;
-    }, [
-      cancelReflow,
-      clearUserScrollSettle,
-      endOpeningPin,
-      feedThreadKey,
-      pinOpeningToEnd,
-      transitionEndFollow,
-    ]),
-  );
+  // Also re-runs when this screen shows another thread.
+  useFocusEffectWithDeps(() => {
+    if (coveredOnBlurRef.current) {
+      coveredOnBlurRef.current = false;
+      return;
+    }
+    clearUserScrollSettle();
+    userScrollSessionRef.current = false;
+    cancelReflow();
+    transitionEndFollow({ type: "reset" });
+    openingPinActiveRef.current = true;
+    // Navigation can retain this screen, including a scroll position from the
+    // last visit. Reopen at the latest even when the thread key is unchanged.
+    pinOpeningToEnd();
+    return endOpeningPin;
+  }, [
+    cancelReflow,
+    clearUserScrollSettle,
+    endOpeningPin,
+    feedThreadKey,
+    pinOpeningToEnd,
+    transitionEndFollow,
+  ]);
   useEffect(() => {
     if (props.submittedMessageId !== null) {
       // The send anchors its message near the top; the opening pin would
@@ -3593,7 +3800,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const beginReflow = useCallback(() => {
     if (!listLoadedRef.current) return;
     if (reflowAnchorRef.current === undefined) {
-      const listState = props.listRef.current?.getState();
+      const listState = listRef.current?.getState();
       const anchor =
         listState && !userScrollSessionRef.current
           ? resolveThreadFeedReflowAnchor(listState, reflowLayout(), endFollowEnabledRef.current)
@@ -3603,15 +3810,15 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         // The list may already have judged the first new sizes against its own threshold, so
         // pin the end once; the lifted threshold keeps it there as later rows re-measure.
         setReflowFollowsEnd(true);
-        void props.listRef.current?.scrollToEnd({ animated: false });
+        void listRef.current?.scrollToEnd({ animated: false });
       }
     }
     setReflowSettleRevision((revision) => revision + 1);
-  }, [props.listRef, reflowLayout]);
+  }, [listRef, reflowLayout]);
   const settleReflow = useEffectEvent(() => {
     const anchor = reflowAnchorRef.current;
     cancelReflow();
-    const list = props.listRef.current;
+    const list = listRef.current;
     if (!anchor || anchor === "end" || !list || userScrollSessionRef.current) return;
     if (!listLoadedRef.current) return;
     const target = resolveThreadFeedReflowScroll(anchor, list.getState(), reflowLayout());
@@ -3705,12 +3912,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   useEffect(() => {
     const ref = props.findAnchorReader;
     if (!ref) return;
-    const reader = () => threadFindViewportStart(presentedFeed, props.listRef.current?.getState());
+    const reader = () => threadFindViewportStart(presentedFeed, listRef.current?.getState());
     ref.current = reader;
     return () => {
       if (ref.current === reader) ref.current = null;
     };
-  }, [props.findAnchorReader, props.listRef, presentedFeed]);
+  }, [props.findAnchorReader, listRef, presentedFeed]);
   const completedMediaJump = useRef<number | null>(null);
   const mediaJump = props.mediaJump;
   const activeMediaJump = useRef(mediaJump);
@@ -3784,7 +3991,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     }
     // Wait for LegendList to install the final history page's row positions.
     const frame = requestAnimationFrame(() => {
-      const list = props.listRef.current;
+      const list = listRef.current;
       if (!list) return;
       const mountedIndex = list.getState().indexByKey(row.id);
       if (mountedIndex === undefined) return;
@@ -3811,7 +4018,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     matchesMediaJump,
     props.onMediaJumpHandled,
     props.feed,
-    props.listRef,
+    listRef,
     presentedFeed,
     expandedTurnIds,
     usesNativeAutomaticInsets,
@@ -3853,12 +4060,112 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // content: the list must still remount, and so open at the end, when they
   // arrive.
   const listMountKey = `${feedThreadKey}:${presentedFeedSummary.hasContent ? "filled" : "empty"}`;
+  const opening =
+    isPhone &&
+    openedFeed !== feedThreadKey &&
+    !props.mediaJump &&
+    !props.anchorMessageId &&
+    !props.submittedMessageId &&
+    !props.pendingHandoff &&
+    !props.worktreeSetup &&
+    presentedFeedSummary.hasContent;
+  const firstRows = useMemo(
+    () => (opening ? openingRows(presentedFeed, contentWidth) : []),
+    [opening, presentedFeed, contentWidth],
+  );
+  const previewing = firstRows.length > 0;
+  // Geometry only. A width change during navigation used to make an entire
+  // paragraph wrap twice even when both copies agreed at handoff.
+  useLayoutEffect(() => {
+    if (isPhone && !waitingForViewport) {
+      markLoad("chat.feed.viewport", {
+        thread: props.threadId.slice(0, 8),
+        width: viewportWidth,
+        height: viewportHeight,
+        content: Math.round(contentWidth),
+      });
+    }
+  }, [isPhone, waitingForViewport, props.threadId, viewportWidth, viewportHeight, contentWidth]);
+  const compareFrames = useEffectEvent(() =>
+    openingLayout.aligned(firstRows, viewportHeight, bottomContentInset + anchorTopInset),
+  );
+  useLayoutEffect(() => {
+    if (!previewing) return;
+    markLoad("chat.feed.preview", { thread: props.threadId.slice(0, 8) });
+  }, [previewing, props.threadId]);
+  useEffect(() => {
+    if (!previewing || loadedListKey !== listMountKey) return;
+    const start = performance.now();
+    let frame = 0;
+    const check = () => {
+      const aligned = compareFrames();
+      // Native views can be detached while covered by another screen. Never keep
+      // a duplicate of the latest screen alive waiting for an absent view.
+      if (aligned || performance.now() - start >= 850) {
+        markLoad("chat.feed.handoff", {
+          thread: props.threadId.slice(0, 8),
+          outcome: aligned ? "aligned" : "fallback",
+          ms: Math.round(performance.now() - start),
+        });
+        setOpenedFeed(feedThreadKey);
+      } else {
+        frame = requestAnimationFrame(check);
+      }
+    };
+    frame = requestAnimationFrame(check);
+    return () => cancelAnimationFrame(frame);
+  }, [previewing, loadedListKey, listMountKey, feedThreadKey, props.threadId]);
+  const history = props.historyControls;
+  const fillCursor =
+    isPhone &&
+    !props.mediaJump &&
+    !props.anchorMessageId &&
+    history?.connected &&
+    history.hasMoreHistory &&
+    !history.loading &&
+    !history.error &&
+    loadedListKey === listMountKey &&
+    !waitingForViewport
+      ? history.historyCursor
+      : null;
+  // The history button can be the only other row above "Thinking" after
+  // grouping. Check the settled viewport once per page, never on scroll.
+  const fillEarlier = useEffectEvent((cursor: string) => {
+    if (
+      cursor !== fillCursor ||
+      !feedNavigation.isFocused() ||
+      userScrollSessionRef.current ||
+      !endFollowEnabledRef.current
+    )
+      return;
+    const list = listRef.current?.getState();
+    if (!list) return;
+    if (
+      fillOpening({
+        chat: feedThreadKey,
+        cursor,
+        messages: presentedFeedSummary.messageIds.size,
+        contentLength: list.contentLength,
+        viewport: Math.min(viewportHeight, list.scrollLength || viewportHeight),
+      })
+    ) {
+      markLoad("chat.history.fill", { rows: presentedFeed.length });
+      history?.onLoadEarlier();
+    }
+  });
+  useEffect(() => {
+    if (!fillCursor) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => fillEarlier(fillCursor));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [feedThreadKey, fillCursor, viewportHeight]);
   useLayoutEffect(() => {
     const bottom = props.contentInsetEndAdjustment.value;
     if (bottom > 0) {
-      props.listRef.current?.reportContentInset({ bottom });
+      listRef.current?.reportContentInset({ bottom });
     }
-  }, [listMountKey, waitingForViewport, props.contentInsetEndAdjustment, props.listRef]);
+  }, [listMountKey, waitingForViewport, props.contentInsetEndAdjustment, listRef]);
 
   const anchoredEndSpace = useMemo(
     () =>
@@ -3932,7 +4239,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       disclosureSettleSecondFrameRef.current = requestAnimationFrame(() => {
         // A disclosure can leave the reader above the end without a drag.
         // Reconcile follow before a later layout or resume can re-pin it.
-        const listState = props.listRef.current?.getState();
+        const listState = listRef.current?.getState();
         if (listState) {
           transitionEndFollow({
             type: "disclosure-settled",
@@ -3946,7 +4253,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         disclosureSettleSecondFrameRef.current = null;
       });
     });
-  }, [props.listRef, transitionEndFollow, usesNativeAutomaticInsets]);
+  }, [listRef, transitionEndFollow, usesNativeAutomaticInsets]);
 
   const suspendEndScrollMaintenanceForDisclosure = useCallback(
     (anchorKey: string | null) => {
@@ -4097,10 +4404,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             entry.activities.some(
               ({ projectedItem: { item } }) =>
                 item.type === "subagent" ||
-                (item.type === "notification" &&
-                  (notificationChildThreadId(item.source) !== undefined ||
-                    // A bot's wake note draws pills and text, not a compact work row.
-                    botWakeMessageId(item.id) !== null)),
+                // Wake stamps and links to other chats can add a line.
+                item.type === "notification",
             )
           ) {
             return undefined;
@@ -4130,8 +4435,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     previousContentWidth.current = contentWidth;
     // Rows re-rendered at this width are measured in the next commit, after this effect.
     beginReflow();
-    if (hasHtmlRenders) props.listRef.current?.clearCaches({ mode: "sizes" });
-  }, [beginReflow, contentWidth, hasHtmlRenders, props.listRef]);
+    if (hasHtmlRenders) listRef.current?.clearCaches({ mode: "sizes" });
+  }, [beginReflow, contentWidth, hasHtmlRenders, listRef]);
   // A new list key mounts a new list; its own onLoad marks it loaded again.
   useLayoutEffect(
     () => () => {
@@ -4296,16 +4601,6 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     );
   }
 
-  // On iPhone a re-open pushes a fresh screen with data already available.
-  // Measure before mounting the list so its first end scroll uses the real viewport.
-  if (waitingForViewport) {
-    return (
-      <PresentationSource identifier={fileShareSourceIdentifier} style={{ flex: 1 }}>
-        <View className="flex-1" onLayout={handleViewportLayout} />
-      </PresentationSource>
-    );
-  }
-
   return (
     <PresentationSource identifier={fileShareSourceIdentifier} style={{ flex: 1 }}>
       <View className="flex-1" onLayout={handleViewportLayout}>
@@ -4313,185 +4608,212 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
           <FilePreviewGallery value={threadGallery}>
             <ThreadFeedSharedRowContext value={sharedRowContext}>
               <ThreadFeedRowStoreContext value={rowStore}>
-                <KeyboardAwareLegendList
-                  ref={props.listRef}
-                  onLoad={({ elapsedTimeInMs }) => {
-                    listLoadedRef.current = true;
-                    if (presentedFeed.length === 0) return;
-                    if (isPhone) setLoadedListKey(listMountKey);
-                    // LegendList has laid out its initial containers and completed
-                    // the initial scroll. This measures render readiness, not GPU paint.
-                    markLoad("chat.feed.layout", {
-                      environment: props.environmentId.slice(0, 8),
-                      thread: props.threadId.slice(0, 8),
-                      rows: presentedFeed.length,
-                      listMs: elapsedTimeInMs,
-                    });
-                  }}
-                  // The empty↔filled key remounts the list when messages first
-                  // arrive. LegendList's maintainScrollAtEnd calls scrollToEnd(),
-                  // which is blind to UIKit's adjustedContentInset — inserting into
-                  // an already-attached list under a transparent header can pin
-                  // short content at offset 0 (one header-height too high). A fresh
-                  // mount positions during attach, where UIKit applies the inset.
-                  key={listMountKey}
-                  style={{ flex: 1 }}
-                  // RN 0.81+ drops touches inside the contentInset area
-                  // (facebook/react-native#54123); the anchored end space after a send
-                  // is pure inset, so without this the blank region can't be scrolled.
-                  applyWorkaroundForContentInsetHitTestBug
-                  // Horizontal Duo reservations are already included in the row padding.
-                  // Let UIKit adjust the scrolling axis without shifting content sideways.
-                  contentInsetAdjustmentBehavior={
-                    usesNativeAutomaticInsets
-                      ? usesNativeWorkspaceColumns &&
-                        Platform.OS === "ios" &&
-                        !Platform.isPad &&
-                        props.layoutVariant === "split"
-                        ? "scrollableAxes"
-                        : "automatic"
-                      : "never"
-                  }
-                  automaticallyAdjustsScrollIndicatorInsets={usesNativeAutomaticInsets}
-                  {...(usesNativeAutomaticInsets
-                    ? {
-                        // Do NOT pass a manual `contentInset` here. Like the Home
-                        // ScrollView, we rely purely on `contentInsetAdjustmentBehavior:
-                        // "automatic"` so UIKit derives the top inset from the transparent
-                        // header. A manual contentInset (which LegendList consumes into its
-                        // own layout math) collapses the scroll view's adjustedContentInset
-                        // top to 0, leaving the iOS 26/27 scroll-edge effect no region to
-                        // render into — which is why the header blur was missing on threads.
-                        scrollIndicatorInsets: { top: 0, left: 0, right: 0, bottom: 0 },
-                      }
-                    : { scrollIndicatorInsets: { top: topContentInset, bottom: 0 } })}
-                  {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
-                  // Patched LegendList prop (patches/@legendapp__list@3.2.0.patch):
-                  // lets its scroll math clamp programmatic scrolls to -headerInset
-                  // instead of 0, so initialScrollAtEnd/maintainScrollAtEnd on short
-                  // content rest below the transparent header rather than at frame top.
-                  contentInsetStartAdjustment={usesNativeAutomaticInsets ? anchorTopInset : 0}
-                  contentInsetEndAdjustment={props.contentInsetEndAdjustment}
-                  // UIKit's automatic behavior adds the safe-area bottom on top of the
-                  // raw contentInset the keyboard integration writes. The detail screen
-                  // under-reports the composer inset by this amount (see
-                  // ThreadDetailScreen); this tells LegendList's scroll math about the
-                  // extra so programmatic end scrolls land at the true resting offset.
-                  contentInsetEndStaticAdjustment={usesNativeAutomaticInsets ? insets.bottom : 0}
-                  // Android's initial end scroll can run before the keyboard integration
-                  // reports the composer height. Seed that estimate for LegendList's
-                  // scroll math until the first reported inset replaces it.
-                  {...(initialContentInset ? { contentInset: initialContentInset } : {})}
-                  // The keyboard integration's offset math (end pinning, max scroll)
-                  // must add the same UIKit-added extra, or its keyboard-open end
-                  // targets land one safe-area short of the true resting offset.
-                  adjustedInsetCompensation={usesNativeAutomaticInsets ? insets.bottom : 0}
-                  freeze={props.freeze}
-                  // The latch already captures scroll intent. A new row's estimate can
-                  // temporarily push the computed end beyond LegendList's threshold.
-                  // A reflow grows every visible row at once, past the near-end threshold.
-                  maintainScrollAtEndThreshold={
-                    usesNativeAutomaticInsets || reflowFollowsEnd
-                      ? Number.POSITIVE_INFINITY
-                      : undefined
-                  }
-                  // Follow the measured end immediately. Animating toward an estimated
-                  // end races row measurement when a pending message is acknowledged.
-                  maintainScrollAtEnd={
-                    revealingMediaJump || disclosureToggleSettling || !endFollowEnabled
-                      ? false
-                      : {
-                          animated: false,
-                          on: {
-                            dataChange: true,
-                            itemLayout: true,
-                            layout: true,
-                          },
+                <OpeningLayoutContext value={previewing ? openingLayout : null}>
+                  {/* Keep the same native scroll parent before and after the handoff. */}
+                  {!waitingForViewport ? (
+                    <View
+                      className="flex-1"
+                      collapsable={false}
+                      style={{ opacity: previewing ? 0 : 1 }}
+                    >
+                      <KeyboardAwareLegendList
+                        ref={listRef}
+                        onLoad={({ elapsedTimeInMs }) => {
+                          listLoadedRef.current = true;
+                          if (presentedFeed.length === 0) return;
+                          if (isPhone) setLoadedListKey(listMountKey);
+                          // LegendList has laid out its initial containers and completed
+                          // the initial scroll. This measures render readiness, not GPU paint.
+                          markLoad("chat.feed.layout", {
+                            environment: props.environmentId.slice(0, 8),
+                            thread: props.threadId.slice(0, 8),
+                            rows: presentedFeed.length,
+                            listMs: elapsedTimeInMs,
+                          });
+                        }}
+                        // The empty↔filled key remounts the list when messages first
+                        // arrive. LegendList's maintainScrollAtEnd calls scrollToEnd(),
+                        // which is blind to UIKit's adjustedContentInset — inserting into
+                        // an already-attached list under a transparent header can pin
+                        // short content at offset 0 (one header-height too high). A fresh
+                        // mount positions during attach, where UIKit applies the inset.
+                        key={listMountKey}
+                        style={{ flex: 1 }}
+                        // RN 0.81+ drops touches inside the contentInset area
+                        // (facebook/react-native#54123); the anchored end space after a send
+                        // is pure inset, so without this the blank region can't be scrolled.
+                        applyWorkaroundForContentInsetHitTestBug
+                        // Horizontal Duo reservations are already included in the row padding.
+                        // Let UIKit adjust the scrolling axis without shifting content sideways.
+                        contentInsetAdjustmentBehavior={
+                          usesNativeAutomaticInsets
+                            ? usesNativeWorkspaceColumns &&
+                              Platform.OS === "ios" &&
+                              !Platform.isPad &&
+                              props.layoutVariant === "split"
+                              ? "scrollableAxes"
+                              : "automatic"
+                            : "never"
                         }
-                  }
-                  maintainVisibleContentPosition={
-                    revealingMediaJump || (endFollowEnabled && !disclosureToggleSettling)
-                      ? false
-                      : maintainVisibleContentPosition
-                  }
-                  data={presentedFeed}
-                  renderItem={renderItem}
-                  viewabilityConfig={THREAD_MEDIA_VIEWABILITY_CONFIG}
-                  keyExtractor={threadFeedKeyExtractor}
-                  getItemType={threadFeedGetItemType}
-                  getFixedItemSize={getFixedItemSize}
-                  // Virtualized rows must move with their measurements. Native layout
-                  // transitions can retain stale positions during sync, even at duration 0.
-                  onItemSizeChanged={handleItemSizeChanged}
-                  // The initial end scroll renders the whole draw distance. Once the
-                  // first viewport is visible, premeasure farther ahead for scrolling.
-                  drawDistance={isPhone && loadedListKey !== listMountKey ? 50 : 500}
-                  keyboardShouldPersistTaps="always"
-                  keyboardDismissMode="none"
-                  keyboardLiftBehavior="whenAtEnd"
-                  // Seed the list's scroll math with the real viewport before its own
-                  // onLayout: the empty→filled remount can then tell at mount that
-                  // short content underflows the viewport and skip programmatic
-                  // positioning entirely (any offset write during screen attach races
-                  // UIKit's adjustedContentInset application and lands high or low).
-                  {...(viewportHeight > 0 && viewportWidth > 0
-                    ? { estimatedListSize: { height: viewportHeight, width: viewportWidth } }
-                    : {})}
-                  // RN's native scrollTo command clamps targets to a floor of
-                  // -contentInset.top using the RAW inset — under automatic insets the
-                  // header inset only exists in adjustedContentInset, so scrolls to
-                  // negative offsets (content top below the transparent header) get
-                  // clamped to 0. This prop disables that clamp; UIKit still bounces
-                  // user overscroll back to the adjusted rest position.
-                  scrollToOverflowEnabled
-                  estimatedItemSize={180}
-                  // Chat-style bottom alignment: when a thread is shorter than the
-                  // viewport, pad above the content so messages rest just above the
-                  // composer instead of under the header. No effect on threads that
-                  // overflow the viewport (the padding clamps to zero).
-                  alignItemsAtEnd
-                  initialScrollAtEnd
-                  onScroll={handleScroll}
-                  onScrollBeginDrag={handleScrollBeginDrag}
-                  onScrollEndDrag={handleScrollEndDrag}
-                  onMomentumScrollBegin={handleMomentumScrollBegin}
-                  onMomentumScrollEnd={handleMomentumScrollEnd}
-                  scrollEventThrottle={16}
-                  ListHeaderComponent={
-                    <>
-                      {usesNativeAutomaticInsets ? null : (
-                        <View style={{ height: topContentInset }} />
-                      )}
-                      {setupAnchorIndex < 0 && props.worktreeSetup ? (
-                        <WorktreeSetupCard key={props.threadId} {...props.worktreeSetup} />
-                      ) : null}
-                      {props.historyControls ? (
-                        <ThreadFeedLoadEarlierControl {...props.historyControls} />
-                      ) : null}
-                      {!props.historyControls?.hasMoreHistory ? props.historyStart : null}
-                    </>
-                  }
-                  ListFooterComponent={
-                    props.pendingHandoff ? (
-                      <ThreadHandoffDivider
-                        environmentId={props.environmentId}
-                        endpoints={props.pendingHandoff}
-                        iconColor={iconSubtleColor}
-                        label="Context handoff pending"
-                        pending
+                        automaticallyAdjustsScrollIndicatorInsets={usesNativeAutomaticInsets}
+                        {...(usesNativeAutomaticInsets
+                          ? {
+                              // Do NOT pass a manual `contentInset` here. Like the Home
+                              // ScrollView, we rely purely on `contentInsetAdjustmentBehavior:
+                              // "automatic"` so UIKit derives the top inset from the transparent
+                              // header. A manual contentInset (which LegendList consumes into its
+                              // own layout math) collapses the scroll view's adjustedContentInset
+                              // top to 0, leaving the iOS 26/27 scroll-edge effect no region to
+                              // render into — which is why the header blur was missing on threads.
+                              scrollIndicatorInsets: { top: 0, left: 0, right: 0, bottom: 0 },
+                            }
+                          : { scrollIndicatorInsets: { top: topContentInset, bottom: 0 } })}
+                        {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
+                        // Patched LegendList prop (patches/@legendapp__list@3.2.0.patch):
+                        // lets its scroll math clamp programmatic scrolls to -headerInset
+                        // instead of 0, so initialScrollAtEnd/maintainScrollAtEnd on short
+                        // content rest below the transparent header rather than at frame top.
+                        contentInsetStartAdjustment={usesNativeAutomaticInsets ? anchorTopInset : 0}
+                        contentInsetEndAdjustment={props.contentInsetEndAdjustment}
+                        // UIKit's automatic behavior adds the safe-area bottom on top of the
+                        // raw contentInset the keyboard integration writes. The detail screen
+                        // under-reports the composer inset by this amount (see
+                        // ThreadDetailScreen); this tells LegendList's scroll math about the
+                        // extra so programmatic end scrolls land at the true resting offset.
+                        contentInsetEndStaticAdjustment={
+                          usesNativeAutomaticInsets ? insets.bottom : 0
+                        }
+                        // Android's initial end scroll can run before the keyboard integration
+                        // reports the composer height. Seed that estimate for LegendList's
+                        // scroll math until the first reported inset replaces it.
+                        {...(initialContentInset ? { contentInset: initialContentInset } : {})}
+                        // The keyboard integration's offset math (end pinning, max scroll)
+                        // must add the same UIKit-added extra, or its keyboard-open end
+                        // targets land one safe-area short of the true resting offset.
+                        adjustedInsetCompensation={usesNativeAutomaticInsets ? insets.bottom : 0}
+                        freeze={props.freeze}
+                        // The latch already captures scroll intent. A new row's estimate can
+                        // temporarily push the computed end beyond LegendList's threshold.
+                        // A reflow grows every visible row at once, past the near-end threshold.
+                        maintainScrollAtEndThreshold={
+                          usesNativeAutomaticInsets || reflowFollowsEnd
+                            ? Number.POSITIVE_INFINITY
+                            : undefined
+                        }
+                        // Follow the measured end immediately. Animating toward an estimated
+                        // end races row measurement when a pending message is acknowledged.
+                        maintainScrollAtEnd={
+                          revealingMediaJump || disclosureToggleSettling || !endFollowEnabled
+                            ? false
+                            : {
+                                animated: false,
+                                on: {
+                                  dataChange: true,
+                                  itemLayout: true,
+                                  layout: true,
+                                },
+                              }
+                        }
+                        maintainVisibleContentPosition={
+                          revealingMediaJump || (endFollowEnabled && !disclosureToggleSettling)
+                            ? false
+                            : maintainVisibleContentPosition
+                        }
+                        data={presentedFeed}
+                        renderItem={renderItem}
+                        viewabilityConfig={THREAD_MEDIA_VIEWABILITY_CONFIG}
+                        keyExtractor={threadFeedKeyExtractor}
+                        getItemType={threadFeedGetItemType}
+                        getFixedItemSize={getFixedItemSize}
+                        // Virtualized rows must move with their measurements. Native layout
+                        // transitions can retain stale positions during sync, even at duration 0.
+                        onItemSizeChanged={handleItemSizeChanged}
+                        // The initial end scroll renders the whole draw distance. Once the
+                        // first viewport is visible, premeasure farther ahead for scrolling.
+                        drawDistance={isPhone && loadedListKey !== listMountKey ? 50 : 500}
+                        keyboardShouldPersistTaps="always"
+                        keyboardDismissMode="none"
+                        keyboardLiftBehavior="whenAtEnd"
+                        // Seed the list's scroll math with the real viewport before its own
+                        // onLayout: the empty→filled remount can then tell at mount that
+                        // short content underflows the viewport and skip programmatic
+                        // positioning entirely (any offset write during screen attach races
+                        // UIKit's adjustedContentInset application and lands high or low).
+                        {...(viewportHeight > 0 && viewportWidth > 0
+                          ? { estimatedListSize: { height: viewportHeight, width: viewportWidth } }
+                          : {})}
+                        // RN's native scrollTo command clamps targets to a floor of
+                        // -contentInset.top using the RAW inset — under automatic insets the
+                        // header inset only exists in adjustedContentInset, so scrolls to
+                        // negative offsets (content top below the transparent header) get
+                        // clamped to 0. This prop disables that clamp; UIKit still bounces
+                        // user overscroll back to the adjusted rest position.
+                        scrollToOverflowEnabled
+                        estimatedItemSize={180}
+                        // Chat-style bottom alignment: when a thread is shorter than the
+                        // viewport, pad above the content so messages rest just above the
+                        // composer instead of under the header. No effect on threads that
+                        // overflow the viewport (the padding clamps to zero).
+                        alignItemsAtEnd
+                        initialScrollAtEnd
+                        onScroll={handleScroll}
+                        onScrollBeginDrag={handleScrollBeginDrag}
+                        onScrollEndDrag={handleScrollEndDrag}
+                        onMomentumScrollBegin={handleMomentumScrollBegin}
+                        onMomentumScrollEnd={handleMomentumScrollEnd}
+                        scrollEventThrottle={16}
+                        ListHeaderComponent={
+                          <>
+                            {usesNativeAutomaticInsets ? null : (
+                              <View style={{ height: topContentInset }} />
+                            )}
+                            {setupAnchorIndex < 0 && props.worktreeSetup ? (
+                              <WorktreeSetupCard key={props.threadId} {...props.worktreeSetup} />
+                            ) : null}
+                            {props.historyControls &&
+                            (presentedFeedSummary.hasContent ||
+                              !isPhone ||
+                              props.historyControls.error ||
+                              (props.contentPresentation.kind === "ready" &&
+                                !props.historyControls.loading)) ? (
+                              <ThreadFeedLoadEarlierControl {...props.historyControls} />
+                            ) : null}
+                            {!props.historyControls?.hasMoreHistory ? props.historyStart : null}
+                          </>
+                        }
+                        ListFooterComponent={
+                          props.pendingHandoff ? (
+                            <ThreadHandoffDivider
+                              environmentId={props.environmentId}
+                              endpoints={props.pendingHandoff}
+                              iconColor={iconSubtleColor}
+                              label="Context handoff pending"
+                              pending
+                            />
+                          ) : null
+                        }
+                        // Row positions start below the header; the reflow anchor converts between them.
+                        onMetricsChange={(metrics) => {
+                          listHeaderSizeRef.current = metrics.headerSize;
+                        }}
+                        contentContainerStyle={{
+                          paddingTop: FEED_PADDING_TOP,
+                          paddingLeft: contentHorizontalPadding + contentLeftInset,
+                          paddingRight: contentHorizontalPadding + contentRightInset,
+                        }}
                       />
-                    ) : null
-                  }
-                  // Row positions start below the header; the reflow anchor converts between them.
-                  onMetricsChange={(metrics) => {
-                    listHeaderSizeRef.current = metrics.headerSize;
-                  }}
-                  contentContainerStyle={{
-                    paddingTop: FEED_PADDING_TOP,
-                    paddingLeft: contentHorizontalPadding + contentLeftInset,
-                    paddingRight: contentHorizontalPadding + contentRightInset,
-                  }}
-                />
+                    </View>
+                  ) : null}
+                  {previewing ? (
+                    <OpeningMessages
+                      rows={firstRows}
+                      left={contentHorizontalPadding + contentLeftInset}
+                      right={contentHorizontalPadding + contentRightInset}
+                      inset={props.contentInsetEndAdjustment}
+                      safeBottom={usesNativeAutomaticInsets ? insets.bottom : 0}
+                    />
+                  ) : null}
+                </OpeningLayoutContext>
               </ThreadFeedRowStoreContext>
             </ThreadFeedSharedRowContext>
           </FilePreviewGallery>
@@ -4533,7 +4855,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       </View>
     </PresentationSource>
   );
-});
+}
 
 function ThreadFeedLoadEarlierControl(props: ThreadFeedHistoryControls) {
   const theme = useUniwindTheme();
@@ -4547,7 +4869,9 @@ function ThreadFeedLoadEarlierControl(props: ThreadFeedHistoryControls) {
       {props.hasMoreHistory ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Load earlier activity"
+          accessibilityLabel={
+            props.error ? "Retry loading earlier activity" : "Load earlier activity"
+          }
           disabled={props.loading}
           onPress={() => {
             void Promise.resolve(Haptics.selectionAsync()).catch(() => undefined);
@@ -4561,7 +4885,11 @@ function ThreadFeedLoadEarlierControl(props: ThreadFeedHistoryControls) {
             <SymbolView name="chevron.up" size={12} tintColor={accentColor} type="monochrome" />
           )}
           <Text className="text-sm font-medium text-foreground">
-            {props.loading ? "Loading earlier activity…" : "Load earlier activity"}
+            {props.loading
+              ? "Loading earlier activity…"
+              : props.error
+                ? "Retry"
+                : "Load earlier activity"}
           </Text>
         </Pressable>
       ) : null}

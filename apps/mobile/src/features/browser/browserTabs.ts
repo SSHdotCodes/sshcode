@@ -12,6 +12,14 @@ export function browserTabUrl(tab: PreviewSessionSnapshot) {
   return tab.navStatus._tag === "Idle" ? "" : tab.navStatus.url;
 }
 
+// An agent can leave an empty background tab behind after a preview. Don't
+// reserve a row above the keyboard for it. Keep the full browser menu intact.
+export function showBrowserTabInChat(tab: PreviewSessionSnapshot) {
+  if (tab.automationOwner === undefined || tab.reveal || tab.revealRequest) return true;
+  if (tab.navStatus._tag === "Idle") return false;
+  return tab.navStatus._tag !== "Success" || tab.navStatus.url !== "about:blank";
+}
+
 export function browserTabTitle(tab: PreviewSessionSnapshot) {
   if (tab.navStatus._tag === "Idle") return "New tab";
   if (tab.navStatus.title.trim()) return tab.navStatus.title;

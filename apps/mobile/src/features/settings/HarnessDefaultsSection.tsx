@@ -15,6 +15,7 @@ import { useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
+import { HarnessComparison } from "./HarnessComparison";
 import { useHarnessDefaults } from "../../lib/harnessDefaultsFromProviders";
 import { ControlPillMenu } from "../../components/ControlPillMenu";
 import { useEnvironmentQuery } from "../../state/query";
@@ -28,15 +29,20 @@ const CONFIG = "__harness_config__";
 
 export function HarnessDefaultsSection() {
   const { selectedTargets } = useSettingsEnvironmentFilter();
-  return selectedTargets.map((environment) => (
-    <EnvironmentHarnessDefaults
-      key={environment.environmentId}
-      environmentId={environment.environmentId}
-      label={environment.label}
-      providers={environment.serverConfig.providers}
-      instances={environment.serverConfig.settings.providerInstances}
-    />
-  ));
+  return (
+    <>
+      <HarnessComparison />
+      {selectedTargets.map((environment) => (
+        <EnvironmentHarnessDefaults
+          key={environment.environmentId}
+          environmentId={environment.environmentId}
+          label={environment.label}
+          providers={environment.serverConfig.providers}
+          instances={environment.serverConfig.settings.providerInstances}
+        />
+      ))}
+    </>
+  );
 }
 
 function DefaultsPicker({

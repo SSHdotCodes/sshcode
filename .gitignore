@@ -46,3 +46,6 @@ node_modules/
 # pnpm content-addressable store; never belongs in the repo.
 .pnpm-store/
 
+# Bytecode embeds the build machine's absolute source paths.
+__pycache__/
+*.py[co]

@@ -41,39 +41,127 @@ export const ULTRAFAST_BOLTS = {
   front: "m11 2-10 12h7l-1 8 10-12h-7l1-8Z",
 } as const;
 
-/** Summarizes one adjacent group, without changing its member identities or order. */
-export function subagentGroupSummary(
-  members: ReadonlyArray<{ readonly status: OrchestrationV2TurnItemStatus }>,
-) {
-  const active = members.some(
-    ({ status }) => status === "pending" || status === "running" || status === "waiting",
-  );
-  return {
-    label: `${active ? "Kicked off" : "Ran"} ${members.length} ${members.length === 1 ? "subagent" : "subagents"}`,
-    active,
-    failed: members.some(({ status }) => status === "failed"),
-  };
+/** Sibling cards from one burst fold under one row from this many; fewer stay as cards. */
+export const SUBAGENT_GROUP_MIN_SIZE = 3;
+
+/** What a group member is doing now, as its group row counts it. */
+export type SubagentGroupState = "needs-you" | "working" | "done" | "failed" | "stopped" | "idle";
+
+/** The order a reader scans a group: what waits on the owner, what still runs, then outcomes. */
+const SUBAGENT_GROUP_STATES: ReadonlyArray<SubagentGroupState> = [
+  "needs-you",
+  "working",
+  "done",
+  "failed",
+  "stopped",
+  "idle",
+];
+
+/** In-flight states all count as working, the way the agents panel does; waiting on the owner outranks them. */
+export function subagentGroupState(
+  status: OrchestrationV2TurnItemStatus,
+  needsYou = false,
+): SubagentGroupState {
+  if (needsYou) return "needs-you";
+  if (status === "pending" || status === "running" || status === "waiting") return "working";
+  if (status === "completed") return "done";
+  if (status === "failed") return "failed";
+  if (status === "idle") return "idle";
+  return "stopped";
+}
+
+/** A folded group still shows these members' own cards, so their links and controls stay one tap away. */
+export function subagentGroupKeepsShown(state: SubagentGroupState): boolean {
+  return state === "needs-you" || state === "failed";
 }
 
 /**
- * Counts a group's states in the order a reader scans them: what is still
- * running first, then outcomes, using the agents panel's words.
+ * Counts a group by each member's current state, in reading order, leaving out
+ * states nobody is in. `label` joins them: "1 needs you · 2 working · 6 done".
  */
-export function summarizeSubagentStatuses(
-  statuses: ReadonlyArray<OrchestrationV2TurnItemStatus>,
-): string {
-  const counts = { working: 0, done: 0, failed: 0, stopped: 0, idle: 0 };
-  for (const status of statuses) {
-    if (status === "pending" || status === "running" || status === "waiting") counts.working += 1;
-    else if (status === "completed") counts.done += 1;
-    else if (status === "failed") counts.failed += 1;
-    else if (status === "idle") counts.idle += 1;
-    else counts.stopped += 1;
+export function summarizeSubagentGroup(
+  members: ReadonlyArray<{ readonly state: SubagentGroupState }>,
+) {
+  const tally: Record<SubagentGroupState, number> = {
+    "needs-you": 0,
+    working: 0,
+    done: 0,
+    failed: 0,
+    stopped: 0,
+    idle: 0,
+  };
+  for (const { state } of members) tally[state] += 1;
+  const counts = SUBAGENT_GROUP_STATES.flatMap((state) => {
+    const count = tally[state];
+    if (count === 0) return [];
+    const word = state === "needs-you" ? (count === 1 ? "needs you" : "need you") : state;
+    return [{ state, count, label: `${count} ${word}` }];
+  });
+  return { tally, counts, label: counts.map(({ label }) => label).join(" · ") };
+}
+
+/**
+ * Subagent chats waiting on the owner, keyed so a group member matches by its
+ * own chat or by the chat of a subagent it started. Takes the parent chat's
+ * child inputs, which list only chats that ask.
+ */
+export function subagentChatsNeedingYou(
+  inputs: ReadonlyArray<{
+    readonly id: string;
+    readonly lineage: { readonly parentThreadId: string | null };
+  }>,
+): ReadonlySet<string> {
+  const chats = new Set<string>();
+  for (const { id, lineage } of inputs) {
+    chats.add(id);
+    if (lineage.parentThreadId !== null) chats.add(lineage.parentThreadId);
   }
-  return (Object.keys(counts) as Array<keyof typeof counts>)
-    .filter((key) => counts[key] > 0)
-    .map((key) => `${counts[key]} ${key}`)
-    .join(" · ");
+  return chats;
+}
+
+const TRAILING_JOINERS = new Set([
+  "a",
+  "an",
+  "and",
+  "at",
+  "by",
+  "for",
+  "from",
+  "in",
+  "of",
+  "on",
+  "the",
+  "to",
+  "with",
+]);
+
+/**
+ * The leading words every member's title shares, such as "Review" for "Review
+ * auth" and "Review: billing", so a folded row says what the team is doing.
+ * Null when the titles share nothing more specific than "Subagent".
+ */
+export function subagentGroupName(titles: ReadonlyArray<string>): string | null {
+  const words = titles.map((title) => title.trim().split(/\s+/u));
+  const first = words[0];
+  if (first === undefined) return null;
+  let shared = 0;
+  while (
+    shared < first.length &&
+    words.every((other) => other[shared]?.toLowerCase() === first[shared]!.toLowerCase())
+  )
+    shared += 1;
+  const kept = first.slice(0, shared);
+  // "Review: auth" and "Review: billing" share "Review:", and "Fix bug in" reads as "Fix bug".
+  while (kept.length > 0) {
+    const last = kept[kept.length - 1]!.replace(/[\p{P}\p{S}]+$/u, "");
+    if (last === "" || TRAILING_JOINERS.has(last.toLowerCase())) kept.pop();
+    else {
+      kept[kept.length - 1] = last;
+      break;
+    }
+  }
+  const name = kept.join(" ");
+  return name === "" || /^subagents?$/iu.test(name) ? null : name;
 }
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -165,7 +253,7 @@ export function resolveSubagentMetadata(input: {
       ? formatModelSlugName(model)
       : "Not reported";
   const qualifier = catalogModel?.subProvider?.trim();
-  const modelLabel = qualifier
+  const withoutQualifier = qualifier
     ? reportedLabel
         .replace(
           new RegExp(
@@ -174,8 +262,11 @@ export function resolveSubagentMetadata(input: {
           ),
           "",
         )
-        .trim() || reportedLabel
+        .trim()
     : reportedLabel;
+  // A version is no name: "Step 5 Flash" stays whole, never "5 Flash". "MiniMax M4" reads "M4".
+  const modelLabel =
+    withoutQualifier && !/^v?\d/iu.test(withoutQualifier) ? withoutQualifier : reportedLabel;
   const parentWorkspace = input.parentThread?.worktreePath ?? input.parentProject?.workspaceRoot;
   const childWorkspace = input.childThread?.worktreePath ?? input.childProject?.workspaceRoot;
   const workspace = [
@@ -379,4 +470,24 @@ export function createdChatPresentation(
       null,
     completedAt: thread?.latestRunCompletedAt ?? null,
   };
+}
+
+/** The most logos a subagent team's ring shows. */
+export const TEAM_RING_MAX = 6;
+
+/**
+ * Where each of `count` logos sits on a subagent team's ring, as percentages of the mark:
+ * from the top, clockwise. One logo sits in the middle; a pair or trio sits a little nearer the
+ * middle so it still reads as a ring.
+ */
+export function teamRingSlots(count: number): ReadonlyArray<{ left: number; top: number }> {
+  if (count <= 1) return [{ left: 50, top: 50 }];
+  const radius = count <= 3 ? 26 : 29;
+  return Array.from({ length: count }, (_, index) => {
+    const angle = -Math.PI / 2 + (index * 2 * Math.PI) / count;
+    return {
+      left: Math.round((50 + radius * Math.cos(angle)) * 100) / 100,
+      top: Math.round((50 + radius * Math.sin(angle)) * 100) / 100,
+    };
+  });
 }

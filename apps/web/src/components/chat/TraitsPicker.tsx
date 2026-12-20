@@ -1,8 +1,10 @@
+import { effortPicked } from "@t3tools/shared/harnessDefaults";
 import {
   type ModelSelection,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type ProviderInteractionMode,
+  type ModelPickerChoice,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
   type ScopedThreadRef,
@@ -105,7 +107,10 @@ export function buildUnavailableModelOptionDescriptors(
 export interface TraitsPersistence {
   threadRef?: ScopedThreadRef;
   draftId?: DraftId;
-  onModelOptionsChange?: (nextOptions: ProviderOptions | undefined) => void;
+  onModelOptionsChange?: (
+    nextOptions: ProviderOptions | undefined,
+    modelPick?: ModelPickerChoice,
+  ) => void;
 }
 
 const ULTRATHINK_PROMPT_PREFIX = "Ultrathink:\n";
@@ -331,9 +336,9 @@ export function useTraitsSelection({
   const onModelOptionsChange = persistence.onModelOptionsChange;
   const threadTarget = persistence.threadRef ?? persistence.draftId;
   const updateModelOptions = useCallback(
-    (nextOptions: ProviderOptions | undefined) => {
+    (nextOptions: ProviderOptions | undefined, modelPick?: ModelPickerChoice) => {
       if (onModelOptionsChange) {
-        onModelOptionsChange(nextOptions);
+        onModelOptionsChange(nextOptions, modelPick);
         return;
       }
       if (!threadTarget) {
@@ -342,6 +347,7 @@ export function useTraitsSelection({
       setProviderModelOptions(threadTarget, provider, nextOptions, {
         ...(instanceId ? { instanceId } : {}),
         model,
+        ...(modelPick && { modelPick }),
         persistSticky: true,
       });
     },
@@ -367,7 +373,9 @@ export function useTraitsSelection({
   } = visibility;
   const updateDescriptor = (id: string, value: string | boolean) => {
     const next = applyProviderOptionSelection(allDescriptors, { id, value }, modelOptions);
-    if (next) updateModelOptions(next);
+    if (!next) return;
+    const effort = effortPicked(allDescriptors, { id, value }, Date.now());
+    updateModelOptions(next, model && effort ? { model, effort } : undefined);
   };
   const handleSelectChange = (
     descriptor: Extract<ProviderOptionDescriptor, { type: "select" }>,

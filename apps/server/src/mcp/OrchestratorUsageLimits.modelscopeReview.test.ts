@@ -32,5 +32,6 @@ describe("usage_limits with a balance-only ModelScope reading", () => {
     const row = collectUsageLimits([provider], [], now, {}).providers[0];
     expect(row?.windows).toEqual([]);
     expect(row).toHaveProperty("balance");
+    expect(row).not.toHaveProperty("pace");
   });
 });

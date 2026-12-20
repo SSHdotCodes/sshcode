@@ -5,6 +5,8 @@ import * as SecureStore from "expo-secure-store";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert } from "react-native";
 
+import { deviceOnlySecureStoreOptions } from "../persistence/mobile-secure-storage";
+
 import { useEnvironments } from "../state/environments";
 import { environmentSession } from "../state/session";
 
@@ -35,7 +37,10 @@ export function PermissionUpdateNotice() {
 
   useEffect(() => {
     let active = true;
-    void SecureStore.getItemAsync(storageKey)
+    const options = deviceOnlySecureStoreOptions();
+    void (
+      options ? SecureStore.getItemAsync(storageKey, options) : SecureStore.getItemAsync(storageKey)
+    )
       .then((raw) => {
         const value: unknown = raw === null ? [] : JSON.parse(raw);
         if (active)
@@ -69,7 +74,12 @@ export function PermissionUpdateNotice() {
       // Keep notices serial when several environments have old grants.
       showing.current = false;
       setDismissed(next);
-      void SecureStore.setItemAsync(storageKey, JSON.stringify([...next])).catch(() => {
+      const options = deviceOnlySecureStoreOptions();
+      void (
+        options
+          ? SecureStore.setItemAsync(storageKey, JSON.stringify([...next]), options)
+          : SecureStore.setItemAsync(storageKey, JSON.stringify([...next]))
+      ).catch(() => {
         // Remember for this launch even if persistent storage is unavailable.
       });
     };

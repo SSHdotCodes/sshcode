@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vite-plus/test";
+import * as DateTime from "effect/DateTime";
 import { besideMessages, besideQuote, droppedBeside } from "./beside-chat";
 describe("a second chat in the primary column", () => {
   it("uses only visible chat messages and fills omitted bodies", () => {
@@ -31,6 +32,28 @@ describe("a second chat in the primary column", () => {
       ["latest answer", true],
       ["hello", false],
     ]);
+  });
+  it("keeps the Writing clock on the message start across streamed updates", () => {
+    const startedAt = DateTime.makeUnsafe("2026-06-20T00:00:03.500Z");
+    const rows = (updatedAt: string, streaming = true) =>
+      besideMessages({
+        messages: [],
+        visibleTurnItems: [
+          {
+            item: {
+              type: "assistant_message",
+              messageId: "reply",
+              text: "More text",
+              startedAt,
+              updatedAt: DateTime.makeUnsafe(updatedAt),
+              streaming,
+            },
+          },
+        ],
+      } as unknown as Parameters<typeof besideMessages>[0]);
+    expect(rows("2026-06-20T00:00:05Z")[0]?.startedAt).toBe(DateTime.toEpochMillis(startedAt));
+    expect(rows("2026-06-20T00:00:11Z")[0]?.startedAt).toBe(DateTime.toEpochMillis(startedAt));
+    expect(rows("2026-06-20T00:00:11Z", false)[0]?.startedAt).toBeNull();
   });
   it("appends an attributed quote without altering the existing draft", () => {
     expect(besideQuote("draft", "abc", "Design", "first\nsecond")).toBe(

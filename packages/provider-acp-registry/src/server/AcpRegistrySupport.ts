@@ -27,6 +27,15 @@ import {
   SpawnExecutableResolution,
 } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
+import * as Equal from "effect/Equal";
+import {
+  isVibePackageSpec,
+  namesVibeLaunch,
+  scriptStartsVibe,
+  VIBE_AGENT_ID,
+  vibeSessionLaunch,
+} from "./vibeSession.ts";
+export { vibeSessionLaunch } from "./vibeSession.ts";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Crypto from "effect/Crypto";
@@ -51,7 +60,11 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
-import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenance";
+import { pairedNpmAgent, verifiedNpmStage } from "./verifiedNpmStage.ts";
+import type {
+  ProviderMaintenanceCapabilities,
+  ProviderSourceCheck,
+} from "@t3tools/provider-core/server/maintenance";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -238,6 +251,12 @@ const decodePackageInstallReceipt = Schema.decodeUnknownOption(
 );
 const encodePackageInstallReceipt = Schema.encodeSync(
   Schema.fromJsonString(AcpRegistryPackageInstallReceipt),
+);
+/** Qwen Code's npm launcher pin, `QWEN_CODE_MANAGED_NPM_PIN`. */
+const encodeQwenManagedNpmPin = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({ bootstrap: Schema.String, version: Schema.Null, updateRoot: Schema.String }),
+  ),
 );
 const decodeHttpsUrl = Schema.decodeUnknownEffect(HttpsUrl);
 const decodeBoundedAgentId = Schema.decodeUnknownEffect(BoundedAgentId);
@@ -527,6 +546,10 @@ export interface ResolvedAcpRegistryAgent {
   readonly agent?: AcpRegistryAgent;
   readonly distribution: AcpRegistryDistributionKind | "local";
   readonly spawn: AcpSessionRuntime.AcpSpawnInput;
+  /** Keep terminal sign-in instructions on the human-facing launcher. */
+  readonly launcher?: AcpSessionRuntime.AcpSpawnInput;
+  /** Mistral Vibe, started so model picks stay in the session. Never switch its model to probe. */
+  readonly vibeSession?: true;
 }
 
 export type AcpRegistryInspection =
@@ -631,6 +654,8 @@ export interface AcpRegistryCatalogOptions {
   readonly validateUpdate?: (
     spawn: AcpSessionRuntime.AcpSpawnInput,
   ) => Effect.Effect<void, AcpRegistryError>;
+  /** Offline tests replace the npm registry check for Qwen and MiniMax updates. */
+  readonly npmTrustScript?: string;
 }
 
 const INSTALL_LOCK_RETRY_COUNT = 300;
@@ -734,10 +759,11 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
   const path = yield* Path.Path;
   const httpClient = yield* HttpClient.HttpClient;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const { settings: hostSettings } = yield* ProviderHost.ProviderHost;
+  const { settings: hostSettings, paths: hostPaths } = yield* ProviderHost.ProviderHost;
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
   const hostEnvironment = yield* HostProcess.Environment;
+  const homeDirectory = yield* HostProcess.HomeDirectory;
   const resolveExecutable = yield* SpawnExecutableResolution;
   const platformTarget = resolveAcpRegistryPlatformTarget(platform, architecture);
   const registryUrl = input.registryUrl ?? ACP_REGISTRY_URL;
@@ -769,6 +795,50 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     );
   });
   const packageReceiptsDirectory = path.join(registryDirectory, "package-installs");
+  // The Qwen launcher an enrolled remote host installs and updates itself. Mirrors
+  // `enrolledHost` and `identifyInstalledHarness` in apps/server.
+  const remoteManagedQwen =
+    platform === "linux" &&
+    hostEnvironment.T3CODE_REMOTE_MACHINE === "1" &&
+    !hostEnvironment.T3CODE_QA_SANDBOX &&
+    path.isAbsolute(homeDirectory) &&
+    hostPaths.stateDir ===
+      path.join(homeDirectory, ".local", "share", "rtx-pro-apps", "sshcode", "data", "userdata")
+      ? path.join(
+          homeDirectory,
+          ".local/share/rtx-pro-apps/sshcode/providers/node_modules/.bin/qwen",
+        )
+      : undefined;
+  /**
+   * Qwen Code's npm launcher runs a build its own updater recorded for the
+   * launcher's real path instead of its package. SSHCode verifies and selects
+   * managed releases itself, so it passes the launcher's pin: `version: null`
+   * keeps this package, nested `qwen` calls inherit it, and Qwen's own downloads
+   * go to a private root. A pin naming another file is ignored by that file.
+   */
+  const pinManagedQwen = Effect.fn("AcpRegistryCatalog.pinManagedQwen")(function* (
+    environment: NodeJS.ProcessEnv,
+    command: string,
+  ) {
+    const bootstrap = yield* fileSystem.realPath(command).pipe(
+      Effect.mapError(
+        (cause) =>
+          new AcpRegistryError({
+            reason: "runner_unavailable",
+            detail: "Could not locate the managed Qwen Code launcher.",
+            cause,
+          }),
+      ),
+    );
+    return {
+      ...environment,
+      QWEN_CODE_MANAGED_NPM_PIN: encodeQwenManagedNpmPin({
+        bootstrap,
+        version: null,
+        updateRoot: path.join(hostPaths.stateDir, "qwen-code-updates"),
+      }),
+    };
+  });
   const registryRef = yield* Ref.make<AcpRegistryIndex | undefined>(undefined);
   // When the network last served registryRef; unset while it holds the disk cache.
   const registryFetchedAtMs = yield* Ref.make<number | undefined>(undefined);
@@ -2176,7 +2246,12 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     },
   );
 
-  const resolve: AcpRegistryCatalog["Service"]["resolve"] = (settings, cwd, environment, options) =>
+  const resolveLauncher: AcpRegistryCatalog["Service"]["resolve"] = (
+    settings,
+    cwd,
+    environment,
+    options,
+  ) =>
     Effect.gen(function* () {
       const waitForSelfUpdate = options?.waitForSelfUpdate === true;
       if (settings.source === "local") {
@@ -2196,9 +2271,21 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           });
         }
         yield* validateLocalExecutable(command);
+        // Paired remote sessions run the managed Qwen as this exact local command.
+        const managedQwen =
+          platform !== "win32" &&
+          settings.agentId.trim() === "qwen-code" &&
+          remoteManagedQwen !== undefined &&
+          executable === remoteManagedQwen;
         return {
           distribution: "local",
-          spawn: { command, args: settings.commandArgs, cwd, env, shell: false },
+          spawn: {
+            command,
+            args: settings.commandArgs,
+            cwd,
+            env: managedQwen ? yield* pinManagedQwen(env, command) : env,
+            shell: false,
+          },
         } satisfies ResolvedAcpRegistryAgent;
       }
       const agentId = settings.agentId.trim();
@@ -2265,10 +2352,20 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             ...effectiveEnvironment,
             ...distribution.env,
           };
-          const spawnEnvironment =
+          const commandEnvironment =
             commandBinDirectory === undefined
               ? baseSpawnEnvironment
               : withPreferredPath(baseSpawnEnvironment, commandBinDirectory, platform);
+          // Only SSHCode's own Qwen releases: never a custom or standalone command.
+          const managedQwen =
+            agent.id === "qwen-code" &&
+            platform !== "win32" &&
+            (commandOverride.length > 0
+              ? commandOverride === remoteManagedQwen
+              : distribution.kind === "npx");
+          const spawnEnvironment = managedQwen
+            ? yield* pinManagedQwen(commandEnvironment, command)
+            : commandEnvironment;
 
           return {
             agent,
@@ -2282,6 +2379,48 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           } satisfies ResolvedAcpRegistryAgent;
         }),
       );
+    });
+
+  /** A launcher small enough to be a script, by its real path. Missing or binary is undefined. */
+  const readLauncherScript = (command: string) =>
+    Effect.gen(function* () {
+      const file = yield* fileSystem.realPath(command);
+      const info = yield* fileSystem.stat(file);
+      if (info.type !== "File" || Number(info.size) > 4096) return undefined;
+      return { file, script: yield* fileSystem.readFileString(file) };
+    }).pipe(Effect.orElseSucceed(() => undefined));
+
+  // Both local and registry commands go through this path, including resumed
+  // sessions and symlinks selected by the harness updater. Vibe is recognized by
+  // what launches, so a local or renamed agent gets the same config.toml protection.
+  const resolve: AcpRegistryCatalog["Service"]["resolve"] = (settings, cwd, environment, options) =>
+    Effect.gen(function* () {
+      const resolved = yield* resolveLauncher(settings, cwd, environment, options);
+      const launcher = resolved.spawn;
+      const vibe =
+        settings.agentId.trim() === VIBE_AGENT_ID ||
+        resolved.agent?.id === VIBE_AGENT_ID ||
+        (resolved.distribution === "uvx" &&
+          isVibePackageSpec(resolved.agent?.distribution.uvx?.package)) ||
+        namesVibeLaunch(launcher.command, launcher.args);
+      const launcherScript = yield* readLauncherScript(launcher.command);
+      if (!vibe && !(launcherScript && scriptStartsVibe(launcherScript.script))) return resolved;
+      const unavailable = () =>
+        new AcpRegistryError({
+          reason: "runner_unavailable",
+          detail: "Use the managed Vibe Python launcher so SSHCode can protect config.toml.",
+        });
+      if (launcherScript === undefined) return yield* unavailable();
+      const launch = yield* Effect.try({
+        try: () => vibeSessionLaunch(launcherScript.file, launcherScript.script, launcher.args),
+        catch: unavailable,
+      });
+      return {
+        ...resolved,
+        launcher,
+        spawn: { ...launcher, ...launch },
+        vibeSession: true,
+      } satisfies ResolvedAcpRegistryAgent;
     });
 
   const maintenance: AcpRegistryCatalog["Service"]["maintenance"] = (settings, environment) =>
@@ -2304,7 +2443,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       const current = yield* withInstallPermit(settings.agentId)(
         Effect.gen(function* () {
           const selected = yield* selectedAgent(registry, settings.agentId);
-          yield* saveActiveAgent(selected);
+          // Preserve the inode that identifies a checked release and its Undo.
+          if (Option.isNone(yield* readActiveAgent(selected.id))) yield* saveActiveAgent(selected);
           return selected;
         }),
       );
@@ -2323,10 +2463,19 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           manualUpdateCommand:
             latest.website ?? latest.repository ?? "Review this agent in ACP Registry settings.",
         };
+      let checkedSource: ReadonlyArray<ProviderSourceCheck> = [];
       const update = Effect.gen(function* () {
+        checkedSource = [];
         // Re-read official metadata at click time.
         const next = yield* findAgent(yield* refreshRegistry(), settings.agentId);
+        if (next.version !== latestVersion)
+          return yield* new AcpRegistryError({
+            reason: "install_failed",
+            detail: "This release changed. Check for updates again.",
+          });
         const selected = yield* compatibleDistribution(next, settings.distribution);
+        // A verified npm release this attempt published but has not selected.
+        let published: string | undefined;
         yield* withInstallPermit(settings.agentId)(
           Effect.gen(function* () {
             const active = yield* readActiveAgent(next.id);
@@ -2334,7 +2483,87 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             if (compareSemverVersions(installedVersion, next.version) >= 0) return;
             let command: string;
             let commandBinDirectory: string | undefined;
-            if (selected.kind === "binary") {
+            const pinned = pairedNpmAgent(next.id);
+            if (pinned && platform !== "win32") {
+              // Neither a registry edit nor a cached older distribution can
+              // turn an approved package update into an arbitrary new runner.
+              const refuse = () =>
+                new AcpRegistryError({
+                  reason: "install_failed",
+                  detail:
+                    "Could not verify the npm publisher, repository and package for this release.",
+                });
+              const prior = Option.isSome(active) ? active.value : current;
+              const env = environment ?? hostEnvironment;
+              const manager = resolveExecutable("npm", platform, env);
+              const node = resolveExecutable("node", platform, env);
+              if (
+                !manager ||
+                !node ||
+                selected.kind !== "npx" ||
+                !selected.packageName ||
+                selected.packageName !== pinned.name + "@" + next.version ||
+                prior.distribution.npx?.package !== pinned.name + "@" + prior.version ||
+                next.repository !== prior.repository ||
+                !Equal.equals(
+                  next.distribution.npx?.args ?? [],
+                  prior.distribution.npx?.args ?? [],
+                ) ||
+                !Equal.equals(next.distribution.npx?.env ?? {}, prior.distribution.npx?.env ?? {})
+              )
+                return yield* refuse();
+              const root = packageInstallRoot(next, "npx");
+              const stage = Effect.gen(function* () {
+                yield* fileSystem.makeDirectory(path.dirname(root), {
+                  recursive: true,
+                  mode: 0o700,
+                });
+                const cwd = yield* fileSystem.makeTempDirectoryScoped({
+                  directory: path.dirname(root),
+                  prefix: ".verify-",
+                });
+                return yield* runCommand(
+                  node,
+                  [
+                    "--input-type=module",
+                    "-e",
+                    verifiedNpmStage(input.npmTrustScript),
+                    manager,
+                    pinned.name,
+                    pinned.bin,
+                    next.version,
+                    prior.version,
+                    packageInstallRoot(prior, "npx"),
+                    root,
+                  ],
+                  {
+                    cwd,
+                    env: { HOME: cwd, PATH: env.PATH, TMPDIR: cwd },
+                    timeout: PACKAGE_INSTALL_TIMEOUT,
+                    maxStdoutBytes: 32,
+                  },
+                );
+              });
+              const proof = yield* stage.pipe(Effect.scoped, Effect.mapError(refuse));
+              // The stage only renames into an absent or empty root, so it is ours now.
+              published = root;
+              if (proof !== "provenance" && proof !== "npm") return yield* refuse();
+              checkedSource = [proof];
+              const installed = yield* discoverNpmGlobalPackage(
+                next,
+                selected.packageName,
+                manager,
+                root,
+                {
+                  ...withoutNpmPrefix(env, platform),
+                  npm_config_prefix: root,
+                },
+              );
+              if (Option.isNone(installed)) return yield* refuse();
+              yield* writePackageReceipt(installed.value);
+              command = installed.value.executablePath;
+              commandBinDirectory = installed.value.binDirectory;
+            } else if (selected.kind === "binary") {
               if (!selected.binaryTarget?.sha256)
                 return yield* new AcpRegistryError({
                   reason: "install_failed",
@@ -2357,12 +2586,16 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                 ([key]) => !key.toUpperCase().startsWith("T3_ACP_MCP_"),
               ),
             );
+            const commandEnv = commandBinDirectory
+              ? withPreferredPath(cleanEnv, commandBinDirectory, platform)
+              : cleanEnv;
             const spawn = {
               command,
               args: selected.args,
-              env: commandBinDirectory
-                ? withPreferredPath(cleanEnv, commandBinDirectory, platform)
-                : cleanEnv,
+              env:
+                pinned && platform !== "win32" && next.id === "qwen-code"
+                  ? yield* pinManagedQwen(commandEnv, command)
+                  : commandEnv,
               extendEnv: false,
             };
             if (input.validateUpdate) {
@@ -2400,7 +2633,22 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             }
             yield* saveActiveAgent(next);
             yield* pruneAgent(next.id);
-          }),
+          }).pipe(
+            // The previous release stays selected. Removing only this attempt's
+            // unselected copy lets the same release be staged again.
+            Effect.onError(() => {
+              const copy = published;
+              if (copy === undefined) return Effect.void;
+              return readActiveAgent(next.id).pipe(
+                Effect.flatMap((active) =>
+                  Option.isSome(active) && active.value.version === next.version
+                    ? Effect.void
+                    : fileSystem.remove(copy, { recursive: true }),
+                ),
+                Effect.ignore,
+              );
+            }),
+          ),
         );
       });
       const command = `Update ${latest.name} from ACP Registry`;
@@ -2415,7 +2663,28 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       return {
         ...manual,
         latestVersion,
+        installedVersion: current.version,
         update: {
+          ...(platform !== "win32" && ["qwen-code", "minimax-code"].includes(settings.agentId)
+            ? {
+                allowDuringUse: true,
+                installation: {
+                  key: settings.agentId,
+                  sourceChecks: () => checkedSource,
+                  root: path.join(activeAgentsDirectory, ".checked"),
+                  entry: activeAgentPath(settings.agentId),
+                  // update() initializes ACP before atomically publishing the exact
+                  // checked distribution. Read the selected record again afterwards.
+                  check: async (_path: string, version: string, signal: AbortSignal) => {
+                    const selected = await Effect.runPromise(readActiveAgent(settings.agentId), {
+                      signal,
+                    });
+                    if (Option.isNone(selected) || selected.value.version !== version)
+                      throw new Error("Selected ACP release changed.");
+                  },
+                },
+              }
+            : {}),
           command,
           executable: "ACP Registry",
           args: [latest.name],

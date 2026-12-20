@@ -85,6 +85,7 @@ describe("project thread title", () => {
       createdAt: "2026-09-01T00:00:00Z",
       text,
       uploadedAttachments: [],
+      modelPick: { model: "gpt-5.6-sol", modelPickedAt: 1000 },
       modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.6-sol" },
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -96,6 +97,11 @@ describe("project thread title", () => {
 
     expect(input.titleSeed).toBe(title);
     expect(input.bootstrap.createThread.title).toBe(input.titleSeed);
+    expect(input.bootstrap.createThread.modelPick).toEqual({
+      model: "gpt-5.6-sol",
+      modelPickedAt: 1000,
+    });
+    expect(input.modelSelection).not.toHaveProperty("modelPick");
     expect(input.message.text).toBe(text);
   });
 });

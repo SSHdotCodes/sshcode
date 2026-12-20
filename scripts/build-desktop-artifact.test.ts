@@ -74,6 +74,8 @@ import {
   resolveDesktopWebAssetBrand,
   resolveResourceMonitorRustTargets,
   resolveWindowsServerAsarIgnoreGlobs,
+  ResourceMonitorEmbedsBuildRootsError,
+  resourceMonitorEncodedRustFlags,
   resourceMonitorExecutableName,
   resolveGitHubPublishConfig,
   resolveMockUpdateServerPort,
@@ -1370,6 +1372,188 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           ),
           "cached monitor",
         );
+      }),
+    ),
+  );
+
+  it("appends resource monitor path remaps to the rustflags Cargo would inherit", () => {
+    const roots = [
+      { label: "checkout", path: "/Users/dev/My Builds/t3code", virtualPath: "/t3code" },
+      { label: "home directory", path: "/Users/dev", virtualPath: "~" },
+    ];
+    // rustc applies the last matching remap, so the nested checkout goes last.
+    const remaps = [
+      "--remap-path-prefix=/Users/dev=~",
+      "--remap-path-prefix=/Users/dev/My Builds/t3code=/t3code",
+      "-C",
+      "link-arg=-Wl,-S",
+    ];
+    // The Darwin linker option must not affect ELF or PE builds.
+    for (const target of ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]) {
+      assert.deepStrictEqual(
+        resourceMonitorEncodedRustFlags({}, target, roots).split("\x1f"),
+        remaps.slice(0, 2),
+      );
+    }
+    const flags = (env: Record<string, string>) =>
+      resourceMonitorEncodedRustFlags(env, "aarch64-apple-darwin", roots).split("\x1f");
+
+    assert.deepStrictEqual(flags({}), remaps);
+    assert.deepStrictEqual(
+      flags({ RUSTFLAGS: " -C  target-cpu=apple-m1 ", CARGO_BUILD_RUSTFLAGS: "-g" }),
+      ["-C", "target-cpu=apple-m1", ...remaps],
+    );
+    assert.deepStrictEqual(
+      flags({
+        CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: "-C debuginfo=1",
+        CARGO_BUILD_RUSTFLAGS: "-g",
+      }),
+      ["-C", "debuginfo=1", ...remaps],
+    );
+    assert.deepStrictEqual(flags({ CARGO_BUILD_RUSTFLAGS: "-g" }), ["-g", ...remaps]);
+    assert.deepStrictEqual(
+      flags({ CARGO_ENCODED_RUSTFLAGS: "-L\x1f/opt/my libs", RUSTFLAGS: "-g" }),
+      ["-L", "/opt/my libs", ...remaps],
+    );
+    assert.deepStrictEqual(flags({ CARGO_ENCODED_RUSTFLAGS: "", RUSTFLAGS: "-g" }), remaps);
+  });
+
+  it.effect("builds every universal macOS resource monitor with the same remapped paths", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-resource-monitor-remap-" });
+        const home = path.join(tempDir, "Users/dev person");
+        const repoRoot = path.join(home, "My Builds/t3code");
+        const sysroot = path.join(home, ".rustup/toolchains/stable-aarch64-apple-darwin");
+        const stageResourcesDir = path.join(tempDir, "stage");
+        const cargoRuns: Array<{ readonly target: string; readonly env: unknown }> = [];
+        const spawner = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (command._tag !== "StandardCommand") return mockProcess(1);
+              if (command.command === "rustc") {
+                assert.deepStrictEqual(command.args, ["--print", "sysroot"]);
+                assert.equal(command.options.cwd, repoRoot);
+                return mockProcess(0, `${sysroot}\n`);
+              }
+              if (command.command === "lipo") {
+                const output = command.args[command.args.indexOf("-output") + 1]!;
+                yield* fs.writeFileString(output, "universal monitor");
+                return mockProcess(0);
+              }
+              const target = command.args[command.args.indexOf("--target") + 1]!;
+              assert.isTrue(command.options.extendEnv);
+              cargoRuns.push({ target, env: command.options.env });
+              const binary = path.join(
+                repoRoot,
+                "native/resource-monitor/target",
+                target,
+                "release/t3-resource-monitor",
+              );
+              yield* fs.makeDirectory(path.dirname(binary), { recursive: true });
+              yield* fs.writeFileString(binary, "panicked at /cargo-home/registry/src/lib.rs");
+              return mockProcess(0);
+            }),
+          ),
+        );
+
+        yield* stageResourceMonitor({
+          repoRoot,
+          stageResourcesDir,
+          platform: "mac",
+          arch: "universal",
+          verbose: false,
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              spawner,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.succeed(HostProcess.Platform, "darwin"),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, {
+                RUSTFLAGS: "-C debuginfo=0",
+                CARGO_HOME: "../cargo home",
+              }),
+            ),
+          ),
+        );
+
+        const encoded = [
+          "-C",
+          "debuginfo=0",
+          `--remap-path-prefix=${home}=~`,
+          `--remap-path-prefix=${repoRoot}=/t3code`,
+          `--remap-path-prefix=${path.join(home, "My Builds/cargo home")}=/cargo-home`,
+          `--remap-path-prefix=${sysroot}=/rust-toolchain`,
+          "-C",
+          "link-arg=-Wl,-S",
+        ].join("\x1f");
+        assert.deepStrictEqual(cargoRuns, [
+          { target: "aarch64-apple-darwin", env: { CARGO_ENCODED_RUSTFLAGS: encoded } },
+          { target: "x86_64-apple-darwin", env: { CARGO_ENCODED_RUSTFLAGS: encoded } },
+        ]);
+        assert.equal(
+          yield* fs.readFileString(
+            path.join(stageResourcesDir, "resource-monitor/t3-resource-monitor"),
+          ),
+          "universal monitor",
+        );
+      }),
+    ),
+  );
+
+  it.effect("rejects a reused resource monitor that embeds personal build roots", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repoRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-resource-monitor-leak-test-",
+        });
+        const home = "/Users/dev person";
+        const binaryPath = path.join(
+          repoRoot,
+          "native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor",
+        );
+        const stageResourcesDir = path.join(repoRoot, "stage");
+        yield* fs.makeDirectory(path.dirname(binaryPath), { recursive: true });
+        yield* fs.writeFileString(
+          binaryPath,
+          `panicked at ${home}/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.150/src/de.rs`,
+        );
+
+        const error = yield* stageResourceMonitor({
+          repoRoot,
+          stageResourcesDir,
+          platform: "mac",
+          arch: "arm64",
+          verbose: false,
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: { T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true" },
+                }),
+              ),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, {}),
+            ),
+          ),
+          Effect.flip,
+        );
+
+        assert.instanceOf(error, ResourceMonitorEmbedsBuildRootsError);
+        assert.deepStrictEqual(error.roots, ["home directory", "Cargo home"]);
+        assert.equal(
+          error.binaryPath,
+          "native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor",
+        );
+        assert.notInclude(error.message, home);
+        assert.isFalse(yield* fs.exists(path.join(stageResourcesDir, "resource-monitor")));
       }),
     ),
   );

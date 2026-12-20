@@ -173,4 +173,29 @@ describe("Muse model catalog", () => {
     expect(resolveMuseReasoningEffort(capped, "minimal")).toBe("low");
     expect(resolveMuseReasoningEffort(capped, "not-a-tier")).toBe("medium");
   });
+
+  it("hands off to a new session when switching models on a model-owned Muse instance", () => {
+    const base: ModelSelection = {
+      instanceId: ProviderInstanceId.make("local_muse"),
+      model: "local-muse-glimmer-1.5-30b-nvfp4",
+    };
+    expect(
+      museSelectionTransition(
+        {
+          current: base,
+          target: { ...base, options: [{ id: "reasoningEffort", value: "low" }] },
+        },
+        { modelOwnsSession: true },
+      ),
+    ).toEqual({ type: "apply_on_next_turn" });
+    expect(
+      museSelectionTransition(
+        {
+          current: base,
+          target: { ...base, model: "local-muse-other-model" },
+        },
+        { modelOwnsSession: true },
+      ),
+    ).toEqual({ type: "create_with_handoff" });
+  });
 });

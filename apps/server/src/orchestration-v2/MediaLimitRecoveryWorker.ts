@@ -2,6 +2,11 @@ import {
   CommandId,
   MessageId,
   type OrchestrationV2Command,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+  type RunId,
   type ServerProvider,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -9,6 +14,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import {
+  ANTIGRAVITY_MEDIA_LIMIT_CODE,
+  antigravityMediaLimitReply,
+} from "../provider/acp/AntigravityProtocol.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -23,6 +32,11 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
  * total limit"), and every later turn fails the same way. Compacting replaces
  * the history, and its images, with a summary. The worker compacts with the
  * harness's own command, then continues the chat.
+ *
+ * Antigravity's own summarization resends the same images, so its compaction
+ * fails too. Its adapter retires the session instead, and the next turn starts a
+ * fresh native session with this chat's history. The worker sends that turn only
+ * when it cannot repeat anything: see `mediaLimitPromptRecoveryIsSafe`.
  */
 
 /** The provider wording, kept loose enough for other gateways' versions of it. */
@@ -45,6 +59,183 @@ export function compactionCommand(provider: ServerProvider | undefined): string 
   if (names.has("compact")) return "/compact";
   if (names.has("compress")) return "/compress";
   return null;
+}
+
+const ANTIGRAVITY_DRIVER = "antigravity";
+
+/**
+ * Typed by the user in a client, not a slash command, wake, schedule, notice, delegated result
+ * or another chat's message. Only such a request may be sent again, or open a fresh session.
+ */
+export function isExplicitUserRequest(message: OrchestrationV2ConversationMessage): boolean {
+  return (
+    message.role === "user" &&
+    message.createdBy === "user" &&
+    (message.creationSource === "web" || message.creationSource === "mobile") &&
+    message.scheduledTaskId === undefined &&
+    message.notification === undefined &&
+    message.delegatedCompletion === undefined &&
+    message.senderThreadId === undefined &&
+    message.linkedPeer === undefined &&
+    !message.text.trimStart().startsWith("/")
+  );
+}
+
+type SessionRunInput = {
+  readonly run: OrchestrationV2Run;
+  readonly providerThread: OrchestrationV2ThreadProjection["providerThreads"][number];
+  readonly runs: OrchestrationV2ThreadProjection["runs"];
+  readonly attempts: OrchestrationV2ThreadProjection["attempts"];
+};
+
+/** The last run before `run` that went to the session its Antigravity provider thread holds now. */
+function previousSessionRun(input: SessionRunInput): OrchestrationV2Run | undefined {
+  const { run, providerThread } = input;
+  const nativeId = providerThread.nativeThreadRef?.nativeId;
+  if (providerThread.driver !== ANTIGRAVITY_DRIVER || nativeId == null) return undefined;
+  const previous = input.runs.findLast(
+    (source) =>
+      source.ordinal < run.ordinal &&
+      source.providerThreadId === providerThread.id &&
+      source.startedAt !== null &&
+      source.status !== "rolled_back",
+  );
+  const attempt = input.attempts.find((candidate) => candidate.id === previous?.activeAttemptId);
+  return attempt?.nativeThreadId === nativeId ? previous : undefined;
+}
+
+/**
+ * The previous run of a session that a build before this one, or a wake that ended without a
+ * stop reason, recorded as finishing on agy's media-limit warning instead of failing. Returns that
+ * run when the cheap checks pass; its last reply decides. Only the user's next request switches
+ * sessions; nothing is sent on the chat's behalf, since its old work may be done elsewhere.
+ */
+export function mediaLimitedSessionCandidate(
+  input: SessionRunInput & { readonly message: OrchestrationV2ConversationMessage },
+): OrchestrationV2Run | undefined {
+  const { run, providerThread } = input;
+  if (
+    providerThread.nativeMetadata?.invalidatedAcpSessionId ===
+      providerThread.nativeThreadRef?.nativeId ||
+    // Retries, restarts and Resume keep their own session rules.
+    run.providerRetryContinuationOfRunId !== undefined ||
+    run.restartContinuationOfRunId !== undefined ||
+    run.promptRecoveryOfRunId !== undefined ||
+    !isExplicitUserRequest(input.message)
+  )
+    return undefined;
+  const previous = previousSessionRun(input);
+  return previous?.status === "completed" || previous?.status === "failed" ? previous : undefined;
+}
+
+/**
+ * A wake, update or restart that carries on work the session itself started. Once the adapter
+ * retires an Antigravity session for the media limit, carrying such work into a fresh session
+ * could repeat it, so it waits for the user instead.
+ */
+export function strandedMediaLimitWorkCandidate(
+  input: SessionRunInput & { readonly message: OrchestrationV2ConversationMessage },
+): OrchestrationV2Run | undefined {
+  const { run, message, providerThread } = input;
+  const kind = message.notification?.source.kind;
+  if (
+    providerThread.nativeThreadRef?.nativeId == null ||
+    providerThread.nativeMetadata?.invalidatedAcpSessionId !==
+      providerThread.nativeThreadRef.nativeId ||
+    !(
+      run.restartContinuationOfRunId !== undefined ||
+      message.creationSource === "provider" ||
+      kind === "background_task" ||
+      kind === "subagent" ||
+      kind === "command" ||
+      kind === "monitor"
+    )
+  )
+    return undefined;
+  const previous = previousSessionRun(input);
+  return previous?.status === "failed" ? previous : undefined;
+}
+
+/** Whether a run's errors include Antigravity's media limit. */
+export function failedOnMediaLimit(items: ReadonlyArray<OrchestrationV2TurnItem>): boolean {
+  return items.some(
+    (item) => item.type === "error" && item.failure.code === ANTIGRAVITY_MEDIA_LIMIT_CODE,
+  );
+}
+
+/** agy's media-limit warning, and nothing else, as a reply. */
+export function isMediaLimitReply(reply: string | null): boolean {
+  return antigravityMediaLimitReply(reply) !== undefined;
+}
+
+// Items that show text or the failure, never work. Anything else may have had an effect.
+const INERT_ITEM_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
+  "user_message",
+  "assistant_message",
+  "reasoning",
+  "error",
+  "system_notice",
+  "notification",
+]);
+
+/**
+ * Whether a run that failed on Antigravity's media limit may go again by itself: the user asked
+ * for it, the one attempt ran no tool, command, edit, subagent or other work before the failure,
+ * and the adapter retired the very session it ran on, so the next turn starts a fresh one
+ * instead of loading it again. Anything else waits for the user's next message.
+ */
+export function mediaLimitPromptRecoveryIsSafe(
+  context: Pick<
+    OrchestrationV2ThreadProjection,
+    "runs" | "attempts" | "messages" | "providerThreads" | "turnItems"
+  >,
+  runId: RunId,
+): boolean {
+  const run = context.runs.find((candidate) => candidate.id === runId);
+  if (run?.status !== "failed") return false;
+  const message = context.messages.find((candidate) => candidate.id === run.userMessageId);
+  const providerThread = context.providerThreads.find(
+    (candidate) => candidate.id === run.providerThreadId,
+  );
+  const attempts = context.attempts.filter((candidate) => candidate.runId === runId);
+  const nativeId = providerThread?.nativeThreadRef?.nativeId;
+  const items = context.turnItems.filter((item) => item.runId === runId);
+  return (
+    message !== undefined &&
+    isExplicitUserRequest(message) &&
+    providerThread?.driver === ANTIGRAVITY_DRIVER &&
+    nativeId != null &&
+    providerThread.nativeMetadata?.invalidatedAcpSessionId === nativeId &&
+    attempts.length === 1 &&
+    attempts[0]!.id === run.activeAttemptId &&
+    attempts[0]!.nativeThreadId === nativeId &&
+    items.every((item) => INERT_ITEM_TYPES.has(item.type)) &&
+    failedOnMediaLimit(items)
+  );
+}
+
+/** One continuation per failed run, keyed so a repeated sweep or a restart cannot send two. */
+export function freshSessionRecoveryCommand(stop: {
+  readonly threadId: ThreadId;
+  readonly runId: string;
+}): Extract<OrchestrationV2Command, { type: "message.dispatch" }> {
+  const id = `media-limit-fresh-session:${stop.runId}`;
+  return {
+    type: "message.dispatch",
+    commandId: CommandId.make(id),
+    messageId: MessageId.make(id),
+    threadId: stop.threadId,
+    text: "Your previous Antigravity session for this chat stopped before it could act on the latest request, because the chat's images passed the size limit for one request. This is a fresh session with the chat's history. Handle that latest request now. View images only when you need to, and downscale them first.",
+    notification: {
+      source: { kind: "system" },
+      outcome: "updated",
+      summary: "Continuing in a fresh session: the chat's images passed Antigravity's limit",
+    },
+    attachments: [],
+    dispatchMode: { type: "queue_after_active" },
+    createdBy: "agent",
+    creationSource: "server",
+  };
 }
 
 export function mediaLimitRecoveryCommands(
@@ -114,10 +305,24 @@ export const makeSweep = Effect.gen(function* () {
     const snapshots = yield* providers.getProviders;
     for (const stop of stops) {
       if (recovered.has(stop.threadId)) continue;
-      const command = compactionCommand(
-        snapshots.find((provider) => provider.instanceId === stop.providerInstanceId),
+      const provider = snapshots.find(
+        (candidate) => candidate.instanceId === stop.providerInstanceId,
       );
-      if (command === null) continue;
+      let commands: ReadonlyArray<OrchestrationV2Command>;
+      if (provider?.driver === ANTIGRAVITY_DRIVER) {
+        // Its /compact resends the same images. A run that did any work waits for the user.
+        const safe = yield* projections.getTurnStartContext(stop.threadId, stop.runId).pipe(
+          Effect.map((context) => mediaLimitPromptRecoveryIsSafe(context, stop.runId)),
+          Effect.orElseSucceed(() => false),
+        );
+        if (!safe) continue;
+        commands = [freshSessionRecoveryCommand(stop)];
+      } else {
+        const command = compactionCommand(provider);
+        if (command === null) continue;
+        // A continue without its compaction would hit the same limit at once.
+        commands = mediaLimitRecoveryCommands(stop, command);
+      }
       if (
         !ProjectionStore.isCurrentRecoveryStop(
           stop,
@@ -127,8 +332,7 @@ export const makeSweep = Effect.gen(function* () {
       )
         continue;
       recovered.set(stop.threadId, nowMs);
-      // A continue without its compaction would hit the same limit at once.
-      yield* Effect.forEach(mediaLimitRecoveryCommands(stop, command), threads.dispatch, {
+      yield* Effect.forEach(commands, threads.dispatch, {
         discard: true,
       }).pipe(
         Effect.catchCause((cause) =>

@@ -18,6 +18,7 @@ import * as Layer from "effect/Layer";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
+import { OrchestratorMcpService } from "./OrchestratorMcpService.ts";
 import {
   dispatchFailure,
   refuseLinkedSubagentPeer,
@@ -78,11 +79,7 @@ function updateCommand(input: {
 }): Extract<
   OrchestrationV2Command,
   {
-    readonly type:
-      | "thread.metadata.update"
-      | "thread.settle"
-      | "thread.unsettle"
-      | "queued-run.cancel";
+    readonly type: "thread.metadata.update" | "thread.settle" | "thread.unsettle";
   }
 > {
   switch (input.update.action) {
@@ -126,13 +123,11 @@ function updateCommand(input: {
         threadId: input.threadId,
         reason: "user",
       };
+    case "list_queued":
+    case "steer_queued":
     case "cancel_queued":
-      return {
-        type: "queued-run.cancel",
-        commandId: input.commandId,
-        threadId: input.threadId,
-        runId: input.update.runId!,
-      };
+    case "set_model":
+      throw new Error("This action requires the authenticated sender.");
   }
 }
 
@@ -170,6 +165,7 @@ function resultFromThread(input: {
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const orchestration = yield* OrchestratorMcpService;
 
   const update = Effect.fn("ThreadMetadataMcpService.update")(function* (
     scope: McpInvocationScope,
@@ -182,6 +178,21 @@ const make = Effect.gen(function* () {
       );
     }
 
+    if (
+      input.action === "list_queued" ||
+      input.action === "steer_queued" ||
+      input.action === "cancel_queued"
+    ) {
+      return yield* failure("capability_denied", "Use the sender's queue service.");
+    }
+    if (input.action === "set_model") {
+      if (!input.target) return yield* failure("invalid_request", "set_model requires target.");
+      return yield* orchestration.setThreadModel(scope, {
+        threadId: input.threadId,
+        target: input.target,
+        requestKey: input.clientRequestId ?? (yield* crypto.randomUUIDv4().pipe(Effect.orDie)),
+      });
+    }
     const requestedThreadId = input.threadId ?? scope.thread?.threadId;
     if (requestedThreadId === undefined) {
       return yield* failure(
@@ -268,12 +279,10 @@ const make = Effect.gen(function* () {
       )
       .pipe(
         Effect.mapError((error) =>
-          input.action === "cancel_queued"
-            ? dispatchFailure(error)
-            : failure(
-                "orchestration_error",
-                `Unable to ${input.action} for thread ${threadId}: ${errorMessage(error)}`,
-              ),
+          failure(
+            "orchestration_error",
+            `Unable to ${input.action} for thread ${threadId}: ${errorMessage(error)}`,
+          ),
         ),
       );
     const resultEvent = dispatched.storedEvents.find((stored) =>
@@ -284,9 +293,7 @@ const make = Effect.gen(function* () {
       resultEvent?.type === "thread.settled" ||
       resultEvent?.type === "thread.unsettled"
         ? resultEvent.payload
-        : input.action === "cancel_queued"
-          ? target.thread
-          : undefined;
+        : undefined;
     // Unsettling an active thread changes nothing and emits no event.
     if (thread === undefined && input.action === "unsettle") {
       thread = (yield* threadManagement
@@ -313,5 +320,5 @@ const make = Effect.gen(function* () {
 export const layer: Layer.Layer<
   ThreadMetadataMcpService,
   never,
-  Crypto.Crypto | ThreadManagementService.ThreadManagementService
+  Crypto.Crypto | ThreadManagementService.ThreadManagementService | OrchestratorMcpService
 > = Layer.effect(ThreadMetadataMcpService, make);

@@ -535,8 +535,8 @@ index b3c5a306b2..77a4a8d7ea 100644
  // src/core/initialScroll.ts
 +var INSET_END_SETTLE_WATCHDOG_FRAMES = 150;
 +var INSET_END_SETTLE_WATCHDOG_STABLE_FRAMES = 20;
-+var INSET_END_REVEAL_STABLE_FRAMES = 3;
-+var INSET_END_REVEAL_MAX_HOLD_FRAMES = 40;
++var INSET_END_REVEAL_STABLE_FRAMES = 2;
++var INSET_END_REVEAL_MAX_HOLD_MS = 128;
 +function startInsetEndSettleWatchdog(ctx) {
 +  const state = ctx.state;
 +  if (state.insetEndSettleWatchdogStarted || state.didLoad) {
@@ -544,10 +544,10 @@ index b3c5a306b2..77a4a8d7ea 100644
 +  }
 +  state.insetEndSettleWatchdogStarted = true;
 +  state.insetEndSettleWatchdogActive = true;
-+  // Hold the readyToRender opacity gate until the end landing is stable, so
-+  // the estimated-to-measured settle chase happens before first VISIBLE
-+  // paint instead of in front of the user. Capped so slow measurement can
-+  // never hide content for long.
++  // A busy phone can take more than a second to deliver 40 frames.
++  // Bound the hidden phase by elapsed time. Keep correcting the end
++  // after reveal until it settles or the reader takes over.
++  const revealDeadline = performance.now() + INSET_END_REVEAL_MAX_HOLD_MS;
 +  state.insetEndRevealHold = true;
 +  let frames = 0;
 +  let settledFrames = 0;
@@ -559,18 +559,18 @@ index b3c5a306b2..77a4a8d7ea 100644
 +      setInitialRenderState(ctx, {});
 +    }
 +  };
-+  // Revealing flips adaptive rendering to "normal", which re-renders rows and
-+  // can move the end target one more time — do that upgrade while still
-+  // hidden (phase 1), then require stability again before revealing (phase 2)
-+  // so the first visible frame is the settled one.
-+  let revealPhase = 1;
++  // Only changing adaptive rendering mode can trigger a second layout.
++  // A normal list can reveal on the first stable native landing. A light
++  // list first upgrades to normal, then waits for those row sizes to
++  // stabilize before revealing.
++  let needsUpgrade = peek$(ctx, "adaptiveRender") !== "normal";
 +  const onRevealStability = () => {
 +    var _a3;
 +    if (!state.insetEndRevealHold) {
 +      return;
 +    }
-+    if (revealPhase === 1) {
-+      revealPhase = 2;
++    if (needsUpgrade) {
++      needsUpgrade = false;
 +      revealStableFrames = 0;
 +      setAdaptiveRender(ctx, "normal");
 +      (_a3 = state.triggerCalculateItemsInView) == null ? void 0 : _a3.call(state);
@@ -586,7 +586,7 @@ index b3c5a306b2..77a4a8d7ea 100644
 +      releaseRevealHold();
 +      return;
 +    }
-+    if (frames >= INSET_END_REVEAL_MAX_HOLD_FRAMES) {
++    if (state.insetEndRevealHold && (performance.now() >= revealDeadline || frames >= 40)) {
 +      releaseRevealHold();
 +    }
 +    const insetStartAdjustment = getContentInsetStartAdjustment(ctx);
@@ -1295,8 +1295,8 @@ index 40e87cda8c..152e81a92a 100644
  // src/core/initialScroll.ts
 +var INSET_END_SETTLE_WATCHDOG_FRAMES = 150;
 +var INSET_END_SETTLE_WATCHDOG_STABLE_FRAMES = 20;
-+var INSET_END_REVEAL_STABLE_FRAMES = 3;
-+var INSET_END_REVEAL_MAX_HOLD_FRAMES = 40;
++var INSET_END_REVEAL_STABLE_FRAMES = 2;
++var INSET_END_REVEAL_MAX_HOLD_MS = 128;
 +function startInsetEndSettleWatchdog(ctx) {
 +  const state = ctx.state;
 +  if (state.insetEndSettleWatchdogStarted || state.didLoad) {
@@ -1304,10 +1304,10 @@ index 40e87cda8c..152e81a92a 100644
 +  }
 +  state.insetEndSettleWatchdogStarted = true;
 +  state.insetEndSettleWatchdogActive = true;
-+  // Hold the readyToRender opacity gate until the end landing is stable, so
-+  // the estimated-to-measured settle chase happens before first VISIBLE
-+  // paint instead of in front of the user. Capped so slow measurement can
-+  // never hide content for long.
++  // A busy phone can take more than a second to deliver 40 frames.
++  // Bound the hidden phase by elapsed time. Keep correcting the end
++  // after reveal until it settles or the reader takes over.
++  const revealDeadline = performance.now() + INSET_END_REVEAL_MAX_HOLD_MS;
 +  state.insetEndRevealHold = true;
 +  let frames = 0;
 +  let settledFrames = 0;
@@ -1319,18 +1319,18 @@ index 40e87cda8c..152e81a92a 100644
 +      setInitialRenderState(ctx, {});
 +    }
 +  };
-+  // Revealing flips adaptive rendering to "normal", which re-renders rows and
-+  // can move the end target one more time — do that upgrade while still
-+  // hidden (phase 1), then require stability again before revealing (phase 2)
-+  // so the first visible frame is the settled one.
-+  let revealPhase = 1;
++  // Only changing adaptive rendering mode can trigger a second layout.
++  // A normal list can reveal on the first stable native landing. A light
++  // list first upgrades to normal, then waits for those row sizes to
++  // stabilize before revealing.
++  let needsUpgrade = peek$(ctx, "adaptiveRender") !== "normal";
 +  const onRevealStability = () => {
 +    var _a3;
 +    if (!state.insetEndRevealHold) {
 +      return;
 +    }
-+    if (revealPhase === 1) {
-+      revealPhase = 2;
++    if (needsUpgrade) {
++      needsUpgrade = false;
 +      revealStableFrames = 0;
 +      setAdaptiveRender(ctx, "normal");
 +      (_a3 = state.triggerCalculateItemsInView) == null ? void 0 : _a3.call(state);
@@ -1346,7 +1346,7 @@ index 40e87cda8c..152e81a92a 100644
 +      releaseRevealHold();
 +      return;
 +    }
-+    if (frames >= INSET_END_REVEAL_MAX_HOLD_FRAMES) {
++    if (state.insetEndRevealHold && (performance.now() >= revealDeadline || frames >= 40)) {
 +      releaseRevealHold();
 +    }
 +    const insetStartAdjustment = getContentInsetStartAdjustment(ctx);

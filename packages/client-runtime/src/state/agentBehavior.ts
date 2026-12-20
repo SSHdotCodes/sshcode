@@ -289,6 +289,9 @@ export const AGENT_TOKEN_HARNESS_LABELS: { readonly [H in AgentTokenHarness]: st
   pi: "Pi",
   stepCode: "Step Code",
   cursor: "Cursor",
+  mistralVibe: "Mistral Vibe",
+  hermes: "Hermes",
+  qwenCode: "Qwen Code",
 };
 
 const HARNESS_ORDER = Object.keys(AGENT_TOKEN_HARNESS_LABELS) as ReadonlyArray<AgentTokenHarness>;

@@ -206,7 +206,9 @@ function PickCard(props: {
           <>
             <View className="gap-0.5">
               <View className="flex-row items-center gap-2">
-                {iconProvider ? <ProviderIcon provider={iconProvider} size={16} /> : null}
+                {iconProvider ? (
+                  <ProviderIcon model={winner.route.model} provider={iconProvider} size={16} />
+                ) : null}
                 <Text
                   className="min-w-0 flex-1 text-lg font-t3-medium text-foreground"
                   numberOfLines={1}

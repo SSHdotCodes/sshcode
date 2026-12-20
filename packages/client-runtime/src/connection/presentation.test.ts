@@ -11,18 +11,22 @@ import {
   BearerConnectionTarget,
   ConnectionBlockedError,
   ConnectionTransientError,
+  type PreparedConnection,
   RelayConnectionTarget,
   type SupervisorConnectionState,
 } from "./model.ts";
 import {
   connectionCatalogDisplayUrl,
   connectionEncryptionText,
+  connectionOwnerAccess,
+  connectionRecovery,
   environmentMcpUrl,
   connectionStatusText,
   connectionWorkStatus,
   connectionStatusTitle,
   presentEnvironmentConnection,
   presentConnectionState,
+  routeInUseDisplayUrl,
 } from "./presentation.ts";
 
 const TARGET = new BearerConnectionTarget({
@@ -87,6 +91,47 @@ describe("connection presentation", () => {
 
   it("preserves profile display information without exposing credentials", () => {
     expect(connectionCatalogDisplayUrl(ENTRY)).toBe("https://environment.example.test");
+  });
+
+  it("shows the address of the route in use, else the preferred route", () => {
+    const route = (connectionId: string, httpBaseUrl: string): ConnectionRoute => ({
+      target: new BearerConnectionTarget({ ...TARGET, connectionId }),
+      profile: Option.some(
+        new BearerConnectionProfile({
+          connectionId,
+          environmentId: TARGET.environmentId,
+          label: TARGET.label,
+          httpBaseUrl,
+          wsBaseUrl: httpBaseUrl.replace(/^http/, "ws"),
+        }),
+      ),
+    });
+    const lan = route("lan", "http://192.168.4.53:3773/");
+    const tailnet = route("tailnet", "http://100.115.1.44:3773/");
+    const relay = new RelayConnectionTarget({
+      environmentId: TARGET.environmentId,
+      label: TARGET.label,
+    });
+    const entry: ConnectionCatalogEntry = {
+      ...ENTRY,
+      target: lan.target,
+      profile: lan.profile,
+      alternateRoutes: [tailnet, { target: relay, profile: Option.none() }],
+    };
+
+    expect(routeInUseDisplayUrl(entry, tailnet.target)).toBe("http://100.115.1.44:3773/");
+    // Not connected, or connected over a route that is no longer saved.
+    expect(routeInUseDisplayUrl(entry, null)).toBe("http://192.168.4.53:3773/");
+    expect(
+      routeInUseDisplayUrl(entry, new BearerConnectionTarget({ ...TARGET, connectionId: "gone" })),
+    ).toBe("http://192.168.4.53:3773/");
+    // T3 Connect has no address, and another route's address must not stand in for it.
+    expect(routeInUseDisplayUrl(entry, relay)).toBeNull();
+
+    const saved = route("saved", "http://user:pass@192.168.4.60:3773/base?token=x#fragment");
+    expect(routeInUseDisplayUrl({ ...entry, alternateRoutes: [saved] }, saved.target)).toBe(
+      "http://192.168.4.60:3773/base",
+    );
   });
 
   it("prefers T3 Connect for MCP, then the connected route", () => {
@@ -382,5 +427,150 @@ describe("connection presentation", () => {
       error: null,
       traceId: null,
     });
+  });
+});
+describe("connection recovery notice", () => {
+  const recover = (overrides: Partial<SupervisorConnectionState>) =>
+    connectionRecovery(presentConnectionState(supervisorState(overrides)), "Mac mini");
+
+  it("keeps a first attempt or quiet reconnect free of actions", () => {
+    expect(recover({ phase: "connecting", attempt: 1 })).toEqual({
+      kind: "reconnecting",
+      title: "Reconnecting to Mac mini…",
+      action: null,
+      detail: null,
+    });
+  });
+
+  it("names a failing reconnect and offers to skip the wait, keeping the raw cause secondary", () => {
+    expect(
+      recover({
+        phase: "backoff",
+        attempt: 3,
+        lastFailure: new ConnectionTransientError({ reason: "timeout", detail: "ETIMEDOUT" }),
+      }),
+    ).toEqual({
+      kind: "reconnecting",
+      title: "Can't reach Mac mini. Retrying…",
+      action: "Retry now",
+      detail: "ETIMEDOUT",
+    });
+  });
+
+  it("reads an offline device and a stopped connection as cached, not failed", () => {
+    expect(recover({ phase: "offline", network: "offline" })).toMatchObject({
+      kind: "offline",
+      title: "You're offline",
+      action: "Retry now",
+    });
+    expect(recover({ phase: "available", desired: false })).toMatchObject({
+      kind: "offline",
+      title: "Mac mini is disconnected",
+      action: "Reconnect",
+    });
+  });
+
+  it("marks only blocked connections as failed and never offers a retry that cannot help", () => {
+    expect(
+      recover({
+        phase: "blocked",
+        lastFailure: new ConnectionBlockedError({
+          reason: "authentication",
+          detail: "Pairing expired",
+        }),
+      }),
+    ).toEqual({
+      kind: "failed",
+      title: "Can't connect to Mac mini",
+      action: "Reconnect",
+      detail: "Pairing expired",
+    });
+    expect(
+      recover({
+        phase: "blocked",
+        lastFailure: new ConnectionBlockedError({
+          reason: "unsupported",
+          detail: "Update T3 Code on Mac mini to connect.",
+        }),
+      }),
+    ).toEqual({
+      kind: "failed",
+      title: "Update needed to connect to Mac mini",
+      action: null,
+      detail: "Update T3 Code on Mac mini to connect.",
+    });
+  });
+
+  it("has nothing to say for a live environment", () => {
+    expect(recover({ phase: "connected" })).toBeNull();
+  });
+});
+
+describe("connection owner access", () => {
+  const live = (directOwnerConnection: boolean | undefined) => ({
+    environment: {
+      environmentId: TARGET.environmentId,
+      label: TARGET.label,
+      platform: { os: "darwin" as const, arch: "arm64" as const },
+      serverVersion: "0.0.0-test",
+      capabilities: {
+        repositoryIdentity: true,
+        ...(directOwnerConnection === undefined ? {} : { directOwnerConnection }),
+      },
+    },
+  });
+  const base = {
+    environmentId: TARGET.environmentId,
+    label: TARGET.label,
+    httpBaseUrl: "https://environment.example.test",
+    socketUrl: "wss://environment.example.test/ws",
+  };
+  const t3Connect = {
+    ...base,
+    httpAuthorization: { _tag: "Dpop", accessToken: "access", expiresAtEpochMs: 1 },
+    target: TARGET,
+  } satisfies PreparedConnection;
+  const relay = {
+    ...t3Connect,
+    target: new RelayConnectionTarget({ environmentId: TARGET.environmentId, label: "Relay" }),
+  } satisfies PreparedConnection;
+  // Session mode: the T3 Connect login rides inside the encrypted socket.
+  const sessionMode = {
+    ...base,
+    httpBaseUrl: "https://environment-1.e2e.invalid",
+    httpAuthorization: null,
+    target: TARGET,
+    e2e: true,
+    plain: t3Connect,
+  } satisfies PreparedConnection;
+  const paired = {
+    ...base,
+    httpAuthorization: { _tag: "Bearer", token: "paired" },
+    target: TARGET,
+  } satisfies PreparedConnection;
+  // An enrolled device key: encrypted, with no login of its own.
+  const deviceKeyed = {
+    ...base,
+    httpAuthorization: null,
+    target: TARGET,
+    e2e: true,
+  } satisfies PreparedConnection;
+
+  it("offers adding the phone to any T3 Connect login the live connection has not called owner", () => {
+    for (const prepared of [t3Connect, relay, sessionMode]) {
+      expect(connectionOwnerAccess(live(false), prepared)).toBe("t3-connect");
+      expect(connectionOwnerAccess(live(undefined), prepared)).toBe("t3-connect");
+      expect(connectionOwnerAccess(null, prepared)).toBe("t3-connect");
+      expect(connectionOwnerAccess(live(true), prepared)).toBe("owner");
+    }
+  });
+
+  it("is owner only on the live connection's own yes", () => {
+    for (const prepared of [paired, deviceKeyed, null]) {
+      expect(connectionOwnerAccess(live(true), prepared)).toBe("owner");
+      expect(connectionOwnerAccess(live(false), prepared)).toBe("not-owner");
+      expect(connectionOwnerAccess(live(undefined), prepared)).toBe("unknown");
+      expect(connectionOwnerAccess(null, prepared)).toBe("unknown");
+    }
   });
 });

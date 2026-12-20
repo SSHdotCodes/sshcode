@@ -23,6 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../config.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -343,10 +344,17 @@ export class CasualVoice extends Context.Service<
   }
 >()("t3/textGeneration/CasualVoice") {}
 
-/** A style file outside the server data folder; null, or a missing file, uses the data folder's. */
-export const DefaultStyleFile = Context.Reference<string | null>(
+/**
+ * Optional override for the default casual voice style file. When unset, the service checks
+ * `T3CODE_CASUAL_VOICE_STYLE_FILE`, `<baseDir>/scratch/casual-voice-model/discord/STYLE.md`,
+ * and `<stateDir>/casual-voice-style/STYLE.md` in order. Tests may provide `null` to disable
+ * ambient default discovery.
+ */
+export const DefaultStyleFile = Context.Reference<string | null | undefined>(
   "t3/casualVoice/defaultStyleFile",
-  { defaultValue: () => null },
+  {
+    defaultValue: () => undefined,
+  },
 );
 export function extractStyleRules(guide: string) {
   const lines = guide.split("\n");
@@ -482,6 +490,7 @@ export const layer = Layer.effect(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const config = yield* ServerConfig.ServerConfig;
+    const env = yield* HostProcess.Environment;
     const defaultStyleFile = yield* DefaultStyleFile;
     const textGeneration = yield* TextGeneration.TextGeneration;
     const providers = yield* ProviderRegistry.ProviderRegistry;
@@ -752,14 +761,33 @@ export const layer = Layer.effect(
                 userTurnLimit: 40,
               });
               const historyExamples = selectStyleExamples(history.projection.messages);
-              const defaultExists = defaultStyleFile
-                ? yield* fs.exists(defaultStyleFile).pipe(Effect.orElseSucceed(() => false))
-                : false;
-              const styleFile =
-                backend.styleFile ||
-                (defaultExists
-                  ? defaultStyleFile!
-                  : path.join(config.stateDir, "casual-voice-style", "STYLE.md"));
+              const stateStyleFile = path.join(config.stateDir, "casual-voice-style", "STYLE.md");
+              let styleFile = backend.styleFile;
+              if (!styleFile) {
+                const candidates =
+                  defaultStyleFile !== undefined
+                    ? defaultStyleFile
+                      ? [defaultStyleFile]
+                      : []
+                    : [
+                        env.T3CODE_CASUAL_VOICE_STYLE_FILE?.trim(),
+                        path.join(
+                          config.baseDir,
+                          "scratch",
+                          "casual-voice-model",
+                          "discord",
+                          "STYLE.md",
+                        ),
+                        stateStyleFile,
+                      ].filter((candidate): candidate is string => Boolean(candidate));
+                styleFile = stateStyleFile;
+                for (const candidate of candidates) {
+                  if (yield* fs.exists(candidate).pipe(Effect.orElseSucceed(() => false))) {
+                    styleFile = candidate;
+                    break;
+                  }
+                }
+              }
               examples = yield* loadCasualStyle(styleFile, historyExamples).pipe(
                 Effect.provideService(FileSystem.FileSystem, fs),
                 Effect.provideService(Path.Path, path),

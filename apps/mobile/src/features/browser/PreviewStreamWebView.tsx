@@ -8,6 +8,8 @@ import {
   type PreviewStreamInput,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
 import type { EnvironmentId, PreviewStreamHostSetup } from "@t3tools/contracts";
+import { pseudoOrigin } from "@t3tools/shared/e2e/client/pseudoOrigin";
+import type { DocumentPickerAsset } from "expo-document-picker";
 import {
   useEffect,
   useEffectEvent,
@@ -22,10 +24,20 @@ import { ActivityIndicator, Alert, Platform, Pressable, TextInput, View } from "
 import { WebView } from "react-native-webview";
 import * as Clipboard from "expo-clipboard";
 
+import { environmentFetch } from "../../lib/environmentFetch";
+import { uuidv4 } from "../../lib/uuid";
 import { AppText } from "../../components/AppText";
 import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
 import { beginForegroundHandoff } from "../../lib/foreground-handoff";
+import {
+  buildStreamWebViewSecurityProps,
+  isAllowedStreamBridgeSourceUrl,
+  isAuthorizedStreamActionUrl,
+  parseStreamAccessOrigins,
+  streamWebViewBaseUrl,
+} from "../../lib/streamWebViewSecurity";
 import { usePreviewStreamAccess } from "../../state/preview";
+import { previewUpload } from "./preview-stream-upload";
 import { previewPromptText } from "./previewPromptText";
 
 import {
@@ -47,7 +59,7 @@ export interface PreviewPictureInPictureState {
 
 type NativeStreamBridge = {
   readonly ref?: Ref<PreviewStreamRef>;
-  /** Refresh stream access; new access remounts the document with a fresh ticket. */
+  /** Refresh the grant or ticket and remount the viewer. */
   readonly onUnauthorized: () => void;
   /** The tab was closed on the server. */
   readonly onGone?: () => void;
@@ -60,9 +72,24 @@ type NativeStreamBridge = {
   readonly compact?: boolean;
 };
 
+// The WebView builds action URLs on the validated stream origin. Move only
+// their path and query onto the main session for encrypted HTTP.
+function actionUrl(url: string, access: PreviewStreamConfiguration["access"]) {
+  if (!access.channel) return url;
+  const parsed = new URL(url);
+  return pseudoOrigin(access.channel.environmentId) + parsed.pathname + parsed.search;
+}
+
 /** Picks files on this device and sends them to the page's open picker; none cancels it. */
-async function sendFilesToPage(chooser: PreviewStreamFileChooser, pick: boolean) {
-  const body = new FormData();
+async function sendFilesToPage(
+  chooser: PreviewStreamFileChooser,
+  access: PreviewStreamConfiguration["access"],
+  pick: boolean,
+) {
+  if (!isAuthorizedStreamActionUrl(chooser.uploadUrl, access.httpBase, "upload")) {
+    throw new Error("The upload URL does not match this environment.");
+  }
+  let files: DocumentPickerAsset[] = [];
   if (pick) {
     const { getDocumentAsync } = await import("expo-document-picker");
     const endHandoff = beginForegroundHandoff();
@@ -72,7 +99,25 @@ async function sendFilesToPage(chooser: PreviewStreamFileChooser, pick: boolean)
     } finally {
       endHandoff();
     }
-    for (const asset of result.canceled ? [] : result.assets) {
+    if (!result.canceled) files = result.assets;
+  }
+  let response: Response;
+  if (access.channel) {
+    const { File } = await import("expo-file-system");
+    response = await environmentFetch(actionUrl(chooser.uploadUrl, access), {
+      method: "POST",
+      ...previewUpload(
+        files.map((asset) => ({
+          name: asset.name,
+          type: asset.mimeType ?? "application/octet-stream",
+          stream: () => new File(asset.uri).stream(),
+        })),
+        uuidv4(),
+      ),
+    });
+  } else {
+    const body = new FormData();
+    for (const asset of files) {
       // React Native's FormData uploads a file part from its URI.
       body.append("file", {
         uri: asset.uri,
@@ -80,24 +125,28 @@ async function sendFilesToPage(chooser: PreviewStreamFileChooser, pick: boolean)
         type: asset.mimeType ?? "application/octet-stream",
       } as unknown as Blob);
     }
+    response = await fetch(chooser.uploadUrl, {
+      method: "POST",
+      body,
+      credentials: chooser.credentials && access.credentials ? "include" : "omit",
+    });
   }
-  const response = await fetch(chooser.uploadUrl, {
-    method: "POST",
-    body,
-    credentials: chooser.credentials ? "include" : "omit",
-  });
   if (!response.ok) throw new Error((await response.text()) || "The upload was refused.");
 }
 
 /** The file is on the environment; saving it here goes through the share sheet. */
-function offerDownload(download: PreviewStreamDownload) {
+function offerDownload(
+  download: PreviewStreamDownload,
+  access: PreviewStreamConfiguration["access"],
+) {
+  if (!isAuthorizedStreamActionUrl(download.url, access.httpBase, "download")) return;
   Alert.alert(`Downloaded ${download.fileName}`, undefined, [
     { text: "Not now", style: "cancel" },
     {
       text: "Save or share",
       onPress: () =>
         void downloadAndShareAttachment({
-          url: download.url,
+          url: actionUrl(download.url, access),
           attachment: { name: download.fileName, mimeType: "application/octet-stream" },
           signal: new AbortController().signal,
         }).catch((cause: unknown) =>
@@ -110,9 +159,10 @@ function offerDownload(download: PreviewStreamDownload) {
   ]);
 }
 
-// Consecutive refused tickets before the view stops and offers Reconnect, e.g. a
+// Consecutive refused connections before the view stops and offers Reconnect, e.g. a
 // session without operate scope.
 const MAX_REFUSALS = 3;
+const MAX_CLIPBOARD_CHARS = 256 * 1024;
 
 export function PreviewStreamWebView(
   props: Omit<PreviewStreamConfiguration, "access"> &
@@ -121,7 +171,11 @@ export function PreviewStreamWebView(
       readonly paused?: boolean;
     },
 ) {
-  const { access, error, refresh } = usePreviewStreamAccess(props.environmentId);
+  const { access, error, refresh } = usePreviewStreamAccess(
+    props.environmentId,
+    props,
+    props.paused,
+  );
   if (access && !props.paused) {
     return <AuthorizedPreviewStream {...props} access={access} onUnauthorized={refresh} />;
   }
@@ -188,12 +242,12 @@ function AuthorizedPreviewStream({
   } satisfies PreviewStreamConfiguration);
   return (
     <PreviewStreamDocumentView
-      key={`${attempt}:${configuration}`}
+      key={`${attempt}:${props.background}`}
       {...props}
       ref={ref}
       configuration={configuration}
       onUnauthorized={() => {
-        // The client has stopped. Restart it with a fresh ticket, backing off between refusals.
+        // The client has stopped. Restart it with fresh access, backing off between refusals.
         const refusals = ++unauthorized.current;
         if (refusals >= MAX_REFUSALS) return false;
         if (refreshTimer.current !== null) clearTimeout(refreshTimer.current);
@@ -227,6 +281,8 @@ function AuthorizedPreviewStream({
 
 function PreviewStreamDocumentView({
   ref,
+  access,
+  interactive,
   configuration,
   background,
   compact,
@@ -240,6 +296,8 @@ function PreviewStreamDocumentView({
   onStreaming,
   onRecoverProcess,
 }: Omit<NativeStreamBridge, "onUnauthorized"> & {
+  readonly access: PreviewStreamConfiguration["access"];
+  readonly interactive: boolean;
   readonly configuration: string;
   readonly background: string;
   /** False when the view should stop retrying and fail. */
@@ -248,11 +306,16 @@ function PreviewStreamDocumentView({
   readonly onStreaming: () => void;
   readonly onRecoverProcess: () => boolean;
 }) {
+  const validatedOrigins = useMemo(() => parseStreamAccessOrigins(access), [access]);
   const webView = useRef<WebView<object>>(null);
   const active = useRef(true);
   const failed = useRef(false);
-  const [status, setStatus] = useState<"connecting" | "streaming" | "error">("connecting");
-  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<"connecting" | "streaming" | "error">(() =>
+    validatedOrigins ? "connecting" : "error",
+  );
+  const [error, setError] = useState<string | null>(() =>
+    validatedOrigins ? null : "Invalid browser stream endpoint.",
+  );
   const [gone, setGone] = useState(false);
   const [hostSetup, setHostSetup] = useState<PreviewStreamHostSetup | null>(null);
   const [started, setStarted] = useState(false);
@@ -264,7 +327,7 @@ function PreviewStreamDocumentView({
     const chooser = fileChooser;
     if (!chooser) return;
     setFileChooser(null);
-    void sendFilesToPage(chooser, pick).catch((cause: unknown) =>
+    void sendFilesToPage(chooser, access, pick).catch((cause: unknown) =>
       Alert.alert(
         "Could not send the files to the page",
         cause instanceof Error ? cause.message : undefined,
@@ -292,16 +355,28 @@ function PreviewStreamDocumentView({
     fail("Browser viewer could not start. Reconnect to try again."),
   );
   useEffect(() => {
-    if (started) return;
+    if (started || !validatedOrigins) return;
     const timer = setTimeout(bootstrapTimedOut, 15_000);
     return () => clearTimeout(timer);
-  }, [started]);
+  }, [started, validatedOrigins]);
   const source = useMemo(
     () => ({
       html: previewStreamDocument(configuration, previewStreamScript),
-      baseUrl: Platform.OS === "android" ? "https://localhost/" : "file:///",
+      baseUrl: streamWebViewBaseUrl(Platform.OS),
     }),
     [configuration],
+  );
+  const webViewSecurityProps = useMemo(
+    () =>
+      validatedOrigins
+        ? buildStreamWebViewSecurityProps({
+            platform: Platform.OS,
+            baseUrl: source.baseUrl,
+            origins: validatedOrigins,
+            credentials: Boolean(access.credentials),
+          })
+        : null,
+    [validatedOrigins, source.baseUrl, access.credentials],
   );
   useImperativeHandle(ref, () => ({
     command,
@@ -346,88 +421,101 @@ function PreviewStreamDocumentView({
           ) : null}
         </View>
       ) : null}
-      <WebView<object>
-        ref={webView}
-        source={source}
-        originWhitelist={["*"]}
-        scrollEnabled={false}
-        bounces={false}
-        mixedContentMode="always"
-        allowUniversalAccessFromFileURLs
-        contentInsetAdjustmentBehavior="never"
-        setSupportMultipleWindows={false}
-        // Picture in picture plays the canvas as an inline muted video, started from native chrome.
-        allowsInlineMediaPlayback
-        allowsPictureInPictureMediaPlayback
-        mediaPlaybackRequiresUserAction={false}
-        style={{ flex: 1, backgroundColor: background }}
-        onError={() => fail("Browser viewer could not load. Reconnect to try again.")}
-        onHttpError={() => fail("Browser viewer could not load. Reconnect to try again.")}
-        onContentProcessDidTerminate={processTerminated}
-        onRenderProcessGone={processTerminated}
-        onShouldStartLoadWithRequest={(request) =>
-          request.url === "about:blank" || request.url === source.baseUrl
-        }
-        onMessage={(event) => {
-          if (!active.current || failed.current) return;
-          const message = previewStreamMessage(event.nativeEvent.data);
-          if (message === null) return;
-          switch (message.type) {
-            case "control": {
-              setControl(message);
-              const previousDialog = dialogRef.current;
-              dialogRef.current = message.dialog;
-              setPromptText((draft) => previewPromptText(previousDialog, message.dialog, draft));
-              onControl?.(message);
-              return;
-            }
-            case "unauthorized":
-              if (!onUnauthorized()) {
-                fail("This session can't open the browser stream. Reconnect to try again.");
-              }
-              return;
-            case "gone":
-              setGone(true);
-              fail("This tab was closed.");
-              onGone?.();
-              return;
-            case "hostSetup":
-              setHostSetup({ need: message.need, command: message.command });
-              fail(previewStreamHostSetupMessage(message));
-              return;
-            case "viewport":
-              onViewport?.(message);
-              return;
-            case "clipboard":
-              void Clipboard.setStringAsync(message.text).catch(() => undefined);
-              return;
-            case "download":
-              offerDownload(message);
-              return;
-            case "fileChooser":
-              setFileChooser(message.chooser);
-              return;
-            case "pictureInPicture":
-              onPictureInPicture?.(message, message.detail);
-              return;
-            case "status":
-              setStarted(true);
-              if (message.status === "error") {
-                fail(message.detail ?? "Browser stream failed.");
+      {webViewSecurityProps ? (
+        <WebView<object>
+          ref={webView}
+          source={source}
+          {...webViewSecurityProps}
+          scrollEnabled={false}
+          bounces={false}
+          onOpenWindow={() => {}}
+          contentInsetAdjustmentBehavior="never"
+          // Picture in picture plays the canvas as an inline muted video, started from native chrome.
+          allowsInlineMediaPlayback
+          allowsPictureInPictureMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          style={{ flex: 1, backgroundColor: background }}
+          onError={() => fail("Browser viewer could not load. Reconnect to try again.")}
+          onHttpError={() => fail("Browser viewer could not load. Reconnect to try again.")}
+          onContentProcessDidTerminate={processTerminated}
+          onRenderProcessGone={processTerminated}
+          onMessage={(event) => {
+            if (!active.current || failed.current) return;
+            if (!isAllowedStreamBridgeSourceUrl(event.nativeEvent.url, source.baseUrl)) return;
+            const message = previewStreamMessage(event.nativeEvent.data);
+            if (message === null) return;
+            switch (message.type) {
+              case "control": {
+                setControl(message);
+                const previousDialog = dialogRef.current;
+                dialogRef.current = message.dialog;
+                setPromptText((draft) => previewPromptText(previousDialog, message.dialog, draft));
+                onControl?.(message);
                 return;
               }
-              setStatus(message.status);
-              if (message.status === "connecting") {
-                // Dialogs may have closed and reopened while this viewer was disconnected.
-                dialogRef.current = null;
-                setControl(null);
-                onControl?.(null);
-              }
-              onStreamingChange?.(message.status === "streaming");
-              if (message.status === "streaming") onStreaming();
-          }
-        }}
-      />
+              case "unauthorized":
+                if (!onUnauthorized()) {
+                  fail("This session can't open the browser stream. Reconnect to try again.");
+                }
+                return;
+              case "gone":
+                setGone(true);
+                fail("This tab was closed.");
+                onGone?.();
+                return;
+              case "hostSetup":
+                setHostSetup({ need: message.need, command: message.command });
+                fail(previewStreamHostSetupMessage(message));
+                return;
+              case "viewport":
+                onViewport?.(message);
+                return;
+              case "clipboard":
+                if (interactive && message.text.length <= MAX_CLIPBOARD_CHARS) {
+                  void Clipboard.setStringAsync(message.text).catch(() => undefined);
+                }
+                return;
+              case "download":
+                offerDownload(message, access);
+                return;
+              case "fileChooser":
+                if (message.chooser === null) {
+                  setFileChooser(null);
+                  return;
+                }
+                if (
+                  !isAuthorizedStreamActionUrl(message.chooser.uploadUrl, access.httpBase, "upload")
+                ) {
+                  setFileChooser(null);
+                  return;
+                }
+                setFileChooser({
+                  ...message.chooser,
+                  credentials: message.chooser.credentials && access.credentials,
+                });
+                return;
+              case "pictureInPicture":
+                onPictureInPicture?.(message, message.detail);
+                return;
+              case "status":
+                setStarted(true);
+                if (message.status === "error") {
+                  fail(message.detail ?? "Browser stream failed.");
+                  return;
+                }
+                setStatus(message.status);
+                if (message.status === "connecting") {
+                  // Dialogs may have closed and reopened while this viewer was disconnected.
+                  dialogRef.current = null;
+                  setControl(null);
+                  onControl?.(null);
+                }
+                onStreamingChange?.(message.status === "streaming");
+                if (message.status === "streaming") onStreaming();
+            }
+          }}
+        />
+      ) : null}
       {!compact && fileChooser && control?.controller === "you" ? (
         <View className="absolute inset-x-3 top-16 gap-3 rounded-xl border border-secondary-border bg-secondary p-4">
           <AppText className="text-sm text-secondary-foreground">

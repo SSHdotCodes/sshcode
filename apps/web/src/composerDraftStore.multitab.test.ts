@@ -10,8 +10,14 @@ const second = scopeThreadRef(environmentId, ThreadId.make("second"));
 let storage: Storage;
 
 async function openTab() {
-  vi.resetModules();
-  return (await import("./composerDraftStore")).useComposerDraftStore;
+  // Keep Vitest's module runner on real timers while reloading the store module.
+  vi.useRealTimers();
+  try {
+    vi.resetModules();
+    return (await import("./composerDraftStore")).useComposerDraftStore;
+  } finally {
+    vi.useFakeTimers();
+  }
 }
 
 const save = () => vi.advanceTimersByTimeAsync(300);

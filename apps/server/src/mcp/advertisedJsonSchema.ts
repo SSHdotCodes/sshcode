@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 import * as Predicate from "effect/Predicate";
 import { Tool } from "effect/ai";
 
@@ -209,7 +210,21 @@ const compact = (schema: Json, mergeTags = true): Json => {
     const options =
       literals === undefined && merged === undefined ? branches : [literals ?? merged, ...nulls];
     const only = options.length === 1 ? options[0] : undefined;
-    result = Predicate.isObject(only) ? { ...only, ...rest } : { ...rest, anyOf: options };
+    if (Predicate.isObject(only)) {
+      const description =
+        typeof rest.description === "string" &&
+        typeof only.description === "string" &&
+        rest.description !== only.description
+          ? `${rest.description} ${only.description}`
+          : (rest.description ?? only.description);
+      result = {
+        ...only,
+        ...rest,
+        ...(typeof description === "string" ? { description } : {}),
+      };
+    } else {
+      result = { ...rest, anyOf: options };
+    }
     // Nullable primitives/objects need no separate anyOf wrapper. Preserve all
     // validation constraints and include null in enum when it restricts values.
     if (nulls.length === 1 && objects.length === 1 && merged === undefined) {
@@ -270,18 +285,133 @@ export const advertisedOutputSchema = <T>(schema: T): T => {
 };
 
 /**
+ * Effect's `Schema.toJsonSchemaDocument` lowers `Schema.Undefined` to JSON `null`, which
+ * makes every `Schema.optional(T)` property advertise `type: [T, "null"]` even though
+ * `Toolkit.handle` decodes with `tool.parametersSchema` directly and rejects `null`.
+ * Strip `Undefined` from optional union properties before generating JSON Schema so only
+ * genuinely nullable (`Schema.NullOr`) parameters advertise `null`.
+ */
+const stripOptionalUndefined = (root: SchemaAST.AST): SchemaAST.AST => {
+  const cache = new WeakMap<SchemaAST.AST, SchemaAST.AST>();
+  const optionalCache = new WeakMap<SchemaAST.AST, SchemaAST.AST>();
+  const mapEncoding = (encoding: SchemaAST.Encoding | undefined) => {
+    if (encoding === undefined) return undefined;
+    let changed = false;
+    const mapped = encoding.map((link) => {
+      const to = visit(link.to, false);
+      if (to === link.to) return link;
+      changed = true;
+      return new SchemaAST.Link(to, link.transformation);
+    });
+    return changed ? (mapped as unknown as SchemaAST.Encoding) : encoding;
+  };
+  const visit = (ast: SchemaAST.AST, inOptionalSlot: boolean): SchemaAST.AST => {
+    const memo = inOptionalSlot ? optionalCache : cache;
+    const cached = memo.get(ast);
+    if (cached !== undefined) return cached;
+    if (ast._tag === "Suspend") {
+      const encoding = mapEncoding(ast.encoding);
+      const next = new SchemaAST.Suspend(
+        () => visit(ast.thunk(), false),
+        ast.annotations,
+        ast.checks,
+        encoding,
+        ast.context,
+      );
+      memo.set(ast, next);
+      return next;
+    }
+    const encoding = mapEncoding(ast.encoding);
+    let next: SchemaAST.AST = ast;
+    switch (ast._tag) {
+      case "Objects": {
+        const propertySignatures = SchemaAST.mapOrSame(ast.propertySignatures, (ps) => {
+          const type = visit(ps.type, true);
+          return type === ps.type ? ps : new SchemaAST.PropertySignature(ps.name, type);
+        });
+        const indexSignatures = SchemaAST.mapOrSame(ast.indexSignatures, (is) => {
+          const type = visit(is.type, false);
+          return type === is.type ? is : new SchemaAST.IndexSignature(is.parameter, type);
+        });
+        if (
+          propertySignatures !== ast.propertySignatures ||
+          indexSignatures !== ast.indexSignatures ||
+          encoding !== ast.encoding
+        ) {
+          next = new SchemaAST.Objects(
+            propertySignatures,
+            indexSignatures,
+            ast.annotations,
+            ast.checks,
+            encoding,
+            ast.context,
+            ast.encodingChecks,
+          );
+        }
+        break;
+      }
+      case "Arrays": {
+        const elements = SchemaAST.mapOrSame(ast.elements, (element) => visit(element, true));
+        const rest = SchemaAST.mapOrSame(ast.rest, (element) => visit(element, false));
+        if (elements !== ast.elements || rest !== ast.rest || encoding !== ast.encoding) {
+          next = new SchemaAST.Arrays(
+            ast.isMutable,
+            elements,
+            rest,
+            ast.annotations,
+            ast.checks,
+            encoding,
+            ast.context,
+            ast.encodingChecks,
+          );
+        }
+        break;
+      }
+      case "Union": {
+        const filtered =
+          inOptionalSlot && SchemaAST.isOptional(ast)
+            ? ast.types.filter((branch) => branch._tag !== "Undefined")
+            : ast.types;
+        const base = filtered.length > 0 ? filtered : ast.types;
+        const types = SchemaAST.mapOrSame(base, (branch) => visit(branch, false));
+        if (types !== ast.types || encoding !== ast.encoding) {
+          next = new SchemaAST.Union(
+            types,
+            ast.options,
+            ast.annotations,
+            ast.checks,
+            encoding,
+            ast.context,
+            ast.encodingChecks,
+          );
+        }
+        break;
+      }
+    }
+    memo.set(ast, next);
+    return next;
+  };
+  return visit(root, false);
+};
+
+/**
  * The input schema T3 advertises for a tool. Drops JSON noise that every thread pays for:
- * `additionalProperties: true`, safe-integer bounds, nested `anyOf`, JSON-string fallbacks, and
- * redundant union structure and descriptions. Nullable fields stay nullable, including optional reset/clear inputs.
- * A tagged union of objects becomes one object.
+ * `additionalProperties: true`, safe-integer bounds, nested `anyOf`, JSON-string fallbacks,
+ * spurious `null` from `Schema.optional` (which runtime decoding rejects), and redundant union
+ * structure and descriptions. Truly nullable (`Schema.NullOr`) fields stay nullable, including
+ * optional reset/clear inputs. A tagged union of objects becomes one object.
  * Decoding still uses the full schema, so each tag's own required fields still apply.
  */
 export const advertisedJsonSchema = (tool: Tool.Any) => {
-  if (Tool.getStrictMode(tool) !== true)
-    return compact(Tool.getJsonSchema(tool)) as ReturnType<typeof Tool.getJsonSchema>;
-  const document = Schema.toJsonSchemaDocument(tool.parametersSchema, {
-    onExcessProperty: "error",
-  });
+  if (Tool.isDynamic(tool) && tool.jsonSchema !== undefined) {
+    return compact(tool.jsonSchema) as ReturnType<typeof Tool.getJsonSchema>;
+  }
+  const strict = Tool.getStrictMode(tool) === true;
+  const schema = Schema.make(stripOptionalUndefined(tool.parametersSchema.ast));
+  const document = Schema.toJsonSchemaDocument(
+    schema,
+    strict ? { onExcessProperty: "error" } : undefined,
+  );
   return compact({
     ...document.schema,
     ...(Object.keys(document.definitions).length ? { $defs: document.definitions } : {}),
@@ -296,6 +426,42 @@ const SCHEMA_MAP_KEYWORDS = new Set([
 ]);
 const SCHEMA_ANNOTATIONS = new Set(["description", "title", "examples", "$comment"]);
 const PROVIDER_SLUG_PATTERN = "^[a-zA-Z][a-zA-Z0-9_-]*$";
+
+const stripSchemaAnnotations = (value: Json): Json => {
+  if (Array.isArray(value)) return value.map(stripSchemaAnnotations);
+  if (!Predicate.isObject(value)) return value;
+  const result: JsonObject = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (SCHEMA_ANNOTATIONS.has(key)) continue;
+    result[key] = DATA_KEYWORDS.has(key)
+      ? child
+      : SCHEMA_MAP_KEYWORDS.has(key) && Predicate.isObject(child)
+        ? Object.fromEntries(
+            Object.entries(child).map(([name, definition]) => [
+              name,
+              stripSchemaAnnotations(definition),
+            ]),
+          )
+        : stripSchemaAnnotations(child);
+  }
+  return result;
+};
+
+/**
+ * The output schema T3 advertises for a tool. Strips spurious `null` from `Schema.optional`
+ * (JSON output omits `undefined` keys rather than serializing `null`) and drops prose annotations
+ * while keeping every structural and validation keyword intact.
+ */
+export const advertisedToolOutputSchema = (tool: Tool.Any) => {
+  const schema = Schema.make(stripOptionalUndefined(tool.successSchema.ast));
+  const document = Schema.toJsonSchemaDocument(schema);
+  return advertisedOutputSchema(
+    stripSchemaAnnotations({
+      ...document.schema,
+      ...(Object.keys(document.definitions).length ? { $defs: document.definitions } : {}),
+    }),
+  ) as ReturnType<typeof Tool.getJsonSchema>;
+};
 
 /** Compact the declaration sent to eager models. The tool's decoder still
  * enforces the original input schema, including text-size limits. */

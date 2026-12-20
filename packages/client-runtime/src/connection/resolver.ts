@@ -55,7 +55,6 @@ import {
   e2ePreparedConnection,
   e2eRoute,
   plaintextChoiceHostPort,
-  sessionModeApplies,
   sessionModeConnection,
   sessionModePin,
   type RelayAddressLookup,
@@ -161,6 +160,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
+    plaintextChosen: boolean,
   ) {
     const target = entry.target;
     const profile = yield* Effect.fromOption(entry.profile, () =>
@@ -182,6 +182,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
         directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
+        ...(plaintextChosen ? { plaintextChosen } : {}),
       });
       return toPreparedConnection(authorized, target);
     }
@@ -339,7 +340,7 @@ export const make = Effect.gen(function* () {
         case "PrimaryConnectionTarget":
           return primary(target);
         case "BearerConnectionTarget":
-          return bearer({ ...entry, target });
+          return bearer({ ...entry, target }, plaintextChosen);
         case "RelayConnectionTarget":
           return relay(target, plaintextChosen);
         case "SshConnectionTarget":
@@ -432,7 +433,7 @@ export const make = Effect.gen(function* () {
   ) {
     if (Option.isNone(e2e)) return yield* prepareWithLogin(entry, false);
     // Read first: a login for an unencrypted socket the user chose has to say so when it is made.
-    const pin = yield* sessionModePin(e2e.value, entry.target);
+    const pin = yield* sessionModePin(e2e.value, entry);
     const plain = yield* prepareWithLogin(entry, pin.chosenHostPort !== undefined);
     return yield* sessionModeConnection(
       e2e.value,
@@ -445,9 +446,11 @@ export const make = Effect.gen(function* () {
 
   const prepareForUpdate = Effect.fnUntraced(function* (entry: ConnectionCatalogEntry) {
     if (Option.isNone(e2e)) return yield* authorize(entry);
-    const pin = yield* sessionModePin(e2e.value, entry.target);
+    const pin = yield* sessionModePin(e2e.value, entry);
     const authorized = yield* authorize(entry, pin.chosenHostPort !== undefined);
-    if (!sessionModeApplies(e2e.value, entry.target)) return authorized;
+    // A direct route stays the updater's way in: an outdated host cannot run today's encrypted
+    // socket on any route, and only T3 Connect has a third party in between.
+    if (pin.route !== "relay") return authorized;
     const address = authorized.prepared.httpBaseUrl;
     // Only a choice the user already made for this address opens the updater's plaintext
     // socket. It is not offered here: no screen asks, and the update has another way.

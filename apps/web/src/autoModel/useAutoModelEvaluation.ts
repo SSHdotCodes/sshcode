@@ -1,9 +1,11 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import type { AutoModelAdvice, AutoModelPreference } from "@t3tools/contracts";
 import {
   classifyTaskDifficulty,
   type TaskDifficulty,
 } from "@t3tools/shared/autoModel/classifyTaskDifficulty";
 import {
+  autoCandidateState,
   recommendAutoModel,
   type AutoModelRecommendation,
   type RecommendAutoModelInput,
@@ -32,9 +34,12 @@ export function useAutoModelEvaluation(
     enabled: boolean;
     /** Read when the evaluation runs, so the chat list is not a render dependency. */
     getHistory: () => RecommendAutoModelInput["history"];
-    /** Resolves to the decision model's probability that a quick model is enough, or null. */
+    /** Supplies an optional decision and any preferences learned on this host. */
     decide?:
-      | ((input: { text: string; attachmentCount: number }) => Promise<number | null>)
+      | ((input: {
+          text: string;
+          attachmentCount: number;
+        }) => Promise<number | AutoModelAdvice | null>)
       | undefined;
     onEvaluation: (
       difficulty: TaskDifficulty | null,
@@ -49,7 +54,7 @@ export function useAutoModelEvaluation(
   const { enabled, text, attachmentCount } = input;
   const current = selectionKey(input.currentSelection);
   const evidence = [
-    input.candidates.length,
+    useMemo(() => autoCandidateState(input.candidates), [input.candidates]),
     selectionKey(input.picks.quality),
     selectionKey(input.picks.speed),
     selectionKey(input.picks.frugal),
@@ -58,7 +63,7 @@ export function useAutoModelEvaluation(
     if (!enabled) return;
     let stale = false;
     let waiting: number | undefined;
-    const evaluate = (decisionQuick?: number) => {
+    const evaluate = (decisionQuick?: number, preferences?: ReadonlyArray<AutoModelPreference>) => {
       const now = latest.current;
       const difficulty = classifyTaskDifficulty({ text, attachmentCount, decisionQuick });
       now.onEvaluation(
@@ -69,6 +74,7 @@ export function useAutoModelEvaluation(
           attachmentCount,
           currentSelection: now.currentSelection,
           candidates: now.candidates,
+          preferences,
           history: now.getHistory(),
           picks: now.picks,
           now: Date.now(),
@@ -92,11 +98,12 @@ export function useAutoModelEvaluation(
       }, DECISION_WAIT_MS);
       void decide({ text: text.trim().slice(0, DECISION_TEXT_LIMIT), attachmentCount })
         .catch(() => null)
-        .then((quick) => {
+        .then((answer) => {
           if (stale) return;
           window.clearTimeout(waiting);
-          if (quick !== null) evaluate(quick);
-          else if (!shown) evaluate();
+          const quick = typeof answer === "number" ? answer : answer?.quick;
+          const preferences = typeof answer === "object" ? answer?.preferences : undefined;
+          if (quick != null || preferences || !shown) evaluate(quick ?? undefined, preferences);
         });
     }, 400);
     return () => {

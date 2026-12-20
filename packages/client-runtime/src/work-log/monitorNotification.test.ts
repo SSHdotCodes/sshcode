@@ -1,14 +1,43 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
+import * as DateTime from "effect/DateTime";
+import { MessageId, RunId } from "@t3tools/contracts";
 
 import {
   mergeMonitorUpdates,
   monitorNotificationLabel,
   monitorNotificationParts,
   monitorUpdateContinues,
+  notificationWakeStamp,
 } from "./monitorNotification.ts";
 
 type NotificationItem = Extract<OrchestrationV2TurnItem, { type: "notification" }>;
+
+it("distinguishes a monitor wake from an update during work and timestamps the actual start", () => {
+  const at = "2026-12-15T18:51:00.000Z";
+  const reported = "2026-12-15T18:50:00.000Z";
+  const item = notification({ id: "turn-item:message:message%3Amonitor%3A1", event: "output" });
+  const run = {
+    id: RunId.make("run-1"),
+    userMessageId: MessageId.make("message:monitor:1"),
+    startedAt: DateTime.makeUnsafe(at),
+  };
+  expect(notificationWakeStamp(item, [run], reported)).toEqual({ label: "Woken by monitor", at });
+  const update = { label: "Monitor update", at: reported };
+  expect(notificationWakeStamp(item, [{ ...run, startedAt: null }], reported)).toEqual(update);
+  expect(
+    notificationWakeStamp(item, [{ ...run, userMessageId: MessageId.make("other") }], reported),
+  ).toEqual(update);
+  expect(notificationWakeStamp(item, undefined, reported)).toEqual(update);
+  const merged = mergeMonitorUpdates([item, notification({ id: "second", event: "output" })]);
+  expect(notificationWakeStamp(merged, [run], reported)).toEqual({ label: "Woken by monitor", at });
+  const result = { ...item, source: { kind: "delegated_task" as const, taskIds: [] } };
+  expect(notificationWakeStamp(result, [run], reported)).toEqual({
+    label: "Woken by subagent",
+    at,
+  });
+  expect(notificationWakeStamp(result, [], reported)).toBeNull();
+});
 
 const description = "RL rollouts it1a-method: B5 with the hidden method on 59 tasks x2";
 

@@ -119,6 +119,19 @@ describe("harness mascots", () => {
     }
     expect(harnessMascotAgentId("codex", { agentId: "kimi" })).toBeNull();
   });
+  it("keeps the pet of a copied registry agent run as a local command", () => {
+    const copy = {
+      source: "local",
+      agentId: "mistral-vibe",
+      copyOfRegistryAgent: true,
+      commandPath: "/home/alex/.local/share/sshcode/providers/mistral-vibe-py/bin/vibe",
+    };
+    expect(harnessMascotAgentId("acpRegistry", copy)).toBe("mistral-vibe");
+    expect(
+      harnessMascotForDriver("acpRegistry", harnessMascotAgentId("acpRegistry", copy))?.id,
+    ).toBe(harnessMascotForDriver("acpRegistry", "mistral-vibe")?.id);
+    expect(harnessMascotAgentId("acpRegistry", { ...copy, copyOfRegistryAgent: "yes" })).toBeNull();
+  });
   it("follows the user's default harness", () => {
     const providers = [
       { instanceId: "codex", driver: "codex", enabled: true, models: [{ isDefault: true }] },

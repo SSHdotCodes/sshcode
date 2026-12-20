@@ -1,6 +1,36 @@
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type { OrchestrationV2Run, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { notificationMessageId } from "./restartNotice.ts";
 
 type NotificationItem = Extract<OrchestrationV2TurnItem, { type: "notification" }>;
+
+type WakeRun = Pick<OrchestrationV2Run, "id"> &
+  Partial<Pick<OrchestrationV2Run, "userMessageId" | "startedAt">>;
+
+/** A notification can also join a busy turn. Only its initiating message
+ * proves a wake, and a queued message can wait before the agent starts. */
+export function notificationWakeStamp(
+  item: NotificationItem,
+  runs: readonly WakeRun[] | undefined,
+  reportedAt: string,
+): { label: string; at: string } | null {
+  const kind = item.source.kind;
+  if (kind === "system") return null;
+  const messageId = notificationMessageId(item.id);
+  const run = messageId && item.runId ? runs?.findLast((row) => row.id === item.runId) : undefined;
+  if (run?.startedAt == null || run.userMessageId !== messageId) {
+    return kind === "monitor" ? { label: "Monitor update", at: reportedAt } : null;
+  }
+  const label =
+    kind === "monitor"
+      ? "Woken by monitor"
+      : kind === "subagent" || kind === "delegated_task"
+        ? "Woken by subagent"
+        : kind === "command"
+          ? "Woken by command"
+          : "Woken by background task";
+  return { label, at: DateTime.formatIso(run.startedAt) };
+}
 
 // The server words a monitor's summary as "<what it watches>: <what happened>".
 // The description may hold colons of its own, so what happened is matched by name.

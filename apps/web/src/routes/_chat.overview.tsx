@@ -6,7 +6,8 @@ import {
 import {
   formatOverviewTime,
   overviewDigestByEnvironment,
-  overviewSections,
+  OVERVIEW_INITIAL_LOOKBACK_MS,
+  overviewAttention,
 } from "@t3tools/client-runtime/overview-digest";
 import type { NeedsYouRow } from "@t3tools/client-runtime/needsYou";
 import { RefreshCwIcon } from "lucide-react";
@@ -17,46 +18,37 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { createFileRoute } from "@tanstack/react-router";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { OverviewComposer } from "../components/OverviewComposer";
 import ChatMarkdown from "../components/ChatMarkdown";
+import { LiveToolLabel } from "../components/chat/LiveActivity";
 import { HarnessMascot } from "../components/HarnessMascot";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { OverviewActionCard } from "../components/overview/OverviewActionCard";
 import { NeedsYouList } from "../components/overview/NeedsYouList";
 import {
+  OVERVIEW_LIST_CLASS,
   OverviewDigestSection,
   OverviewStuckChat,
 } from "../components/overview/OverviewDigestSections";
+import { overviewNamesComputers } from "../components/overview/overviewRows.logic";
 import { Button } from "../components/ui/button";
 import { SidebarInset } from "../components/ui/sidebar";
 import { isElectron } from "../env";
-import { cn } from "../lib/utils";
 import { useNowMinuteMs } from "../hooks/useNowMinute";
 import { useOverview, useOverviewEnabled } from "../hooks/useOverview";
 import { useOverviewBriefing, useOverviewLook } from "../hooks/useOverviewBriefing";
 import { useEnvironmentShellLoaded, useServerConfigs, useThreadShells } from "../state/entities";
-import { usePrimaryEnvironmentId } from "../state/environments";
+import { usePrivacyMode } from "../hooks/usePrivacyMode";
+import {
+  useConnectedEnvironmentIds,
+  useEnvironment,
+  usePrimaryEnvironmentId,
+} from "../state/environments";
 import { useEnvironmentScope } from "../state/session";
 
 const OVERVIEW_DRIVER = "claudeAgent";
-
-function Shimmer({ children }: { children: ReactNode }) {
-  return (
-    <span className="relative overflow-hidden whitespace-nowrap">
-      {children}
-      <span
-        aria-hidden
-        className="live-activity-focus pointer-events-none absolute inset-y-0 select-none"
-      >
-        <span className="live-activity-focus-counter block">
-          <span className="live-activity-focus-aligned block text-foreground">{children}</span>
-        </span>
-      </span>
-    </span>
-  );
-}
 
 function OverviewMessage({
   entry,
@@ -90,7 +82,7 @@ function OverviewMessage({
         isStreaming={entry.streaming}
       />
       {threadRef && !entry.streaming && entry.actions?.length ? (
-        <div className="mt-2 flex flex-col gap-2">
+        <div className={OVERVIEW_LIST_CLASS + " mt-2"}>
           {entry.actions.map((offer) => (
             <OverviewActionCard
               key={offer.id}
@@ -125,7 +117,9 @@ function OverviewConversation({
   const threadRef = threadId === null ? undefined : { environmentId, threadId };
   const scroller = useRef<HTMLDivElement>(null);
   const now = useNowMinuteMs();
-  const since = useOverviewLook();
+  const { since, opened } = useOverviewLook();
+  const hidden = usePrivacyMode();
+  const machine = useEnvironment(environmentId)?.label;
   const shells = useThreadShells();
   const shellsReady = useEnvironmentShellLoaded(environmentId);
   const [attention, setAttention] = useState<{ rows: ReadonlyArray<NeedsYouRow>; ready: boolean }>({
@@ -136,18 +130,33 @@ function OverviewConversation({
     setAttention({ rows, ready });
   }, []);
   const digest = useMemo(
-    () => overviewDigestByEnvironment(shells, attention.rows, since ?? now, now),
+    () =>
+      overviewDigestByEnvironment(
+        shells,
+        attention.rows,
+        Math.min(since ?? now, now - OVERVIEW_INITIAL_LOOKBACK_MS),
+        now,
+      ),
     [attention.rows, now, shells, since],
   );
-  const sections = overviewSections(digest, attention.rows.length);
-  const canBrief = mayOperate && briefingAvailable;
-  const briefing = useOverviewBriefing(environmentId, since, canBrief);
+  const { current } = overviewAttention(attention.rows, now);
+  const connected = useConnectedEnvironmentIds();
+  // One answer for every section, so a computer is named on all its rows or none.
+  const namesComputers = overviewNamesComputers(connected, [
+    ...attention.rows,
+    ...digest.working,
+    ...digest.finished,
+    ...digest.stuck,
+  ]);
+  const canBrief = !hidden && mayOperate && briefingAvailable;
+  const briefing = useOverviewBriefing(environmentId, canBrief);
   const last = entries.at(-1);
   const answering =
     working && !overview.briefingWorking && !(last?.role === "assistant" && last.streaming);
   const followAnswer = useRef(false);
 
-  // Open at the briefing. Follow the conversation after the user sends a question.
+  // Open at what needs the owner, then the live jobs. Follow the conversation after the user
+  // sends a question.
   useEffect(() => {
     const element = scroller.current;
     if (element && followAnswer.current && (entries.at(-1)?.text || answering)) {
@@ -165,47 +174,63 @@ function OverviewConversation({
         }}
       >
         <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 pb-8 pt-2">
-          {since !== null && shellsReady && attention.ready && sections.some((s) => s.count > 0) ? (
-            <nav
-              aria-label="Chat activity"
-              className="flex items-stretch divide-x divide-border/70 rounded-xl border border-border/70 bg-card/50 py-2"
-            >
-              {sections.map(({ key, label, count }) => (
-                <button
-                  key={key}
-                  type="button"
-                  disabled={!count}
-                  onClick={() => {
-                    followAnswer.current = false;
-                    scroller.current
-                      ?.querySelector<HTMLElement>(`[data-overview-section="${key}"]`)
-                      ?.scrollIntoView({ block: "start" });
-                  }}
-                  className="group flex flex-1 flex-col items-start gap-0.5 px-4 py-1 text-left enabled:hover:bg-accent/60 disabled:opacity-50"
-                >
-                  <span
-                    className={cn(
-                      "text-xl font-semibold tabular-nums",
-                      count > 0 && key === "needs" && "text-warning-foreground",
-                      count > 0 && key === "working" && "text-info-foreground",
-                    )}
-                  >
-                    {count}
-                  </span>
-                  <span className="text-xs text-muted-foreground group-enabled:group-hover:text-foreground">
-                    {label}
-                  </span>
-                </button>
-              ))}
-            </nav>
+          {since !== null &&
+          shellsReady &&
+          attention.ready &&
+          !current.length &&
+          !digest.stuck.some((row) => row.kind !== "failed") &&
+          !digest.working.length &&
+          !digest.finished.length ? (
+            <p className="text-sm text-muted-foreground">No active chats or recent results.</p>
           ) : null}
+          {/* What needs the owner leads; live work and recent results follow inside the list so
+              older requests and stops stay last. */}
+          <NeedsYouList
+            onRowsChange={onRowsChange}
+            namesComputers={namesComputers}
+            checks={digest.stuck
+              .filter((row) => row.kind !== "failed")
+              .map((row) => (
+                <OverviewStuckChat
+                  key={row.environmentId + ":" + row.shell.id + ":" + row.kind}
+                  row={row}
+                  namesComputers={namesComputers}
+                />
+              ))}
+            stuckRows={digest.stuck
+              .filter((row) => row.kind === "failed")
+              .map((row) => (
+                <OverviewStuckChat
+                  key={row.environmentId + ":" + row.shell.id + ":" + row.kind}
+                  row={row}
+                  namesComputers={namesComputers}
+                />
+              ))}
+          >
+            <OverviewDigestSection
+              title="In progress"
+              rows={digest.working}
+              now={now}
+              since={since}
+              opened={opened}
+              namesComputers={namesComputers}
+            />
+            <OverviewDigestSection
+              title="Recently finished"
+              rows={digest.finished}
+              now={now}
+              since={since}
+              opened={opened}
+              namesComputers={namesComputers}
+            />
+          </NeedsYouList>
           {canBrief ? (
             // The briefing's state and its refresh share one line, so a failed or first
             // read never leaves the button alone on a row of its own.
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               {briefing.reading ? (
                 <div role="status">
-                  <Shimmer>Reading your chats…</Shimmer>
+                  <LiveToolLabel active>Reading your chats…</LiveToolLabel>
                 </div>
               ) : briefing.failed ? (
                 <p role="status">Couldn't write the briefing.</p>
@@ -214,13 +239,13 @@ function OverviewConversation({
               ) : null}
               <Button
                 variant="ghost"
-                size="icon-sm"
-                aria-label="Brief me again"
-                title="Brief me again"
+                size="sm"
                 disabled={briefing.reading}
-                onClick={briefing.refresh}
+                onClick={() => void briefing.refresh()}
               >
                 <RefreshCwIcon />
+                {briefing.text ? "Brief me again" : "Brief me"}
+                {machine ? " · " + machine : ""}
               </Button>
             </div>
           ) : null}
@@ -237,67 +262,48 @@ function OverviewConversation({
               />
             </section>
           ) : null}
-          <NeedsYouList
-            onRowsChange={onRowsChange}
-            stuckRows={digest.stuck.map((row) => (
-              <OverviewStuckChat
-                key={`${row.environmentId}:${row.shell.id}:${row.kind}`}
-                row={row}
-              />
+          {!hidden &&
+            entries.map((entry) => (
+              <OverviewMessage key={entry.id} entry={entry} threadRef={threadRef} />
             ))}
-          />
-          <div data-overview-section="working" className="scroll-mt-4 empty:hidden">
-            <OverviewDigestSection title="Working" rows={digest.working} now={now} />
-          </div>
-          <div data-overview-section="finished" className="scroll-mt-4 empty:hidden">
-            <OverviewDigestSection title="Finished" rows={digest.finished} now={now} />
-          </div>
-          {since !== null &&
-          shellsReady &&
-          attention.ready &&
-          attention.rows.length === 0 &&
-          digest.stuck.length === 0 &&
-          digest.finished.length === 0 &&
-          digest.working.length === 0 ? (
-            <p className="text-sm text-muted-foreground">All quiet.</p>
-          ) : null}
-          {entries.map((entry) => (
-            <OverviewMessage key={entry.id} entry={entry} threadRef={threadRef} />
-          ))}
           {answering ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <HarnessMascot driver={OVERVIEW_DRIVER} state="working" size={24} />
-              <Shimmer>Looking…</Shimmer>
+              <LiveToolLabel active>Looking…</LiveToolLabel>
             </div>
           ) : null}
-          {error ? (
+          {!hidden && error ? (
             <p role="alert" className="text-sm text-destructive">
               {error}
             </p>
           ) : null}
-          {failure && !error ? <p className="text-sm text-muted-foreground">{failure}</p> : null}
+          {!hidden && failure && !error ? (
+            <p className="text-sm text-muted-foreground">{failure}</p>
+          ) : null}
         </div>
       </div>
-      <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-6 pb-6">
-        {/* When asking cannot run, the reason sits on the ask box it explains, which stays in view but inert. */}
-        {unavailable === null ? null : (
-          <p role="status" className="text-xs text-muted-foreground">
-            {unavailable}
-          </p>
-        )}
-        <div inert={unavailable !== null} className={cn(unavailable !== null && "opacity-64")}>
-          <OverviewComposer
-            key={environmentId}
-            environmentId={environmentId}
-            onSend={(text, context) => {
-              followAnswer.current = true;
-              void send(text, context);
-            }}
-            autoFocus={canAsk && entries.length > 0}
-            busy={working || !canAsk}
-          />
+      {!hidden ? (
+        <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-6 pb-5 pt-3">
+          {/* Keep the draft mounted through a sign-in change. */}
+          {unavailable === null ? null : (
+            <p role="status" className="text-xs text-muted-foreground">
+              {unavailable}
+            </p>
+          )}
+          <div hidden={unavailable !== null} inert={unavailable !== null}>
+            <OverviewComposer
+              key={environmentId}
+              environmentId={environmentId}
+              onSend={(text, context) => {
+                followAnswer.current = true;
+                void send(text, context);
+              }}
+              autoFocus={false}
+              busy={working || !canAsk}
+            />
+          </div>
         </div>
-      </div>
+      ) : null}
     </>
   );
 }

@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { removeRecentThreadShortcutsForEnvironment } from "../persistence/imperative";
 import { pendingSends } from "../state/pending-sends";
 import { clearThreadComposerErrorsForEnvironment } from "../state/thread-composer-error";
 import { clearThreadOutboxEnvironment } from "../state/thread-outbox-removal";
@@ -21,7 +22,7 @@ export const layer = Layer.succeed(
     clear: Effect.fn("Persistence.EnvironmentOwnedDataCleanup.clear")(function (environmentId) {
       // Each clear settles on its own: a failure must not interrupt a clear that is still running.
       const settle = (
-        operation: "outbox" | "pending-sends" | "drafts",
+        operation: "outbox" | "pending-sends" | "drafts" | "recent-shortcuts",
         clear: (environmentId: EnvironmentId) => Promise<void>,
       ) =>
         Effect.tryPromise({
@@ -41,6 +42,7 @@ export const layer = Layer.succeed(
           settle("outbox", clearThreadOutboxEnvironment),
           settle("pending-sends", (id) => pendingSends.clearEnvironment(id)),
           settle("drafts", clearComposerDraftsEnvironment),
+          settle("recent-shortcuts", removeRecentThreadShortcutsForEnvironment),
           Effect.sync(() => clearThreadComposerErrorsForEnvironment(environmentId)),
         ],
         { concurrency: "unbounded", discard: true },

@@ -73,7 +73,8 @@ export function OverviewActionCard({
   };
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/60 bg-card px-3 py-2.5">
+    // A flat row in the answer's hairline list: what it would do, then the one button that does it.
+    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
       {copy.detail ? <p className="min-w-0 flex-1 wrap-break-word text-sm">{copy.detail}</p> : null}
       <Button
         size="sm"

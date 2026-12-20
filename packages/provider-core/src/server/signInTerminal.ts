@@ -1,13 +1,28 @@
 import { ProviderSetupError, type ProviderInstanceId } from "@t3tools/contracts";
 import type * as PtyAdapter from "@t3tools/shared/PtyAdapter";
+import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Hex from "effect/encoding/Hex";
 import * as Queue from "effect/Queue";
 import * as NodeUtil from "node:util";
 
 import type { ProviderAuthFlowContext } from "./providerAuthFlow.ts";
 
 const MAX_TRANSCRIPT_LENGTH = 16_384;
+
+/** An exit code alone cannot prove the CLI replaced an existing login. */
+export const signInCredentialFingerprint = Effect.fnUntraced(function* (file: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const crypto = yield* Crypto.Crypto;
+  const info = yield* fs
+    .stat(file)
+    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
+  if (info === null || info.type !== "File" || info.size > 4 * 1024 * 1024) return null;
+  const contents = yield* fs.readFile(file);
+  return Hex.encode(yield* crypto.digest("SHA-256", contents));
+});
 
 /** Runs a scoped login PTY. Providers with their own prompt UI may defer showing the terminal. */
 export const runSignInTerminal = Effect.fnUntraced(function* (options: {

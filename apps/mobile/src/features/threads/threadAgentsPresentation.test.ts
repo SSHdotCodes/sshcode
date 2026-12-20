@@ -24,6 +24,19 @@ describe("resolveSubagentRowPresentation", () => {
     expect(resolveSubagentRowPresentation({ ...base, status }).statusLabel).toBe(label);
   });
 
+  it("marks only a live owner request and keeps disconnections and failures authoritative", () => {
+    const row = { ...base, status: "waiting" as const };
+    expect(resolveSubagentRowPresentation(row, "connected", true)).toMatchObject({
+      statusLabel: "Needs you",
+      tone: "needs-you",
+    });
+    expect(resolveSubagentRowPresentation(row, "connected").statusLabel).toBe("Waiting");
+    expect(resolveSubagentRowPresentation(row, "reconnecting", true).tone).toBe("stopped");
+    expect(
+      resolveSubagentRowPresentation({ ...row, status: "failed" }, "connected", true).tone,
+    ).toBe("failed");
+  });
+
   it("leads with progress while the agent is working", () => {
     const row = resolveSubagentRowPresentation({
       ...base,

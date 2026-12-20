@@ -71,18 +71,19 @@ const PROVIDER_ALIASES: Record<string, string> = { claude: "claudeagent" };
  */
 export function resolvePromptLinkModelSelection(
   providers: ReadonlyArray<
-    Pick<ServerProvider, "instanceId" | "driver" | "enabled" | "availability" | "status"> & {
-      readonly models: ReadonlyArray<
-        SelectableModelOption & { readonly isDefault?: boolean | undefined }
-      >;
-    }
+    Pick<ServerProvider, "instanceId" | "driver" | "enabled" | "availability" | "status"> &
+      Partial<Pick<ServerProvider, "auth" | "installed">> & {
+        readonly models: ReadonlyArray<
+          SelectableModelOption & { readonly isDefault?: boolean | undefined }
+        >;
+      }
   >,
   request: { readonly provider: string; readonly model: string | null },
 ): { readonly selection: ModelSelection; readonly exact: boolean } | null {
-  const driver = PROVIDER_ALIASES[request.provider] ?? request.provider;
+  const driver = PROVIDER_ALIASES[request.provider.toLowerCase()] ?? request.provider.toLowerCase();
   const usable = providers.filter(
     (provider) =>
-      provider.driver.toLowerCase() === driver &&
+      (provider.driver.toLowerCase() === driver || provider.instanceId.toLowerCase() === driver) &&
       provider.enabled &&
       provider.availability !== "unavailable",
   );

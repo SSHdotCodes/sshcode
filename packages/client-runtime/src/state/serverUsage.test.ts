@@ -1,10 +1,19 @@
 import {
+  AuthDiagnosticsReadScope,
+  AuthSettingsWriteScope,
+  AuthOrchestrationReadScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProviderInstanceId,
+  ThreadId,
   UsageDay,
   UsageReadError,
   USAGE_CONTRACT_VERSION,
   WS_METHODS,
+  type AuthSessionState,
+  type AuthEnvironmentScope,
+  type UsageContributors,
+  type UsageContributorsInput,
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerSettings,
@@ -22,6 +31,7 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { vi } from "vite-plus/test";
 
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -37,6 +47,27 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createServerEnvironmentAtoms } from "./server.ts";
 import { refreshUsage } from "./usage.ts";
+import { createPlanActivityAtom, planActivity } from "./usageContributors.ts";
+
+// Only the login is simulated. Exercise the real query and the RPC dispatch guard.
+vi.mock("./session.ts", () => ({
+  createEnvironmentSessionAtoms: () => ({ sessionStateAtom }),
+}));
+const sessionStateAtom = Atom.family((_id: EnvironmentId) =>
+  Atom.make<AsyncResult.AsyncResult<AuthSessionState, never>>(AsyncResult.initial()),
+);
+const grant = (...scopes: AuthEnvironmentScope[]) =>
+  AsyncResult.success<AuthSessionState>({
+    authenticated: true,
+    auth: {
+      policy: "remote-reachable",
+      bootstrapMethods: [],
+      sessionMethods: [],
+      sessionCookieName: "test",
+    },
+    scopes,
+    permissions: scopes,
+  });
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("usage-environment"),
@@ -54,7 +85,7 @@ const INPUT: UsageSummaryInput = {
 const CONFIG = {
   settings: DEFAULT_SERVER_SETTINGS,
   providers: [],
-  environment: { serverVersion: "0.0.1", capabilities: {} },
+  environment: { serverVersion: "0.0.1", capabilities: { usageContributors: true } },
 } as unknown as ServerConfig;
 
 const PRICING = { status: "unavailable" as const, source: "test", fetchedAt: null, knownModels: 0 };
@@ -86,7 +117,30 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
   let settings = DEFAULT_SERVER_SETTINGS;
   let requests = 0;
   const inputs: UsageSummaryInput[] = [];
+  const contributorInputs: UsageContributorsInput[] = [];
+  const keyReads = vi.fn(() => Effect.succeed([]));
   const client = {
+    [WS_METHODS.apiKeysManage]: keyReads,
+    [WS_METHODS.serverGetUsageContributors]: (input: UsageContributorsInput) => {
+      contributorInputs.push(input);
+      const readAt = "2026-09-04T12:00:00.000Z";
+      return Effect.succeed({
+        readAt,
+        totalTokens: 160,
+        cachedTokens: 80,
+        subagentTokens: 0,
+        incompleteTurns: 0,
+        chats: [
+          {
+            threadId: ThreadId.make("active"),
+            title: "Browser training",
+            tokens: 160,
+            subagent: false,
+            lastAt: readAt,
+          },
+        ],
+      } satisfies UsageContributors);
+    },
     [WS_METHODS.serverRefreshUsageRates]: () => Effect.succeed(PRICING),
     [WS_METHODS.subscribeServerConfig]: () =>
       Stream.concat(
@@ -207,12 +261,113 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
   return {
     registry,
     atoms,
+    contributorInputs,
+    keyReads,
     requests: () => requests,
     inputs: () => inputs,
     updateSettings,
     summary: (input = INPUT) => atoms.usageSummary({ environmentId: TARGET.environmentId, input }),
   };
 });
+
+it.effect("uses the destination session for the guarded Settings key list", () =>
+  Effect.gen(function* () {
+    for (const allow of [true, false]) {
+      const { registry, atoms, keyReads } = yield* makeHarness();
+      const environmentId = TARGET.environmentId;
+      registry.set(sessionStateAtom(EnvironmentId.make("another")), grant(AuthSettingsWriteScope));
+      registry.set(
+        sessionStateAtom(environmentId),
+        grant(allow ? AuthSettingsWriteScope : AuthOrchestrationReadScope),
+      );
+      const query = atoms.apiKeys({ environmentId, input: { action: "list" } });
+      const read = AtomRegistry.getResult(registry, query);
+      if (allow) {
+        expect(yield* read).toEqual([]);
+        expect(keyReads).toHaveBeenCalledWith({ action: "list" });
+      } else {
+        expect(yield* read.pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+        });
+        expect(keyReads).not.toHaveBeenCalled();
+      }
+    }
+  }),
+);
+const contributorInput = {
+  instanceIds: [ProviderInstanceId.make("codex_work")],
+  since: "2026-09-03T22:00:00.000Z",
+};
+
+it.effect(
+  "reads plan history through the connected session and hides it on loss of either grant",
+  () =>
+    Effect.gen(function* () {
+      const { registry, atoms, contributorInputs } = yield* makeHarness();
+      const environmentId = TARGET.environmentId;
+      const session = sessionStateAtom(environmentId);
+      const presentation = Atom.make({
+        entry: { target: TARGET },
+        connection: { phase: "connected" },
+        serverConfig: CONFIG,
+      } as EnvironmentPresentation | null);
+      const activity = createPlanActivityAtom(
+        atoms,
+        { presentationAtom: () => presentation },
+        { sessionStateAtom },
+      )(
+        JSON.stringify({
+          since: contributorInput.since,
+          sources: [{ environmentId, instanceIds: contributorInput.instanceIds }],
+        }),
+      );
+      registry.mount(activity);
+      expect(registry.get(activity).readings[0]?.result).toBe("loading");
+      registry.set(session, grant(AuthDiagnosticsReadScope, AuthOrchestrationReadScope));
+      const snapshot = yield* AtomRegistry.toStream(registry, activity).pipe(
+        Stream.filter((s) => s.readings[0]?.result !== "loading"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(contributorInputs).toEqual([contributorInput]);
+      expect(planActivity(snapshot, []).leaders[0]?.title).toBe("Browser training");
+      for (const scope of [AuthOrchestrationReadScope, AuthDiagnosticsReadScope]) {
+        registry.set(session, grant(scope));
+        expect(registry.get(activity).readings[0]?.result).toBe("unavailable");
+        expect(registry.get(activity).readings[0]?.issue).toBe("Requires chat and usage access");
+        expect(planActivity(registry.get(activity), []).leaders).toEqual([]);
+      }
+      expect(contributorInputs).toHaveLength(1);
+      registry.set(presentation, null);
+      expect(registry.get(activity).readings[0]?.issue).toBe("Disconnected");
+      expect(planActivity(registry.get(activity), []).leaders).toEqual([]);
+    }),
+);
+
+it.effect("rejects a direct plan query when the destination lacks either read grant", () =>
+  Effect.gen(function* () {
+    for (const scope of [AuthOrchestrationReadScope, AuthDiagnosticsReadScope]) {
+      const { registry, atoms, contributorInputs } = yield* makeHarness();
+      const environmentId = TARGET.environmentId;
+      registry.set(
+        sessionStateAtom(EnvironmentId.make("another")),
+        grant(AuthDiagnosticsReadScope, AuthOrchestrationReadScope),
+      );
+      registry.set(sessionStateAtom(environmentId), grant(scope));
+      const query = atoms.usageContributors({ environmentId, input: contributorInput });
+      const failure = yield* AtomRegistry.getResult(registry, query).pipe(Effect.flip);
+      expect(failure).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        message: expect.stringContaining(
+          scope === AuthDiagnosticsReadScope
+            ? AuthOrchestrationReadScope
+            : AuthDiagnosticsReadScope,
+        ),
+      });
+      expect(contributorInputs).toHaveLength(0);
+    }
+  }),
+);
 
 function settledSummary<E>(
   registry: AtomRegistry.AtomRegistry,

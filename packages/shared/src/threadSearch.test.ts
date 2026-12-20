@@ -102,3 +102,10 @@ it("brings a match that sits deep in a snippet into view for a one-line row", ()
     `…${"😀".repeat(9)}needle`,
   );
 });
+
+it("keeps original UTF-16 offsets across repeated and alternating queries", () => {
+  expect(findThreadSearchOccurrences("😀 Aς AΣ", "aσ")).toEqual([3, 6]);
+  expect(findThreadSearchOccurrences("AΣ", "aσ")).toEqual([0]);
+  expect(findThreadSearchOccurrences("AΣ", "Σ")).toEqual([1]);
+  expect(findThreadSearchOccurrences("İ Aς", "aσ")).toEqual([2]);
+});

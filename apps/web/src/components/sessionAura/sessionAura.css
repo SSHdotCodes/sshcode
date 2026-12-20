@@ -7,7 +7,7 @@
  * or in the background.
  *
  * --aura is the chat's color (its picture's, a pick, or its box hue); --aura-2 and --aura-3
- * turn its hue by the chat's own --aura-shift, so two chats of one color still differ.
+ * add depth. Accent details leave the main wash at its original hue.
  * --aura-cycle scales every duration: each chat has its own tempo, and working is faster.
  * --lx/--ly place the chat's light source.
  */
@@ -15,10 +15,13 @@
 [data-session-aura] {
   /* The chat's color, quieted: same hue, restrained strength, so rows stay dark and serious. */
   --aura: oklch(from var(--aura-src) 0.74 min(c, 0.11) h);
+  --aura-wash: oklch(from var(--aura-src) clamp(0.55, l, 0.74) min(c, 0.17) h);
   --aura-cycle: var(--aura-tempo, 1);
-  --aura-strength: 0.36;
-  --aura-2: oklch(from var(--aura) l c calc(h + var(--aura-shift, 40)));
-  --aura-3: oklch(from var(--aura) calc(l + 0.04) c calc(h - var(--aura-shift, 40) * 0.6));
+  --aura-strength: 0.46;
+  --aura-2: oklch(
+    from var(--aura-accent, var(--aura)) calc(0.74 - var(--aura-shade, 0.05)) min(c, 0.11) h
+  );
+  --aura-3: oklch(from var(--aura) calc(l + var(--aura-shade, 0.05) * 0.6) c h);
   --aura-core: color-mix(in oklch, var(--aura) 55%, white);
   --aura-hot: color-mix(in oklch, var(--aura) 20%, white);
   --aura-blend: plus-lighter;
@@ -32,7 +35,7 @@
   border-radius: inherit;
   pointer-events: none;
   contain: strict;
-  opacity: var(--aura-strength);
+  opacity: calc(var(--aura-strength) * var(--aura-level, 1));
   /* Only the right of the row carries the effect, and mostly its lower half: the title side
      stays clean and the status at the top right stays easy to read. */
   mask-image:
@@ -151,10 +154,23 @@ html:not(.dark) [data-chat-look-preview] {
       transparent 70%
     ),
     radial-gradient(
-      120% 170% at 100% 100%,
-      color-mix(in oklch, var(--aura-2) 10%, transparent),
-      transparent 70%
+      84% 165% at 100% 100%,
+      color-mix(in srgb, var(--aura-wash) 58%, transparent),
+      color-mix(in srgb, var(--aura-wash) 23%, transparent) 51%,
+      transparent 96%
     );
+}
+
+/* Keep the accent visible inside the narrow row. */
+[data-session-aura][data-detailed] > [data-aura~="tint"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    46% 87% at 65% 57%,
+    color-mix(in srgb, var(--aura-2) 30%, transparent),
+    transparent 79%
+  );
 }
 
 /* The chat's light source: a soft bloom that breathes. */
@@ -527,7 +543,7 @@ html:not(.dark) [data-aura~="emblem"] {
     color-mix(in oklch, var(--aura-2) 34%, transparent) 6px,
     transparent 8px 13px,
     color-mix(in oklch, var(--aura-core) 26%, transparent) 14px,
-    transparent 15px 21px
+    transparent 15px calc(21px * var(--aura-spacing, 1))
   );
   mask-image: radial-gradient(42% 75% at var(--lx) 38%, #000, transparent 100%);
   mix-blend-mode: var(--aura-blend);
@@ -787,7 +803,7 @@ html:not(.dark) [data-aura~="emblem"] {
   --t: 1.7s;
   --rx: -6.2px;
   --ry: 28px;
-  mask-size: 32px 28px;
+  mask-size: calc(32px * var(--aura-spacing, 1)) 28px;
   opacity: 0.45;
 }
 
@@ -795,7 +811,7 @@ html:not(.dark) [data-aura~="emblem"] {
   --t: 1.05s;
   --rx: -8.9px;
   --ry: 40px;
-  mask-size: 46px 40px;
+  mask-size: calc(46px * var(--aura-spacing, 1)) 40px;
   opacity: 0.9;
 }
 
@@ -1022,7 +1038,7 @@ html:not(.dark) [data-aura~="glyphs-alt"] {
     transparent 0 18px,
     color-mix(in oklch, var(--aura-hot) 34%, transparent) 21px,
     color-mix(in oklch, var(--aura-2) 30%, transparent) 24px,
-    transparent 28px 46px
+    transparent 28px calc(46px * var(--aura-spacing, 1))
   );
   mask-image: radial-gradient(50% 80% at var(--lx) 50%, #000, transparent);
   mix-blend-mode: var(--aura-blend);
@@ -1095,7 +1111,7 @@ html:not(.dark) [data-aura~="glyphs-alt"] {
     repeating-linear-gradient(
       90deg,
       color-mix(in oklch, var(--aura) 42%, transparent) 0 1px,
-      transparent 1px 20px
+      transparent 1px calc(20px * var(--aura-spacing, 1))
     ),
     repeating-linear-gradient(
       0deg,
@@ -1170,6 +1186,20 @@ html:not(.dark) [data-session-avatar] {
 
 [data-chat-header-aura] [data-aura~="rim"] {
   display: none;
+}
+
+/* The chat can keep its color while idle. Only a working chat moves. */
+:is([data-sidebar-thread-row], [data-chat-header-aura])
+  [data-session-aura]:not([data-tone="working"])
+  [data-aura~="live"] {
+  animation: none;
+}
+
+:is([data-sidebar-thread-row], [data-chat-header-aura])
+  [data-session-aura]:not([data-tone="working"])
+  [data-aura~="live"]
+  * {
+  animation-play-state: paused;
 }
 
 /* ---- Hidden, background, or scrolled-off-screen: everything holds still ----------------- */

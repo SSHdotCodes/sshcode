@@ -424,6 +424,46 @@ describe("AgentCard (iPhone React Native)", () => {
     );
   });
 
+  it("unlocks a card whose reply failed to send, and keeps it locked once one sends", async () => {
+    const card = makeCard({
+      title: "Release",
+      actions: [{ label: "Ship", reply: "Ship it now.", style: "primary" }],
+    });
+    mocks.enqueue.mockRejectedValueOnce(new Error("offline"));
+    act(() => {
+      root.render(
+        <AgentCard
+          itemId="item-m3"
+          card={card}
+          lockedState={{ locked: false }}
+          environmentId={envId}
+          threadId={threadId}
+          conversationThreadId={threadId}
+          workspaceRoot="/repo"
+          themeAppearance="dark"
+          messageRunActive={false}
+          canOperateMessage={true}
+          onPressPreview={vi.fn()}
+        />,
+      );
+    });
+    const shipButton = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Ship"),
+    )!;
+
+    await act(async () => {
+      shipButton.click();
+    });
+    expect(mocks.enqueue).toHaveBeenCalledTimes(1);
+    expect(shipButton.disabled).toBe(false);
+
+    await act(async () => {
+      shipButton.click();
+    });
+    expect(mocks.enqueue).toHaveBeenCalledTimes(2);
+    expect(shipButton.disabled).toBe(true);
+  });
+
   it("submits tuned inputs via auto mode when idle and renders streaming skeleton", async () => {
     const card = makeCard({
       title: "Configure run",

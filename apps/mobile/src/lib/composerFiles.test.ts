@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { audioInputLabel } from "@t3tools/shared/audioInput";
 import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
@@ -707,6 +708,25 @@ describe("composer file attachments", () => {
       expect(mocks.exportVideo).toHaveBeenCalledExactlyOnceWith(documentUri, "hevc1080");
       expect(mocks.delete.mock.calls).toEqual([[hevcUri]]);
     });
+  });
+
+  it.each([
+    ["memo.M4A", "audio/x-m4a"],
+    ["voice.wav", "application/octet-stream"],
+    ["music.mp3", "audio/mpeg"],
+    ["recording.webm", "audio/webm"],
+  ])("keeps %s intact for a listening model", async (name, mimeType) => {
+    mocks.pickFile.mockResolvedValue({
+      canceled: false,
+      assets: [{ uri: "file:///downloads/" + name, name, mimeType, size: 42 }],
+    });
+    const result = await pickComposerFiles({ existingCount: 0 });
+    expect(result.error).toBeNull();
+    expect(result.files[0]).toMatchObject({ name, mimeType, sizeBytes: 42, type: "file" });
+    expect(audioInputLabel(result.files, true)).toBe("Audio input");
+    expect(audioInputLabel(result.files, undefined)).toBeNull();
+    expect(mocks.exportVideo).not.toHaveBeenCalled();
+    expect(mocks.readBase64).not.toHaveBeenCalled();
   });
 
   it("copies picked files into app-owned storage without loading their contents", async () => {

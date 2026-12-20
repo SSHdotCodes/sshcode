@@ -179,19 +179,21 @@ describe("useThreadSettingsCatalogItems", () => {
     };
     act(() => root.render(<Probe session={session} />));
     expect(latestItems.find((item) => item.kind === "provider")).toMatchObject({
-      provider: { label: "StepFun", driver: "stepCode", modelCount: 6 },
+      provider: { label: "StepFun", driver: "stepCode", modelCount: 5 },
     });
     const rows = latestItems.filter((item) => item.kind === "model");
-    expect(rows.map(({ option }) => option.label)).toEqual(
+    expect(rows.map(({ option }) => [option.label, !!option.isPreview])).toEqual(
       expect.arrayContaining([
-        "Step Code default",
-        "Step 5",
-        "Step 5 Preview",
-        "Step 3.7 Flash",
-        "Step 3.5 Flash",
-        "Step 3.5 Flash 2603",
+        ["Step Code default", false],
+        ["Step 5", false],
+        ["Step 5", true],
+        ["Step 3.7 Flash", false],
+        ["Step 3.5 Flash", false],
       ]),
     );
+    expect(
+      rows.find(({ option }) => option.label === "Step 3.5 Flash")?.option.selection.model,
+    ).toBe("step/step-3.5-flash");
     const selection = { instanceId: step.instanceId, model: "step/step-5" };
     const step5Row = rows.find(({ option }) => option.label === "Step 5");
     expect(step5Row?.option.selection).toEqual(selection);
@@ -352,7 +354,7 @@ describe("useThreadSettingsCatalogItems", () => {
           name: "Claude Opus 5.5",
           isCustom: false,
           isDefault: true,
-          capabilities: null,
+          capabilities: { compaction: { kind: "window", tokens: 512000 } },
         },
         { slug: "claude-fable-5-2", name: "Claude Fable 5.2", isCustom: false, capabilities: null },
       ],
@@ -384,6 +386,14 @@ describe("useThreadSettingsCatalogItems", () => {
       ...claudeMax1,
       instanceId: ProviderInstanceId.make("claudeAgent_work"),
       displayName: "Max 2",
+      models: claudeMax1.models.map((row) =>
+        row.slug === "claude-opus-5-5"
+          ? {
+              ...row,
+              capabilities: { compaction: { kind: "window" as const, tokens: 350000 } },
+            }
+          : row,
+      ),
       usageLimits: {
         checkedAt: "2026-12-03T22:40:34.335Z",
         windows: [
@@ -418,7 +428,12 @@ describe("useThreadSettingsCatalogItems", () => {
       auth: { status: "authenticated", label: "ChatGPT Pro 10x Subscription" },
       checkedAt: "2026-12-03T22:40:33.598Z",
       models: [
-        { slug: "gpt-6.2-astra", name: "GPT-6.2-Astra", isCustom: false, capabilities: null },
+        {
+          slug: "gpt-6.2-astra",
+          name: "GPT-6.2-Astra",
+          isCustom: false,
+          capabilities: { contextWindow: 272000, compaction: { kind: "estimate", tokens: 244800 } },
+        },
         { slug: "gpt-6.2-sol", name: "GPT-6.2-Sol", isCustom: false, capabilities: null },
       ],
       slashCommands: [],
@@ -441,6 +456,17 @@ describe("useThreadSettingsCatalogItems", () => {
       ...codexPro10,
       instanceId: ProviderInstanceId.make("codex_work"),
       displayName: "Work",
+      models: codexPro10.models.map((row) =>
+        row.slug === "gpt-6.2-astra"
+          ? {
+              ...row,
+              capabilities: {
+                contextWindow: 272000,
+                compaction: { kind: "estimate" as const, tokens: 450000 },
+              },
+            }
+          : row,
+      ),
       auth: { status: "authenticated", label: "ChatGPT Pro 20x Subscription" },
       usageLimits: {
         checkedAt: "2026-12-03T22:40:33.594Z",
@@ -474,7 +500,7 @@ describe("useThreadSettingsCatalogItems", () => {
           name: "Gemini 4 Neon",
           isCustom: false,
           isDefault: true,
-          capabilities: null,
+          capabilities: { contextWindow: 1000000 },
         },
         { slug: "claude-opus-5-5", name: "Claude Opus 5.5", isCustom: false, capabilities: null },
       ],

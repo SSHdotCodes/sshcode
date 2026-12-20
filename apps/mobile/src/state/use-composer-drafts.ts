@@ -1,7 +1,9 @@
+import { draftPickerChoice } from "@t3tools/shared/harnessDefaults";
 import { useAtomValue } from "@effect/atom-react";
 import {
   EnvironmentId as EnvironmentIdSchema,
   ModelSelection as ModelSelectionSchema,
+  ModelPickerChoice,
   ComposerContextId,
   ComposerContextRecord,
   COMPOSER_CONTEXT_MAX_RECORDS,
@@ -30,6 +32,7 @@ import { isQueuedEditDraftKey } from "./queued-edit-draft-key";
 import {
   collectComposerContextReferences,
   formatComposerContextReference,
+  removeComposerContextReferences,
   sanitizeComposerContextLabel,
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
@@ -45,6 +48,10 @@ import {
   retainComposerAttachmentFileForPreview,
 } from "../lib/composerAttachmentPreviewRetention";
 import type { DraftComposerAttachment, FileBackedComposerAttachment } from "../lib/composerImages";
+import {
+  withComposerUploadReference,
+  withoutComposerUploadReference,
+} from "../lib/composerUploadReference";
 import { SerializedAsyncQueue } from "../lib/serialized-async-queue";
 import {
   acknowledgedThreadMessagesAtom,
@@ -273,9 +280,7 @@ export function createComposerDraftContextHistory(environmentId?: EnvironmentId)
         const saved = files.get(record.attachmentId)?.attachment;
         liveIds.add(record.attachmentId);
         // Removing the file can release its old pending upload. Undo reuploads the retained bytes.
-        return saved
-          ? [{ ...saved, uploadedAttachmentId: undefined, uploadEnvironmentId: undefined }]
-          : [];
+        return saved ? [withoutComposerUploadReference(saved)] : [];
       });
       return { context, attachments };
     },
@@ -385,6 +390,7 @@ export interface ComposerDraft {
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly importedShareIds?: ReadonlyArray<string>;
   readonly modelSelection?: ModelSelection;
+  readonly modelPick?: ModelPickerChoice;
   /**
    * The user picked `modelSelection`'s account by name (Runs in, the Usage card): a new
    * chat then stays on it instead of following the account with the most to spare.
@@ -427,6 +433,7 @@ export interface ComposerDraftWorkspaceSelection {
 export type ComposerDraftSettingsUpdate = Pick<
   ComposerDraft,
   | "modelSelection"
+  | "modelPick"
   | "modelAccountPinned"
   | "runtimeMode"
   | "interactionMode"
@@ -462,6 +469,7 @@ const ComposerDraftSchema = Schema.Struct({
   attachments: Schema.Array(DraftComposerAttachmentSchema),
   importedShareIds: Schema.optional(Schema.Array(Schema.String)),
   modelSelection: Schema.optional(ModelSelectionSchema),
+  modelPick: Schema.optional(ModelPickerChoice),
   modelAccountPinned: Schema.optional(Schema.Boolean),
   runtimeMode: Schema.optional(RuntimeModeSchema),
   interactionMode: Schema.optional(ProviderInteractionModeSchema),
@@ -747,7 +755,7 @@ export function decodePersistedComposerState(value: unknown): {
               draft.runtimeMode === undefined &&
               draft.interactionMode === undefined &&
               draft.workspaceSelection === undefined
-              ? { ...draft, modelSelection: undefined }
+              ? { ...draft, modelSelection: undefined, modelPick: undefined }
               : draft,
             now,
           ),
@@ -1651,6 +1659,7 @@ export function replaceComposerDraftAttachments(
 ): void {
   const previousAttachments = getComposerDraftSnapshot(draftKey).attachments;
   const retainedIds = new Set(attachments.map((attachment) => attachment.id));
+  let updatedSelection: { readonly text: string; readonly cursor: number } | null = null;
   updateComposerDrafts((current) => {
     const existing = normalizeDraft(current[draftKey]);
     // An attachment that is no longer here must take its chip and context record with it, or
@@ -1660,9 +1669,8 @@ export function replaceComposerDraftAttachments(
         .filter((record) => "attachmentId" in record && !retainedIds.has(record.attachmentId))
         .map((record) => record.contextId),
     );
-    const text = replaceComposerContextReferences(existing.text, (ref) =>
-      droppedContextIds.has(ref.contextId) ? "" : ref.source,
-    );
+    const { text, cursor } = removeComposerContextReferences(existing.text, droppedContextIds);
+    if (text !== existing.text) updatedSelection = { text, cursor };
     const draft = {
       ...existing,
       text,
@@ -1671,6 +1679,10 @@ export function replaceComposerDraftAttachments(
     };
     return withComposerDraft(current, draftKey, draft);
   });
+  if (updatedSelection !== null) {
+    const { text, cursor } = updatedSelection;
+    rememberComposerDraftSelection(draftKey, text, { start: cursor, end: cursor });
+  }
   scheduleUnusedComposerAttachmentCleanup(
     previousAttachments.filter((attachment) => !retainedIds.has(attachment.id)),
   );
@@ -1678,6 +1690,7 @@ export function replaceComposerDraftAttachments(
 
 export function removeComposerDraftAttachment(draftKey: string, imageId: string): void {
   const previousAttachments = getComposerDraftSnapshot(draftKey).attachments;
+  let updatedSelection: { readonly text: string; readonly cursor: number } | null = null;
   updateComposerDrafts((current) => {
     const existing = normalizeDraft(current[draftKey]);
     const removedIds = new Set(
@@ -1685,9 +1698,8 @@ export function removeComposerDraftAttachment(draftKey: string, imageId: string)
         .filter((record) => "attachmentId" in record && record.attachmentId === imageId)
         .map((record) => record.contextId),
     );
-    const text = replaceComposerContextReferences(existing.text, (ref) =>
-      removedIds.has(ref.contextId) ? "" : ref.source,
-    );
+    const { text, cursor } = removeComposerContextReferences(existing.text, removedIds);
+    if (text !== existing.text) updatedSelection = { text, cursor };
     const draft = {
       ...existing,
       text,
@@ -1696,6 +1708,10 @@ export function removeComposerDraftAttachment(draftKey: string, imageId: string)
     };
     return withComposerDraft(current, draftKey, draft);
   });
+  if (updatedSelection !== null) {
+    const { text, cursor } = updatedSelection;
+    rememberComposerDraftSelection(draftKey, text, { start: cursor, end: cursor });
+  }
   scheduleUnusedComposerAttachmentCleanup(
     previousAttachments.filter((attachment) => attachment.id === imageId),
   );
@@ -1711,23 +1727,14 @@ export function setComposerDraftAttachmentUpload(
     const draft = current[draftKey];
     previous = draft?.attachments.find((candidate) => candidate.id === attachment.id);
     if (!draft || !previous) return current;
-    if (
-      previous.uploadedAttachmentId === attachment.uploadedAttachmentId &&
-      previous.uploadEnvironmentId === attachment.uploadEnvironmentId
-    )
-      return current;
+    const updated = withComposerUploadReference(previous, attachment);
+    if (updated === previous) return current;
     return {
       ...current,
       [draftKey]: {
         ...draft,
         attachments: draft.attachments.map((candidate) =>
-          candidate.id === attachment.id
-            ? {
-                ...candidate,
-                uploadedAttachmentId: attachment.uploadedAttachmentId,
-                uploadEnvironmentId: attachment.uploadEnvironmentId,
-              }
-            : candidate,
+          candidate.id === attachment.id ? updated : candidate,
         ),
       },
     };
@@ -1741,9 +1748,16 @@ export function updateComposerDraftSettings(
   settings: Partial<ComposerDraftSettingsUpdate>,
 ): void {
   updateComposerDrafts((current) => {
+    const previous = normalizeDraft(current[draftKey]);
     const draft = {
-      ...normalizeDraft(current[draftKey]),
+      ...previous,
       ...settings,
+      ...(settings.modelPick
+        ? { modelPick: draftPickerChoice(previous.modelPick, settings.modelPick) }
+        : "modelSelection" in settings &&
+            previous.modelPick?.model !== settings.modelSelection?.model
+          ? { modelPick: undefined }
+          : {}),
     };
     return withComposerDraft(current, draftKey, draft);
   });
@@ -1796,7 +1810,8 @@ export function clearComposerDraftContentState(
     importedShareIds: _importedShareIds,
     context: _context,
     modelSelection,
-    // An account picked by name is for the chat it was picked for.
+    // The picker action and the named account both belong to this chat.
+    modelPick: _modelPick,
     modelAccountPinned: _modelAccountPinned,
     workspaceSelection,
     project: _project,
@@ -1834,13 +1849,6 @@ export function restoreComposerDraftSnapshotState(
     next[draftKey] = snapshot;
   }
   return next;
-}
-
-function stripAttachmentUploadReference(
-  attachment: DraftComposerAttachment,
-): DraftComposerAttachment {
-  const { uploadedAttachmentId: _id, uploadEnvironmentId: _environmentId, ...rest } = attachment;
-  return rest;
 }
 
 function mergeComposerDraftText(existing: string, incoming: string): string {
@@ -1986,6 +1994,7 @@ export function sameComposerDraftState(a: ComposerDraft, b: ComposerDraft): bool
     a.context === b.context &&
     a.importedShareIds === b.importedShareIds &&
     a.modelSelection === b.modelSelection &&
+    a.modelPick === b.modelPick &&
     a.modelAccountPinned === b.modelAccountPinned &&
     a.runtimeMode === b.runtimeMode &&
     a.interactionMode === b.interactionMode &&
@@ -2022,7 +2031,12 @@ export function undoComposerDraftMergeState(
   // A setting still holding the merge's value is the merge's doing: restore
   // the snapshot's. One the user changed since the merge stays theirs.
   const undoSetting = <
-    K extends "modelSelection" | "runtimeMode" | "interactionMode" | "workspaceSelection",
+    K extends
+      | "modelSelection"
+      | "modelPick"
+      | "runtimeMode"
+      | "interactionMode"
+      | "workspaceSelection",
   >(
     key: K,
   ): ComposerDraft[K] => (existing[key] === merged[key] ? snapshot[key] : existing[key]);
@@ -2050,6 +2064,7 @@ export function undoComposerDraftMergeState(
       (attachment) => !insertedAttachmentIds.has(attachment.id),
     ),
     modelSelection: undoSetting("modelSelection"),
+    modelPick: undoSetting("modelPick"),
     runtimeMode: undoSetting("runtimeMode"),
     interactionMode: undoSetting("interactionMode"),
     workspaceSelection: undoSetting("workspaceSelection"),
@@ -2195,7 +2210,7 @@ export function retargetNewTaskDraft(
     const attachments = retained.attachments.map((attachment) =>
       attachment.uploadEnvironmentId !== undefined &&
       attachment.uploadEnvironmentId !== project.environmentId
-        ? stripAttachmentUploadReference(attachment)
+        ? withoutComposerUploadReference(attachment)
         : attachment,
     );
     return {

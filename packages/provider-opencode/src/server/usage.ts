@@ -5,6 +5,8 @@
  * @module provider-opencode/server/usage
  */
 
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.stat follows links and rounds file times to milliseconds. This check needs lstat and nanoseconds.
+import * as NodeFSP from "node:fs/promises";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   totalTokens,
@@ -93,6 +95,50 @@ export interface OpenCodeUsageReadResult {
 const isNotFound = (cause: PlatformError.PlatformError) => cause.reason._tag === "NotFound";
 const MESSAGE_PAGE_SIZE = 64;
 
+// A chat reads all history. The Usage tab usually asks for a narrower window.
+// Cache only the parsed fields, before cross-database and legacy deduplication:
+// the first copy of an ID can disappear or fall outside the next window.
+interface DatabaseSnapshot {
+  readonly stamp: string;
+  readonly sinceMs: number;
+  readonly rows: ReadonlyArray<{ readonly created: number; readonly record: UsageRecord }>;
+}
+const snapshots = new Map<string, DatabaseSnapshot>();
+const MAX_SNAPSHOT_ROWS = 50_000;
+
+function rememberSnapshot(file: string, snapshot: DatabaseSnapshot) {
+  snapshots.delete(file);
+  snapshots.set(file, snapshot);
+  let rows = 0;
+  for (const entry of snapshots.values()) rows += entry.rows.length;
+  for (const [key, entry] of snapshots) {
+    if (snapshots.size <= 12 && rows <= MAX_SNAPSHOT_ROWS) break;
+    snapshots.delete(key);
+    rows -= entry.rows.length;
+  }
+}
+
+// A WAL commit can leave the main file untouched. Include inode identity and
+// nanosecond change times for replacements and same-size writes. Uncertain
+// state or a rollback journal always goes through SQLite.
+async function databaseStamp(file: string): Promise<string | undefined> {
+  const part = async (path: string) => {
+    try {
+      const stat = await NodeFSP.lstat(path, { bigint: true });
+      if (!stat.isFile()) return undefined;
+      return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+    } catch (error) {
+      return error instanceof Error && "code" in error && error.code === "ENOENT" ? "" : undefined;
+    }
+  };
+  const [main, wal, journal] = await Promise.all([
+    part(file),
+    part(file + "-wal"),
+    part(file + "-journal"),
+  ]);
+  return main && wal !== undefined && journal === "" ? main + "/" + wal : undefined;
+}
+
 /** Whether the path is itself a symlink, without following it. */
 const isSymbolicLink = Effect.fnUntraced(function* (path: string) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -167,6 +213,15 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
     found = true;
     const file = { path: path.join(root, name), records: [] as UsageRecord[] };
     files.push(file);
+    const stamp = yield* Effect.promise(() => databaseStamp(file.path));
+    const cached = snapshots.get(file.path);
+    if (cached && cached.stamp === stamp && cached.sinceMs <= sinceMs) {
+      for (const row of cached.rows) {
+        if (row.created >= sinceMs) append(file.records, row.record);
+      }
+      continue;
+    }
+    let parsed: Array<DatabaseSnapshot["rows"][number]> | undefined = stamp ? [] : undefined;
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       // A busy live provider should fail this source promptly rather than
@@ -177,7 +232,10 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
           "SELECT name FROM sqlite_master WHERE type = 'table'",
         )).map((row) => row.name),
       );
-      if (!tables.has("message") && !tables.has("session_message")) error = true;
+      if (!tables.has("message") && !tables.has("session_message")) {
+        error = true;
+        parsed = undefined;
+      }
       for (const table of ["message", "session_message"] as const) {
         if (!tables.has(table)) continue;
         const columns = new Set(
@@ -239,14 +297,25 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
             .pipe(Effect.withTracerEnabled(false));
           after = rows.at(-1)?.cursor ?? lastRowId;
           for (const row of rows.slice(0, -1)) {
-            append(
-              file.records,
-              parseOpenCodeMessage(text(row.data), {
-                id: text(row.id),
-                sessionId: text(row.session_id),
-                ...(typeof row.created === "number" ? { timestampMs: row.created } : {}),
-              }),
-            );
+            const record = parseOpenCodeMessage(text(row.data), {
+              id: text(row.id),
+              sessionId: text(row.session_id),
+              ...(typeof row.created === "number" ? { timestampMs: row.created } : {}),
+            });
+            if (!record) continue;
+            append(file.records, record);
+            if (!parsed) continue;
+            if (
+              parsed.length >= MAX_SNAPSHOT_ROWS ||
+              (timestamp !== "NULL" && typeof row.created !== "number")
+            ) {
+              parsed = undefined;
+            } else {
+              parsed.push({
+                created: typeof row.created === "number" ? row.created : record.timestampMs,
+                record,
+              });
+            }
           }
           if (inline) yield* Effect.yieldNow;
         }
@@ -260,10 +329,14 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
       Effect.catchTags({
         SqlError: () => {
           error = true;
+          parsed = undefined;
           return Effect.void;
         },
       }),
     );
+    if (parsed && stamp && stamp === (yield* Effect.promise(() => databaseStamp(file.path)))) {
+      rememberSnapshot(file.path, { stamp, sinceMs, rows: parsed });
+    }
   }
 
   // Do not follow symlinks, including cycles. Database records win over their

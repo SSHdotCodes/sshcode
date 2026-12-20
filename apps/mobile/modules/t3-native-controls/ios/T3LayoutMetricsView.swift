@@ -94,3 +94,77 @@ final class T3LayoutMetricsView: ExpoView {
     onMetricsChange(metrics)
   }
 }
+
+/// The Duo's clock and Live Activities can move the native buttons without
+/// changing safeAreaInsets. Ask the buttons for their public popover anchors.
+/// This observer only lives alongside the usage strip. It never requests frames.
+final class T3VerticalBarView: ExpoView {
+  let onBarChange = EventDispatcher()
+  private var updates: UIUpdateLink?
+  private var previous: (kind: String, bottom: Int)?
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    isUserInteractionEnabled = false
+    updates?.isEnabled = false
+    updates = nil
+    previous = nil
+    guard window != nil else { return }
+    #if canImport(UIKit, _version: 9127.0.85)
+    if #available(iOS 27.1, *) {
+      let link = UIUpdateLink(view: self)
+      link.addAction(to: .afterCATransactionCommit) { [weak self] _, _ in
+        self?.readButtons()
+      }
+      link.isEnabled = true
+      updates = link
+    }
+    #endif
+  }
+
+  #if canImport(UIKit, _version: 9127.0.85)
+  @available(iOS 27.1, *)
+  private func readButtons() {
+    guard let root = window?.rootViewController, !bounds.isEmpty else { return }
+    let leading = traitCollection.verticalBarEdge == .leading
+    let left = leading != (effectiveUserInterfaceLayoutDirection == .rightToLeft)
+    let edgeX = left ? bounds.minX : bounds.maxX
+    var bottom = 0
+    var kind = ""
+    func visit(_ controller: UIViewController) {
+      guard controller.viewIfLoaded?.window === window else { return }
+      if let tabs = controller as? UITabBarController {
+        if let selected = tabs.selectedViewController { visit(selected) }
+        return
+      }
+      if let stack = controller as? UINavigationController {
+        if let item = stack.navigationBar.topItem {
+          for button in item.rightBarButtonItems ?? [] {
+            let screen: String
+            switch button.identifier {
+            case "workspace-compose", "workspace-recent", "workspace-settings": screen = "list"
+            case "thread-right-side-chat": screen = "chat"
+            default: continue
+            }
+            guard let rect = button.frame(in: self), !rect.isEmpty, rect.intersects(bounds),
+                  abs(rect.midX - edgeX) < 82, rect.midY > 100 else { continue }
+            // Some symbols have an anchor smaller than the surrounding glass.
+            let edge = Int(ceil(max(rect.maxY, rect.midY + 24)))
+            if edge > bottom {
+              bottom = edge
+              kind = screen
+            }
+          }
+        }
+        if let top = stack.topViewController { visit(top) }
+        return
+      }
+      for child in controller.children { visit(child) }
+    }
+    visit(root)
+    guard previous?.kind != kind || previous?.bottom != bottom else { return }
+    previous = (kind, bottom)
+    onBarChange(["kind": kind, "bottom": bottom])
+  }
+  #endif
+}

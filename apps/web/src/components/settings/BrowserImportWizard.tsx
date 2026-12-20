@@ -533,6 +533,7 @@ function DoneStep({
   imported,
   skipped,
   skippedDomains,
+  googleSignInSkipped,
   targetName,
   destinationEnvironmentName,
   onClose,
@@ -540,6 +541,7 @@ function DoneStep({
   readonly imported: number;
   readonly skipped: number;
   readonly skippedDomains: ReadonlyArray<string>;
+  readonly googleSignInSkipped?: boolean;
   readonly targetName: string;
   readonly destinationEnvironmentName: string;
   readonly onClose: () => void;
@@ -562,6 +564,15 @@ function DoneStep({
               : `There were no cookies to import for ${destinationEnvironmentName}.`}
         </DialogDescription>
       </DialogHeader>
+      {googleSignInSkipped ? (
+        <DialogPanel>
+          <p className="text-sm font-medium">Google: sign in here once</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Google accounts stay in each browser. Use “Add another account” for each additional
+            sign-in on paired computers.
+          </p>
+        </DialogPanel>
+      ) : null}
       {skippedDomains.length > 0 ? (
         <DialogPanel>
           <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">

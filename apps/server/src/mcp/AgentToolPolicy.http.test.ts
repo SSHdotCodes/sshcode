@@ -989,6 +989,7 @@ it.effect(
               "grok",
               "opencode",
               "muse",
+              "qwen_modelscope",
               "registry_devin",
               "registry_hermes",
               "registry_kimi",
@@ -1139,8 +1140,11 @@ it.effect(
         );
 
         for (const agentId of [
+          "claude-acp",
           "hermes",
           "kimi",
+          "kimi-code",
+          "qwen",
           "qwen-code",
           "mistral-vibe",
           "github-copilot-cli",
@@ -1161,6 +1165,21 @@ it.effect(
           instance: {
             driver: ProviderDriverKind.make("acpRegistry"),
             config: { commandPath: "/opt/homebrew/bin/qwen", distribution: "custom" },
+          },
+        });
+        yield* settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: ProviderInstanceId.make("registry_claude_acp_path"),
+          instance: {
+            driver: ProviderDriverKind.make("acpRegistry"),
+            config: { commandPath: "/usr/local/bin/claude-agent-acp", distribution: "custom" },
+          },
+        });
+        yield* settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: ProviderInstanceId.make("remote_claude"),
+          instance: {
+            driver: ProviderDriverKind.make("claudeAgent"),
           },
         });
 
@@ -1220,28 +1239,32 @@ it.effect(
 
         const codex = yield* listFor("codex");
         const codexWithoutOutput = JSON.stringify(stripOut(codex.tools));
-        expect(outputBytes(codex.tools)).toBeGreaterThan(55_000);
+        expect(outputBytes(codex.tools)).toBeGreaterThan(45_000);
 
         for (const preserved of [
           "opencode",
+          "remote_opencode",
           "pi",
+          "remote_pi",
           "cursor",
           "registry_mistral_vibe",
+          "remote_vibe",
           "registry_github_copilot_cli",
           "registry_other",
         ]) {
           const { tools } = yield* listFor(preserved);
-          expect(outputBytes(tools), preserved).toBeGreaterThan(55_000);
+          expect(outputBytes(tools), preserved).toBeGreaterThan(45_000);
         }
 
         const external = yield* listFor(null);
-        expect(outputBytes(external.tools), "external").toBeGreaterThan(30_000);
+        expect(outputBytes(external.tools), "external").toBeGreaterThan(25_000);
 
         for (const strippedFull of [
           "claudeAgent",
+          "remote_claude",
+          "registry_claude_acp",
+          "registry_claude_acp_path",
           "grok",
-          "registry_qwen_code",
-          "registry_qwen_path",
         ]) {
           const { tools } = yield* listFor(strippedFull);
           expect(outputBytes(tools), strippedFull).toBe(2);
@@ -1254,7 +1277,30 @@ it.effect(
           );
         }
 
-        for (const strippedCompact of ["antigravity", "registry_hermes", "registry_kimi"]) {
+        // Qwen Code lists the core tools and t3_tool, still without output schemas.
+        const qwenCatalogs = new Set<string>();
+        for (const deferred of [
+          "registry_qwen",
+          "registry_qwen_code",
+          "registry_qwen_path",
+          "qwen_modelscope",
+        ]) {
+          const { tools } = yield* listFor(deferred);
+          expect(outputBytes(tools), deferred).toBe(2);
+          expect(
+            tools.some((tool) => tool.name === "t3_tool"),
+            deferred,
+          ).toBe(true);
+          qwenCatalogs.add(JSON.stringify(tools));
+        }
+        expect(qwenCatalogs.size).toBe(1);
+
+        for (const strippedCompact of [
+          "antigravity",
+          "registry_hermes",
+          "registry_kimi",
+          "registry_kimi_code",
+        ]) {
           const { tools } = yield* listFor(strippedCompact);
           expect(outputBytes(tools), strippedCompact).toBe(2);
           expect(

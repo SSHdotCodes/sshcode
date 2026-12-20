@@ -1,5 +1,5 @@
 import { type ModelCapabilities, type ProviderOptionChoice } from "@t3tools/contracts";
-import { createModelCapabilities } from "@t3tools/shared/model";
+import { createModelCapabilities, reportedContextWindow } from "@t3tools/shared/model";
 import * as Predicate from "effect/Predicate";
 
 /**
@@ -30,9 +30,14 @@ export function thinkingCapabilitiesForPiModel(
   defaultThinkingLevel: unknown,
 ): ModelCapabilities {
   const levels = supportedPiThinkingLevelsFromModel(model);
-  if (levels.length === 0) return EMPTY_PI_MODEL_CAPABILITIES;
+  const contextWindow = reportedContextWindow(model);
+  if (levels.length === 0)
+    return contextWindow
+      ? { ...EMPTY_PI_MODEL_CAPABILITIES, contextWindow }
+      : EMPTY_PI_MODEL_CAPABILITIES;
   const defaultLevel = clampPiThinkingLevel(defaultThinkingLevel, levels);
   return createModelCapabilities({
+    contextWindow,
     optionDescriptors: [
       {
         id: "thinking",

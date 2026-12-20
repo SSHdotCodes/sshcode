@@ -61,6 +61,40 @@ describe("AcpRegistryRuntimeCoordinator", () => {
     }).pipe(Effect.provide(AcpRegistryRuntimeCoordinator.layer), Effect.scoped),
   );
 
+  it.effect("waits for a foreground startup to end before a turned-away probe may run", () =>
+    Effect.gen(function* () {
+      const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+      // Nothing is starting: no wait.
+      yield* coordinator.awaitForegroundSettled("kilo");
+
+      const foregroundStarted = yield* Deferred.make<void>();
+      const releaseForeground = yield* Deferred.make<void>();
+      const foreground = yield* coordinator
+        .withForegroundStartup(
+          "kilo",
+          Deferred.succeed(foregroundStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseForeground)),
+          ),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(foregroundStarted);
+      // Another agent's startup does not hold this one's probe.
+      yield* coordinator.awaitForegroundSettled("other-agent");
+
+      const settled = yield* coordinator
+        .awaitForegroundSettled("kilo")
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.yieldNow;
+      expect(settled.pollUnsafe()).toBeUndefined();
+
+      yield* Deferred.succeed(releaseForeground, undefined);
+      yield* Fiber.join(foreground);
+      yield* Fiber.join(settled);
+      const probed = yield* coordinator.runBackgroundProbe("kilo", Effect.succeed("ran"));
+      expect(probed).toEqual(Option.some("ran"));
+    }).pipe(Effect.provide(AcpRegistryRuntimeCoordinator.layer), Effect.scoped),
+  );
+
   it.effect("serializes native session mutations across callers", () =>
     Effect.gen(function* () {
       const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;

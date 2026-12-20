@@ -56,6 +56,8 @@ import {
   type ProviderDriverKind,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -346,6 +348,8 @@ const makeReconcile = <R>(input: {
   readonly state: RegistryState;
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly parentScope: Scope.Scope;
+  readonly deferSessions: boolean;
+  readonly retry: Queue.Queue<void>;
   readonly admissionLock: Semaphore.Semaphore;
 }): ((configMap: ProviderInstanceConfigMap) => Effect.Effect<void, never, R | Crypto.Crypto>) => {
   const { state, driversById, parentScope } = input;
@@ -354,6 +358,19 @@ const makeReconcile = <R>(input: {
       const previousEntries = yield* Ref.get(state.entries);
       const previousUnavailable = yield* Ref.get(state.unavailable);
       const effective = { ...configMap };
+      for (const [id, live] of previousEntries) {
+        const next = configMap[id];
+        if (input.deferSessions && (!next || !entryEqual(live.entry, next))) {
+          if (
+            (yield* Ref.get(live.sessions)) > 0 ||
+            (live.instance.auth?.isChangingCredentials &&
+              (yield* live.instance.auth.isChangingCredentials))
+          ) {
+            effective[id] = live.entry;
+            yield* Queue.offer(input.retry, undefined);
+          }
+        }
+      }
       const nextRaw = Object.entries(effective);
       const nextKeys = new Set<ProviderInstanceId>(
         nextRaw.map(([raw]) => ProviderInstanceId.make(raw)),
@@ -501,10 +518,13 @@ export const makeProviderInstanceRegistry = <R>(input: {
     const state: RegistryState = { entries, unavailable, changes };
     const semaphore = yield* Semaphore.make(1);
     let pending = input.configMap;
+    const retry = yield* Queue.sliding<void>(1);
     const reconcileWithR = makeReconcile({
       state,
       driversById,
       parentScope,
+      deferSessions: false,
+      retry,
       admissionLock: semaphore,
     });
     const reconcile: ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutatorShape["reconcile"] =
@@ -515,6 +535,17 @@ export const makeProviderInstanceRegistry = <R>(input: {
             yield* reconcileWithR(configMap).pipe(Effect.provideContext(driverContext));
           }),
         );
+    // Retry only a deferred revision, always with the most recent config.
+    yield* Queue.take(retry).pipe(
+      Effect.andThen(Effect.sleep("5 seconds")),
+      Effect.andThen(
+        semaphore.withPermits(1)(
+          Effect.suspend(() => reconcileWithR(pending).pipe(Effect.provideContext(driverContext))),
+        ),
+      ),
+      Effect.forever,
+      Effect.forkScoped,
+    );
 
     // Hydrate the initial configMap synchronously so callers can read
     // `listInstances` immediately after this effect completes.

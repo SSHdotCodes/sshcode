@@ -7,6 +7,21 @@ import type * as Undici from "undici";
 // Inside a Node single-executable only `require` can load it from disk.
 const requireUndici = NodeModule.createRequire(import.meta.url);
 
+/** Never inherit the global dispatcher or proxy settings for a local credential grant. */
+export function directHttpClient(send: (url: URL, init: RequestInit) => Promise<Response>) {
+  const { Agent, Dispatcher1Wrapper } = requireUndici("undici") as typeof Undici;
+  // Node 24 and Electron use the older dispatch API. An explicit dispatcher
+  // bypasses undici's automatic global adapter. The wrapper also accepts v2.
+  const dispatcher = new Dispatcher1Wrapper(new Agent({ allowH2: false }));
+  return {
+    send(url: URL, init: RequestInit) {
+      // The browser RequestInit used by the scripts workspace lacks this Node extension.
+      return send(url, Object.assign({}, init, { dispatcher }));
+    },
+    destroy: () => dispatcher.destroy(),
+  };
+}
+
 /**
  * True when the runtime's built-in `fetch` negotiates HTTP/2 by default.
  * Node 26 bundles undici 8, which offers h2 over ALPN to every HTTPS origin.

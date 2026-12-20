@@ -2,7 +2,10 @@ import { ApiKeyExpiryPicker } from "./ApiKeyExpiryPicker";
 import { useAtomValue } from "@effect/atom-react";
 import type { ApiKeyScope } from "@t3tools/contracts";
 import {
+  apiKeyProviderLabel,
   secretRequestInputs,
+  accessDetails,
+  type AccessScope,
   secretRequestPrivacyNote,
   secretRequestAnswerInput,
   secretRequestDisplay,
@@ -20,8 +23,10 @@ import { Pressable, View, type ColorValue, type TextInputInstance } from "react-
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/AppText";
 import { serverEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { RequestActionButton } from "./RequestActionButton";
+import { AddThisPhone } from "../cloud/AddThisPhone";
 
 /**
  * Feed card for a secret an agent asked the user for. The typed value lives
@@ -80,16 +85,21 @@ function PendingSecretRequestForm(props: {
     reportFailure: false,
     reportDefect: false,
   });
-  const allowed = useAtomValue(
+  // Keys are saved and released only from an owner connection. A T3 Connect login gets owner
+  // rights once this phone is added on the Mac, so it is offered that instead of a dead form.
+  const access = useAtomValue(environmentSession.ownerAccessAtom(props.environmentId));
+  const addPhone = access === "t3-connect";
+  const permitted = useAtomValue(
     serverEnvironment.answerSecretRequest.permissionAtom(props.environmentId),
   );
+  const allowed = permitted && !addPhone && access !== "not-owner";
+  const [accessChoice, setChoice] = useState<{ card: string; scope: AccessScope } | null>(null);
+  const accessScope = accessChoice?.card === item.id ? accessChoice.scope : "chat";
   const [openedAt] = useState(Date.now);
   const [revealed, setRevealed] = useState(false);
-  const [scope, setScope] = useState<ApiKeyScope>(item.apiKey?.suggestedScope ?? "chat");
-  const [expiresAt, setExpiresAt] = useState<number | null>(() =>
-    item.apiKey?.suggestedExpiresAt === undefined
-      ? openedAt + 30 * 86_400_000
-      : item.apiKey.suggestedExpiresAt,
+  const [scope, setScope] = useState<ApiKeyScope>(item.apiKey?.suggestedScope ?? "all");
+  const [expiresAt, setExpiresAt] = useState<number | null>(
+    () => item.apiKey?.suggestedExpiresAt ?? null,
   );
   const [values, setValues] = useState<ReadonlyArray<string>>(() => inputs.map(() => ""));
   const [submitting, setSubmitting] = useState(false);
@@ -97,10 +107,15 @@ function PendingSecretRequestForm(props: {
   // Submit then a tap can both run before a re-render; this guard is synchronous.
   const inFlight = useRef(false);
 
-  const send = async (reply: { readonly type: "save" } | { readonly type: "decline" }) => {
+  const send = async (
+    reply:
+      | { readonly type: "save" }
+      | { readonly type: "decline" }
+      | { readonly type: "approve-project"; readonly scope: AccessScope },
+  ) => {
     const input = secretRequestAnswerInput(
       item,
-      reply.type === "decline"
+      reply.type !== "save"
         ? reply
         : item.apiKey !== undefined
           ? { type: "save", values, scope, expiresAt }
@@ -134,19 +149,114 @@ function PendingSecretRequestForm(props: {
     }
   };
 
+  if (item.apiKey?.access) {
+    const info = accessDetails(item.apiKey.access, accessScope);
+    const disabled = !allowed || submitting;
+    const approve = () => void send({ type: "approve-project", scope: accessScope });
+    const decline = () => void send({ type: "decline" });
+    const choose = (scope: AccessScope) => setChoice({ card: item.id, scope });
+    return (
+      <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+        <Text className="font-t3-medium text-base text-foreground">{info.heading}</Text>
+        {info.rows.map((row) => (
+          <View key={row.id} className="gap-0.5">
+            <Text className="font-t3-medium text-sm text-foreground">{row.label}</Text>
+            <Text className="text-xs text-foreground-muted">{row.detail}</Text>
+          </View>
+        ))}
+        {info.repo ? (
+          <View accessibilityRole="radiogroup" className="gap-1">
+            {(["chat", "repo"] as const).map((option) => (
+              <Pressable
+                key={option}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: option === accessScope, disabled }}
+                disabled={disabled}
+                className="min-h-11 flex-row items-center gap-2"
+                onPress={() => choose(option)}
+              >
+                <View className="size-4 items-center justify-center rounded-full border border-foreground-muted">
+                  {option === accessScope ? (
+                    <View className="size-2 rounded-full bg-foreground" />
+                  ) : null}
+                </View>
+                <Text className="flex-1 text-sm text-foreground">
+                  {option === "chat" ? "This chat" : "All chats in this repo · " + info.repo?.name}
+                </Text>
+              </Pressable>
+            ))}
+            {accessScope === "repo"
+              ? info.paths.map((path) => (
+                  <Text className="text-xs text-foreground-muted" key={path}>
+                    {path}
+                  </Text>
+                ))
+              : null}
+          </View>
+        ) : null}
+        {[info.summary, info.onceNote, info.notice].map((text) =>
+          text ? (
+            <Text key={text} className="text-sm leading-5 text-foreground-muted">
+              {text}
+            </Text>
+          ) : null,
+        )}
+        {error || (!allowed && !addPhone) ? (
+          <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
+            {error ?? "Use a direct owner connection."}
+          </Text>
+        ) : null}
+        {addPhone ? (
+          <AddThisPhone environmentId={props.environmentId} />
+        ) : (
+          <>
+            <RequestActionButton
+              label={submitting ? "Sending…" : info.confirm}
+              disabled={disabled}
+              onPress={approve}
+            />
+            <Pressable
+              accessibilityRole="button"
+              disabled={disabled}
+              className="min-h-11 items-center justify-center"
+              onPress={decline}
+            >
+              <Text className="text-sm text-foreground-muted">Decline</Text>
+            </Pressable>
+          </>
+        )}
+      </View>
+    );
+  }
+
+  const provider = item.apiKey && apiKeyProviderLabel(item.apiKey);
+  const heading = (
+    <View className="gap-1">
+      <Text className="font-t3-bold text-base text-foreground">{item.label}</Text>
+      {item.apiKey ? (
+        <Text className="font-mono text-xs text-foreground-muted">{item.apiKey.name}</Text>
+      ) : null}
+      {provider ? (
+        <Text className="font-sans text-xs text-foreground-muted">Sent only to {provider}</Text>
+      ) : null}
+      {item.reason.trim() ? (
+        <Text className="font-sans text-sm leading-5 text-foreground-muted">{item.reason}</Text>
+      ) : null}
+    </View>
+  );
+  if (addPhone) {
+    return (
+      <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+        {heading}
+        <AddThisPhone environmentId={props.environmentId} />
+      </View>
+    );
+  }
   // Same hierarchy as web: what is asked, why, the field, then the promise
   // about where the value goes.
   return (
     <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
-      <View className="gap-1">
-        <Text className="font-t3-bold text-base text-foreground">{item.label}</Text>
-        {item.apiKey ? (
-          <Text className="font-mono text-xs text-foreground-muted">{item.apiKey.name}</Text>
-        ) : null}
-        {item.reason.trim() ? (
-          <Text className="font-sans text-sm leading-5 text-foreground-muted">{item.reason}</Text>
-        ) : null}
-      </View>
+      {heading}
       {inputs.map((input, index) => {
         const last = index === inputs.length - 1;
         return (
@@ -209,7 +319,7 @@ function PendingSecretRequestForm(props: {
                     scope === choice ? "font-t3-bold text-foreground" : "text-foreground-muted"
                   }
                 >
-                  {choice === "chat" ? "This chat only" : "All sessions"}
+                  {choice === "chat" ? "This chat only" : "All chats"}
                 </Text>
               </Pressable>
             ))}
@@ -221,13 +331,13 @@ function PendingSecretRequestForm(props: {
           />
         </View>
       ) : null}
-      {error !== null ? (
+      {error !== null || access === "not-owner" ? (
         <Text
           accessibilityRole="alert"
           accessibilityLiveRegion="polite"
           className="font-sans text-sm text-danger-foreground"
         >
-          {error}
+          {error ?? "Use a direct owner connection."}
         </Text>
       ) : null}
       <RequestActionButton
@@ -250,7 +360,9 @@ function PendingSecretRequestForm(props: {
             type="monochrome"
           />
           <Text className="flex-1 font-sans text-xs text-foreground-muted">
-            {secretRequestPrivacyNote(item)}
+            {item.apiKey?.syncSupported && scope === "all"
+              ? "Syncs privately between Mac and Remote"
+              : secretRequestPrivacyNote(item)}
           </Text>
         </View>
         {/* Quiet like the web card's: the field and Save are the action. */}

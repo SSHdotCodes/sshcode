@@ -23,6 +23,8 @@ const BROWSER_IMPORT_SOURCE_IDS = [
   "vivaldi",
   "opera",
   "arc",
+  "aside",
+  "comet",
   "helium",
   "firefox",
   "safari",
@@ -124,6 +126,7 @@ export const DesktopPreviewImportCookiesInputSchema = Schema.Struct({
 export const BrowserImportResult = Schema.Struct({
   /** Cookies successfully written into the target partition. */
   imported: Schema.Int,
+  googleSignInSkipped: Schema.optionalKey(Schema.Boolean),
   /**
    * Cookies read but not written — expired, rejected as malformed, or held
    * under a key we could not use. Surfaced rather than hidden so a

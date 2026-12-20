@@ -113,7 +113,18 @@ export class MacPermissionHelper {
       alwaysOnTop: true,
       skipTaskbar: true,
       title: `Set up ${MAC_PERMISSION_TITLES[permission]}`,
-      webPreferences: { preload, sandbox: true, contextIsolation: true, nodeIntegration: false },
+      webPreferences: {
+        preload,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        nodeIntegrationInSubFrames: false,
+        nodeIntegrationInWorker: false,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        navigateOnDragDrop: false,
+        webviewTag: false,
+      },
     });
     this.window = window;
     const finish = () => {
@@ -136,8 +147,22 @@ export class MacPermissionHelper {
       }
     };
     const onMessage = (event: Electron.IpcMainEvent, action: unknown) => {
-      if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
+      const senderFrame = event.senderFrame as
+        | { readonly url?: unknown; readonly isDestroyed?: () => boolean }
+        | null
+        | undefined;
+      if (
+        window.isDestroyed() ||
+        window.webContents.isDestroyed() ||
+        event.sender !== window.webContents ||
+        senderFrame == null ||
+        senderFrame !== window.webContents.mainFrame ||
+        (typeof senderFrame.isDestroyed === "function" && senderFrame.isDestroyed()) ||
+        typeof senderFrame.url !== "string" ||
+        !senderFrame.url.startsWith("data:text/html")
+      ) {
         return;
+      }
       if (action === "drag") {
         try {
           window.webContents.startDrag({ file: bundle, icon });
@@ -194,6 +219,8 @@ export class MacPermissionHelper {
     });
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-navigate", (event) => event.preventDefault());
+    window.webContents.on("will-redirect", (event) => event.preventDefault());
+    window.webContents.on("will-attach-webview", (event) => event.preventDefault());
     try {
       await window.loadURL(
         `data:text/html;charset=utf-8,${encodeURIComponent(helperHtml(permission, icon.toDataURL()))}`,

@@ -1,4 +1,9 @@
-import { T3_PROJECT_FILE_NAME, type EnvironmentId, type T3ProjectFile } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  T3_PROJECT_FILE_NAME,
+  type EnvironmentId,
+  type T3ProjectFile,
+} from "@t3tools/contracts";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 
@@ -7,6 +12,7 @@ import {
   resolveProjectFileQueryData,
 } from "~/components/files/projectFilesQueryState";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { readEnvironmentScope } from "~/state/session";
 
 /**
  * Read and decode the project's checked-in `t3.json`.
@@ -22,6 +28,12 @@ export async function readT3ProjectFile(
   environmentId: EnvironmentId,
   workspaceRoot: string,
 ): Promise<T3ProjectFile | null> {
+  if (
+    workspaceRoot.trim().length === 0 ||
+    !readEnvironmentScope(environmentId, AuthFilesystemReadScope)
+  ) {
+    return null;
+  }
   const result = await executeAtomQuery(
     appAtomRegistry,
     getProjectFileQueryAtom(environmentId, workspaceRoot, T3_PROJECT_FILE_NAME),

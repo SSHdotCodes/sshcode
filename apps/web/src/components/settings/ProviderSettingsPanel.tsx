@@ -602,6 +602,16 @@ export function EnvironmentProviderSettings({
   const refreshServerProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
+  const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const lastUpdate = serverProviders
+    .filter(
+      (provider) =>
+        provider.enabled &&
+        provider.updateState?.previousVersion &&
+        provider.updateState.finishedAt,
+    )
+    .sort((a, b) => b.updateState!.finishedAt!.localeCompare(a.updateState!.finishedAt!))[0];
+  const updateReceipt = lastUpdate?.updateState;
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider, {
     reportFailure: false,
   });
@@ -712,6 +722,7 @@ export function EnvironmentProviderSettings({
     async (
       candidate: Pick<ProviderSettingsUpdateCandidate, "driver" | "instanceId">,
       targetVersion?: string,
+      undoId?: string,
     ) => {
       if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
       // Ref-based re-entry guard, mirroring refreshProviders: a state updater
@@ -728,6 +739,7 @@ export function EnvironmentProviderSettings({
           provider: candidate.driver,
           instanceId: candidate.instanceId,
           ...(targetVersion ? { targetVersion } : {}),
+          ...(undoId ? { undoId } : {}),
         },
       });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
@@ -1251,6 +1263,33 @@ export function EnvironmentProviderSettings({
         {deviceTabs ? (
           <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">{deviceTabs}</div>
         ) : null}
+        {lastUpdate && updateReceipt?.message && updateReceipt.finishedAt ? (
+          <div
+            className="flex min-w-0 items-center gap-2 px-3 py-1.5 text-xs text-muted-foreground sm:px-4"
+            role="status"
+          >
+            <span className="min-w-0 break-words">
+              {updateReceipt.message} ·{" "}
+              <time dateTime={updateReceipt.finishedAt}>
+                {new Date(updateReceipt.finishedAt).toLocaleTimeString(undefined, {
+                  hour: "numeric",
+                  minute: "2-digit",
+                })}
+              </time>
+            </span>
+            {updateReceipt.undoId && canManageProviders ? (
+              <Button
+                variant="ghost-muted"
+                size="xs"
+                disabled={updatingProviderInstanceIds.has(lastUpdate.instanceId)}
+                title={`Restore ${updateReceipt.previousVersion}`}
+                onClick={() => void runProviderUpdate(lastUpdate, undefined, updateReceipt.undoId)}
+              >
+                Undo
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         {readOnly ? (
           <SettingsGroup divided={false} className="overflow-hidden">
             <SettingsRow
@@ -1312,6 +1351,8 @@ export function EnvironmentProviderSettings({
         </SettingsGroup>
       </SettingsSection>
 
+      <ApiKeysSettings selectedEnvironmentId={environmentId} />
+
       <SharedKeysSettings
         key={`shared-keys-${environmentId}`}
         environmentId={environmentId}
@@ -1319,8 +1360,6 @@ export function EnvironmentProviderSettings({
         providerInstances={effectiveProviderInstancesForSharedKeys}
         readOnly={readOnly ?? false}
       />
-
-      <ApiKeysSettings />
 
       <UsageProviderSettings
         key={environmentId}

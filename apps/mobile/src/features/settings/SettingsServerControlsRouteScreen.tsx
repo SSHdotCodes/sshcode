@@ -469,7 +469,15 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                       />
                     </SettingsSection>
                   ) : null}
-                  <SettingsSection title="Claude usage">
+                  <SettingsSection title="Long chats">
+                    <SettingsSwitchRow
+                      icon="text.alignleft"
+                      label="Background compaction"
+                      subtitle="Prepare summaries while agents work. This can use extra plan capacity."
+                      value={uniform("backgroundCompactionEnabled")}
+                      disabled={disabledFor("backgroundCompactionEnabled")}
+                      onValueChange={(value) => write({ backgroundCompactionEnabled: value })}
+                    />
                     <SettingsSwitchRow
                       icon="arrow.clockwise"
                       label="Keep idle Claude chats warm"

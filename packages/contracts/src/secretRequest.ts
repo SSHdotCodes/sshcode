@@ -29,17 +29,22 @@ export const SecretRequestAnswerInput = Schema.Struct({
       type: Schema.Literal("save"),
       secrets: Schema.Array(TrimmedNonEmptyString),
     }),
+    Schema.Struct({
+      type: Schema.Literal("approve-project"),
+      scope: Schema.Literals(["chat", "repo"]),
+    }),
     Schema.Struct({ type: Schema.Literal("decline") }),
   ]),
 });
 export type SecretRequestAnswerInput = typeof SecretRequestAnswerInput.Type;
 
 const SECRET_REQUEST_FAILURE_MESSAGES = {
+  project_changed: "The chat, repo or keys changed. Ask for a new access card.",
   load_failed: "Could not load the secret request.",
   not_found: "This secret request no longer exists.",
   already_answered: "This secret request was already answered.",
   thread_unavailable: "This chat is archived or removed. Reopen it before answering.",
-  settings_write_required: "Saving an environment-wide key requires settings:write permission.",
+  settings_write_required: "Open this request in a private chat from a direct owner connection.",
   store_failed: "Could not store the secret.",
   record_failed: "Saved the secret, but could not update the request.",
   invalid_ref: "That secretRef is not valid.",

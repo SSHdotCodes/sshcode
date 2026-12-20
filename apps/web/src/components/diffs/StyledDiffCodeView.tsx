@@ -21,6 +21,13 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   --diffs-code-grid: var(--diffs-grid-number-column-width) minmax(0, 1fr);
 }
 
+/* In split wrap mode, the deletions gutter owns the full-width hunk separator label.
+   Raise it above the additions gutter (z-index: 3) so the right line-number column
+   does not paint over the middle of the separator text. */
+[data-diff-type="split"][data-overflow="wrap"] [data-deletions] [data-gutter] {
+  z-index: 4;
+}
+
 :is(
   [data-line],
   [data-line-annotation],
@@ -88,7 +95,7 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   --diff-header-copy-opacity: 0;
   position: sticky !important;
   top: 0;
-  z-index: 4;
+  z-index: 5;
   background-color: var(--code-background) !important;
   border-bottom-color: transparent !important;
   align-items: center !important;

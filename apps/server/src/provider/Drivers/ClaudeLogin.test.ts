@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 
 import { withoutLoginIdentity } from "../ClaudeProvider.ts";
 import { CLAUDE_TOKEN_ENV, limitsOnSavedToken, makeClaudeLoginFallback } from "./ClaudeLogin.ts";
@@ -37,6 +39,38 @@ describe("a Claude instance that always uses its saved token", () => {
 });
 
 describe("an instance running on its saved token after its login stopped working", () => {
+  it.effect("honors a switch while a launch waits and reads the next login afresh", () =>
+    Effect.gen(function* () {
+      const waiting = yield* Deferred.make<void>();
+      const finished = yield* Deferred.make<void>();
+      let probing = false;
+      let expiresAt = 1_800_000_000_000;
+      const login = yield* makeClaudeLoginFallback(
+        "fallback",
+        Effect.sync(() => ({ expiresAt })),
+        Effect.suspend(() =>
+          probing
+            ? Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(finished)))
+            : Effect.void,
+        ),
+      );
+      const launch = login.environment({});
+      expect(yield* launch).toEqual({});
+      probing = true;
+      const pending = yield* launch.pipe(Effect.forkChild);
+      yield* Deferred.await(waiting);
+      expect(yield* login.useToken).toBe(true);
+      probing = false;
+      yield* Deferred.succeed(finished, undefined);
+      expect(yield* Fiber.join(pending)).toEqual({ [CLAUDE_TOKEN_ENV]: "fallback" });
+      expect(yield* login.loginRenewed).toBe(false);
+      expiresAt++;
+      expect(yield* login.loginRenewed).toBe(true);
+      yield* login.useLogin;
+      expect(yield* launch).toEqual({});
+    }),
+  );
+
   it("says why the login's limits cannot be read, and how to get them back", () => {
     const command = "CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude auth login";
     const failed = {

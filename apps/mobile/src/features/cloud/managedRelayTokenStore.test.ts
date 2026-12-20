@@ -7,12 +7,15 @@ import { vi } from "vite-plus/test";
 const secureStore = vi.hoisted(() => new Map<string, string>());
 
 vi.mock("expo-secure-store", () => ({
-  getItemAsync: vi.fn((key: string) => Promise.resolve(secureStore.get(key) ?? null)),
-  setItemAsync: vi.fn((key: string, value: string) => {
+  WHEN_UNLOCKED_THIS_DEVICE_ONLY: 5,
+  getItemAsync: vi.fn((key: string, _options?: unknown) =>
+    Promise.resolve(secureStore.get(key) ?? null),
+  ),
+  setItemAsync: vi.fn((key: string, value: string, _options?: unknown) => {
     secureStore.set(key, value);
     return Promise.resolve();
   }),
-  deleteItemAsync: vi.fn((key: string) => {
+  deleteItemAsync: vi.fn((key: string, _options?: unknown) => {
     secureStore.delete(key);
     return Promise.resolve();
   }),
@@ -39,11 +42,53 @@ it.effect("round-trips and clears persisted managed relay access tokens", () =>
     ] as const;
 
     yield* managedRelayAccessTokenStore.save(entries);
+    expect(vi.mocked(SecureStore.setItemAsync)).toHaveBeenLastCalledWith(
+      "t3code.cloud.relay-access-tokens",
+      expect.any(String),
+      { keychainAccessible: 5 },
+    );
     expect(yield* managedRelayAccessTokenStore.load).toEqual(entries);
+    expect(vi.mocked(SecureStore.getItemAsync)).toHaveBeenLastCalledWith(
+      "t3code.cloud.relay-access-tokens",
+      { keychainAccessible: 5 },
+    );
 
     yield* managedRelayAccessTokenStore.clear;
+    expect(vi.mocked(SecureStore.deleteItemAsync)).toHaveBeenLastCalledWith(
+      "t3code.cloud.relay-access-tokens",
+      { keychainAccessible: 5 },
+    );
     expect(yield* managedRelayAccessTokenStore.load).toEqual([]);
   }),
+);
+
+it.effect(
+  "recovers persisted relay tokens after a transient locked-device read without deleting them",
+  () =>
+    Effect.gen(function* () {
+      secureStore.clear();
+      const entries = [
+        {
+          accountId: "user-1",
+          clientId: "t3-mobile",
+          relayUrl: "https://relay.example.test",
+          thumbprint: "thumbprint",
+          scopes: ["environment:connect"],
+          accessToken: "access-token",
+          expiresAtMillis: 1_800_000,
+        },
+      ] as const;
+
+      yield* managedRelayAccessTokenStore.save(entries);
+      vi.mocked(SecureStore.deleteItemAsync).mockClear();
+      vi.mocked(SecureStore.getItemAsync).mockRejectedValueOnce(
+        new Error("Protected data unavailable"),
+      );
+
+      expect(yield* managedRelayAccessTokenStore.load).toEqual([]);
+      expect(vi.mocked(SecureStore.deleteItemAsync)).not.toHaveBeenCalled();
+      expect(yield* managedRelayAccessTokenStore.load).toEqual(entries);
+    }).pipe(Effect.provide(Logger.layer([]))),
 );
 
 it.effect("falls back to an empty cache when persisted data is invalid", () =>

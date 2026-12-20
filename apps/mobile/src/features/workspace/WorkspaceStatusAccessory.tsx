@@ -12,9 +12,16 @@ import {
 } from "@t3tools/shared/usageLimits";
 import * as Haptics from "expo-haptics";
 import { AsyncResult } from "effect/reactivity";
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
-import { useKeyboardState } from "react-native-keyboard-controller";
+import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
+import Animated, {
+  type DerivedValue,
+  useAnimatedProps,
+  useAnimatedStyle,
+  useDerivedValue,
+  useReducedMotion,
+} from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Circle, Svg } from "react-native-svg";
 
@@ -39,13 +46,25 @@ import {
   summarizeProviderLimits,
   tightestProviderLimits,
   type ProviderLimits,
+  type StatusRing,
+  type RingAccount,
+  ringAccount,
 } from "../usage/limitsGlance";
 import {
   resolveStatusAccessoryItems,
   statusAccessoryItemsNeedClock,
   type StatusAccessoryItem,
 } from "../../lib/statusAccessoryItems";
-import type { ConnectionSummary } from "./statusAccessory";
+import {
+  statusAccessoryPages,
+  statusRingLayout,
+  statusStripLayout,
+  statusStripFrame,
+  statusStripReveal,
+  STRIP_MORE_HEIGHT,
+  STRIP_PADDING,
+  type ConnectionSummary,
+} from "./statusAccessory";
 import { useConnectionAccessoryStatus } from "./useConnectionAccessoryStatus";
 import { useVisibleMinuteClock } from "../threads/use-visible-second-clock";
 
@@ -57,17 +76,13 @@ const sidebarAccessoryBottom = (bottomInset: number) => Math.max(bottomInset, 12
 export const sidebarStatusAccessoryTop = (bottomInset: number) =>
   sidebarAccessoryBottom(bottomInset) + CAPSULE_HEIGHT;
 const ITEM_GAP = 16;
-const CAPSULE_PADDING = 16;
 const RING_SIZE = 24;
 // The folded iPhone Duo keeps the Chats/Pulls switch in a side strip, and a vertical bar
 // has no accessory slot. The rings stand in their own capsule just above that switch.
 const STRIP_RING_SIZE = 28;
-const STRIP_MAX_RINGS = 4;
 const STRIP_CAPSULE_WIDTH = 46;
 /** Centre line of UIKit's strip capsules, measured in from the screen edge. */
 const STRIP_CENTER_FROM_EDGE = 48;
-/** Top of UIKit's tab switch above the screen's bottom edge, plus the gap above it. */
-const STRIP_CAPSULE_BOTTOM = 148;
 
 function LimitRing(props: { readonly limits: ProviderLimits; readonly size?: number }) {
   const { tightest, driver, pool } = props.limits;
@@ -156,22 +171,121 @@ interface RenderedItem {
   readonly node: ReactNode;
 }
 
-function useStatusAccessoryState() {
-  const keyboardVisible = useKeyboardState((state) => state.isVisible);
+type SideStrip = {
+  readonly top?: number;
+  readonly edge: "left" | "right";
+  readonly height: number;
+};
+
+function useStatusAccessoryState(side?: SideStrip) {
+  const keyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : null));
   const preferences = useAtomValue(mobilePreferencesAtom);
   const items = resolveStatusAccessoryItems(
     AsyncResult.isSuccess(preferences) ? preferences.value.statusAccessoryItems : undefined,
   );
   const connection = useConnectionAccessoryStatus(useWorkspaceConnectionState());
+  const strip = side ? statusStripLayout(side.height, side.top) : null;
   const visible =
-    !keyboardVisible && items.some((item) => item !== "connection" || connection !== null);
+    (side ? strip !== null : keyboardHeight === null) &&
+    items.some((item) => item !== "connection" || connection !== null);
   const ringChoices = AsyncResult.isSuccess(preferences)
     ? preferences.value.statusAccessoryRings
     : undefined;
   const combinedRings = AsyncResult.isSuccess(preferences)
     ? preferences.value.statusAccessoryCombinedRings
     : undefined;
-  return { items, connection, visible, ringChoices, combinedRings };
+  return { items, connection, visible, ringChoices, combinedRings, strip, keyboardHeight };
+}
+
+function StripSlot(props: {
+  readonly frame: DerivedValue<ReturnType<typeof statusStripFrame>>;
+  readonly index: number;
+  readonly more?: boolean;
+  readonly children: ReactNode;
+}) {
+  const { frame, index, more } = props;
+  const reduced = useReducedMotion();
+  const reveal = useDerivedValue(() => {
+    const { height, cell, inset } = frame.value;
+    return statusStripReveal(height - 2 * inset, index, cell, more ? STRIP_MORE_HEIGHT : cell);
+  });
+  const style = useAnimatedStyle(() => {
+    const amount = reveal.value;
+    return {
+      height: more ? STRIP_MORE_HEIGHT : frame.value.cell,
+      opacity: reduced ? (amount === 1 ? 1 : 0) : amount,
+      transform: [
+        { translateY: frame.value.inset + (reduced ? 0 : -8 * (1 - amount)) },
+        { scale: reduced ? 1 : 0.72 + 0.28 * amount },
+      ],
+    };
+  });
+  const visibility = useAnimatedProps(() => {
+    const hidden = reveal.value < 1 || frame.value.height < 40;
+    return {
+      accessibilityElementsHidden: hidden,
+      pointerEvents: hidden ? ("none" as const) : ("box-none" as const),
+    };
+  });
+  return (
+    <Animated.View animatedProps={visibility} style={[{ width: STRIP_CAPSULE_WIDTH }, style]}>
+      {props.children}
+    </Animated.View>
+  );
+}
+
+/** The glass and its children stay mounted. The UI thread drives the reveal
+ * from the keyboard's own position, including reversals. */
+function DuoStatusStrip(props: {
+  readonly side: SideStrip;
+  readonly cell: number;
+  readonly rings: readonly ReactElement[];
+  readonly more: ReactElement;
+}) {
+  const { cell, rings, side } = props;
+  const { height, top } = side;
+  const count = rings.length;
+  const keyboard = useReanimatedKeyboardAnimation();
+  const frame = useDerivedValue(() =>
+    statusStripFrame(height, count, cell, -keyboard.height.value, keyboard.progress.value, top),
+  );
+  const position = useAnimatedStyle(() => {
+    const { bottom, height } = frame.value;
+    // Keep the last sliver out of the way when even one target won't fit.
+    return { bottom, height, opacity: Math.max(0, Math.min(1, height - 39)) };
+  });
+  return (
+    <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+      <Animated.View
+        style={[
+          {
+            position: "absolute",
+            [side.edge]: STRIP_CENTER_FROM_EDGE - STRIP_CAPSULE_WIDTH / 2,
+            width: STRIP_CAPSULE_WIDTH,
+            borderRadius: STRIP_CAPSULE_WIDTH / 2,
+            overflow: "hidden",
+          },
+          position,
+        ]}
+      >
+        <GlassSurface
+          chrome="none"
+          style={[StyleSheet.absoluteFill, { borderRadius: STRIP_CAPSULE_WIDTH / 2 }]}
+        >
+          <View style={{ paddingVertical: STRIP_PADDING }}>
+            {rings.map((ring, index) => (
+              <StripSlot key={ring.key} frame={frame} index={index}>
+                {ring}
+              </StripSlot>
+            ))}
+            <StripSlot frame={frame} index={count} more>
+              {props.more}
+            </StripSlot>
+          </View>
+        </GlassSurface>
+      </Animated.View>
+    </View>
+  );
 }
 
 export function useWorkspaceStatusAccessoryVisible() {
@@ -187,15 +301,16 @@ export function useWorkspaceStatusAccessoryVisible() {
 export function WorkspaceStatusAccessory(props: {
   readonly hidden: boolean;
   readonly native?: boolean;
-  readonly placement?: "sidebar" | "strip";
-  /** The screen edge holding the side strip, for `placement="strip"`. */
-  readonly stripEdge?: "left" | "right";
-  readonly onOpenUsage?: () => void;
+  readonly inline?: boolean;
+  readonly placement?: "sidebar";
+  readonly strip?: SideStrip;
+  readonly onOpenUsage?: (account?: RingAccount) => void;
   readonly onOpenStatusSettings?: () => void;
 }) {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
-  const { visible, items, connection, ringChoices, combinedRings } = useStatusAccessoryState();
+  const { visible, items, connection, ringChoices, combinedRings, strip, keyboardHeight } =
+    useStatusAccessoryState(props.strip);
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const threads = useWithoutBotThreads(useNavigationThreadShells());
   const previewCounts = useAtomValue(shellPreviewPresentation.countsAtom);
@@ -222,13 +337,127 @@ export function WorkspaceStatusAccessory(props: {
   const allThreads = useThreadShells();
   const planRuns = useMemo(() => planRunsFromThreads(allThreads), [allThreads]);
   const use = useMemo(() => planUse(planRuns, now, recentUse), [now, planRuns, recentUse]);
-  // Room for the plans in use; the rest are a count, and all are on Usage.
-  const visibleRings = useMemo(() => statusRowVisibleRings(rings, use), [rings, use]);
+  // UIKit narrows the accessory between Chats and Compose when scrolling.
+  // Measure this instance, since both tab bar environments can be mounted.
+  const [width, setWidth] = useState(0);
+  const [itemWidths, setItemWidths] = useState<Partial<Record<StatusAccessoryItem, number>>>({});
+
   const counts = workspaceThreadCounts(threads, previewCounts);
   const workingCount = counts?.working ?? 0;
   const needsYouCount = counts?.needsYou ?? 0;
 
   if (props.hidden || !visible) return null;
+
+  const otherItems = items.reduce((width, item) => {
+    if (
+      item === "limits" ||
+      (item === "connection" && connection === null) ||
+      ((item === "working" || item === "needsYou") && counts === null)
+    )
+      return width;
+    return width + (itemWidths[item] ?? 0) + ITEM_GAP;
+  }, 0);
+  const layout = statusRingLayout(width, rings.length, props.inline, otherItems);
+  const limit = strip?.limit ?? layout.limit;
+  const visibleRings = statusRowVisibleRings(rings, use, limit);
+
+  const openUsage = (account?: RingAccount) => {
+    if (props.onOpenUsage) return props.onOpenUsage(account);
+    if (account) {
+      navigation.navigate("SettingsSheet", {
+        screen: "SettingsContent",
+        params: { screen: "SettingsUsageAccount", initial: false, params: account },
+      });
+      return;
+    }
+    navigation.navigate("SettingsSheet", {
+      screen: "SettingsContent",
+      params: { screen: "SettingsUsage", initial: false },
+    });
+  };
+  const openSettings = () => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    if (props.onOpenStatusSettings) {
+      props.onOpenStatusSettings();
+      return;
+    }
+    navigation.navigate("SettingsSheet", {
+      screen: "SettingsContent",
+      params: { screen: "SettingsStatusAccessory", initial: false },
+    });
+  };
+
+  const renderRing = (ring: StatusRing, vertical: boolean, all = false) => {
+    const account = all ? null : ringAccount(ring);
+    const label = ring.label ?? PROVIDER_DISPLAY_NAMES[ring.limits.driver] ?? ring.limits.driver;
+    return (
+      <Pressable
+        key={ring.key}
+        accessibilityRole="button"
+        accessibilityLabel={`${label}, ${usedPercentLabel(ring.limits.tightest)}`}
+        accessibilityHint={
+          account
+            ? "Opens plan activity. Long press for display settings."
+            : "Opens usage. Long press for display settings."
+        }
+        onPress={() => openUsage(account ?? undefined)}
+        onLongPress={openSettings}
+        style={{
+          width: vertical ? STRIP_CAPSULE_WIDTH : layout.cell,
+          height: vertical ? "100%" : CAPSULE_HEIGHT,
+        }}
+        className="items-center justify-center active:opacity-60"
+      >
+        <LimitRing
+          limits={ring.limits}
+          size={vertical && strip ? Math.min(STRIP_RING_SIZE, strip.ringHeight - 4) : RING_SIZE}
+        />
+      </Pressable>
+    );
+  };
+
+  if (props.strip && strip) {
+    if (!items.includes("limits") || rings.length === 0) return null;
+    const { shown, more } = visibleRings;
+    // When the keyboard leaves room for only a ring, keep All usage one
+    // tap away. The keyboard end event changes the shortcut, never geometry.
+    const compact =
+      keyboardHeight !== null &&
+      statusStripFrame(
+        props.strip.height,
+        shown.length,
+        strip.ringHeight,
+        keyboardHeight,
+        1,
+        props.strip.top,
+      ).height <
+        2 * STRIP_PADDING + shown.length * strip.ringHeight + STRIP_MORE_HEIGHT;
+    return (
+      <DuoStatusStrip
+        side={props.strip}
+        cell={strip.ringHeight}
+        rings={shown.map((ring, index) => renderRing(ring, true, compact && index === 0))}
+        more={
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="All usage limits"
+            onPress={() => openUsage()}
+            onLongPress={openSettings}
+            style={{ height: STRIP_MORE_HEIGHT }}
+            className="w-full items-center justify-center active:opacity-60"
+          >
+            {more > 0 ? (
+              <Text className="text-[11px] font-t3-medium tabular-nums text-foreground-muted">
+                +{more}
+              </Text>
+            ) : (
+              <SymbolView name="chart.bar.xaxis" size={14} tintColorClassName="accent-icon-muted" />
+            )}
+          </Pressable>
+        }
+      />
+    );
+  }
 
   const rendered = items.flatMap((item): RenderedItem[] => {
     switch (item) {
@@ -262,14 +491,26 @@ export function WorkspaceStatusAccessory(props: {
               )
               .join(", "),
             node: (
-              <View className="flex-row items-center gap-1">
-                {visibleRings.shown.map((ring) => (
-                  <LimitRing key={ring.key} limits={ring.limits} />
-                ))}
+              <View className="flex-row items-center">
+                {visibleRings.shown.map((ring) => renderRing(ring, false))}
                 {visibleRings.more > 0 ? (
-                  <Text className="ml-0.5 text-xs font-t3-medium tabular-nums text-foreground-muted">
-                    +{visibleRings.more}
-                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={visibleRings.more + " more usage limits"}
+                    accessibilityHint="Opens all usage limits. Long press for display settings."
+                    onPress={() => openUsage()}
+                    onLongPress={openSettings}
+                    style={{ width: layout.moreWidth, height: CAPSULE_HEIGHT }}
+                    className="items-center justify-center active:opacity-60"
+                  >
+                    <Text
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      className="text-xs font-t3-medium tabular-nums text-foreground-muted"
+                    >
+                      +{visibleRings.more}
+                    </Text>
+                  </Pressable>
                 ) : null}
               </View>
             ),
@@ -292,7 +533,11 @@ export function WorkspaceStatusAccessory(props: {
                   tintColorClassName={symbol.tint}
                   type="monochrome"
                 />
-                <Text className="text-xs text-foreground-muted">
+                <Text
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  className="shrink text-xs text-foreground-muted"
+                >
                   {CONNECTION_LABEL[connection]}
                 </Text>
               </View>
@@ -359,90 +604,70 @@ export function WorkspaceStatusAccessory(props: {
     }
   });
   if (rendered.length === 0) return null;
-  const openUsage =
-    props.onOpenUsage ??
-    (() =>
-      navigation.navigate("SettingsSheet", {
-        screen: "SettingsContent",
-        params: { screen: "SettingsUsage", initial: false },
-      }));
-  const openSettings = () => {
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    if (props.onOpenStatusSettings) {
-      props.onOpenStatusSettings();
-      return;
-    }
-    navigation.navigate("SettingsSheet", {
-      screen: "SettingsContent",
-      params: { screen: "SettingsStatusAccessory", initial: false },
-    });
-  };
-
-  if (props.placement === "strip") {
-    if (!items.includes("limits") || rings.length === 0) return null;
-    const shown = visibleRings.shown.slice(0, STRIP_MAX_RINGS);
-    const more = visibleRings.shown.length + visibleRings.more - shown.length;
-    return (
-      <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
-        <GlassSurface
-          chrome="none"
-          style={{
-            position: "absolute",
-            [props.stripEdge === "left" ? "left" : "right"]:
-              STRIP_CENTER_FROM_EDGE - STRIP_CAPSULE_WIDTH / 2,
-            bottom: STRIP_CAPSULE_BOTTOM,
-            width: STRIP_CAPSULE_WIDTH,
-            borderRadius: STRIP_CAPSULE_WIDTH / 2,
-          }}
+  const ringItem = (item: RenderedItem) => item.key === "limits" && rings.length > 0;
+  const pages = statusAccessoryPages(
+    rendered,
+    (item) => (ringItem(item) ? layout.used : (itemWidths[item.key] ?? layout.available)),
+    layout.available,
+    ITEM_GAP,
+  );
+  const row = (page: RenderedItem[]) => (
+    <View
+      key={page[0]!.key}
+      style={{
+        width,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: ITEM_GAP,
+      }}
+    >
+      {page.map((item) => (
+        <View
+          key={item.key}
+          style={{ maxWidth: layout.available }}
+          onLayout={
+            ringItem(item)
+              ? undefined
+              : (event) => {
+                  const next = Math.ceil(event.nativeEvent.layout.width);
+                  setItemWidths((current) =>
+                    current[item.key] === next ? current : { ...current, [item.key]: next },
+                  );
+                }
+          }
         >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={rendered.find((item) => item.key === "limits")?.label}
-            accessibilityHint="Opens usage. Long press to choose what shows here."
-            onPress={openUsage}
-            onLongPress={openSettings}
-            style={{ alignItems: "center", gap: 8, paddingVertical: 9 }}
-            className="active:opacity-80"
-          >
-            {shown.map((ring) => (
-              <LimitRing key={ring.key} limits={ring.limits} size={STRIP_RING_SIZE} />
-            ))}
-            {more > 0 ? (
-              <Text className="text-[11px] font-t3-medium tabular-nums text-foreground-muted">
-                +{more}
-              </Text>
-            ) : null}
-          </Pressable>
-        </GlassSurface>
-      </View>
-    );
-  }
-
+          {item.node}
+        </View>
+      ))}
+    </View>
+  );
   const content = (
     <Pressable
       accessibilityRole="button"
+      onLayout={(event) => setWidth(Math.floor(event.nativeEvent.layout.width))}
+      accessible={!rendered.some(ringItem)}
       accessibilityLabel={rendered.map((item) => item.label).join(", ")}
       accessibilityHint="Opens usage. Long press to choose what shows here."
-      onPress={openUsage}
+      onPress={() => openUsage()}
       onLongPress={openSettings}
-      style={{ flex: 1, minHeight: CAPSULE_HEIGHT }}
+      style={{ flex: 1, minHeight: CAPSULE_HEIGHT, justifyContent: "center" }}
       className="active:opacity-80"
     >
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{
-          flexGrow: 1,
-          alignItems: "center",
-          justifyContent: "center",
-          gap: ITEM_GAP,
-          paddingHorizontal: CAPSULE_PADDING,
-        }}
-      >
-        {rendered.map((item) => (
-          <View key={item.key}>{item.node}</View>
-        ))}
-      </ScrollView>
+      {pages.length > 1 ? (
+        <ScrollView
+          horizontal
+          key={width}
+          pagingEnabled
+          contentInsetAdjustmentBehavior="never"
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ alignItems: "center" }}
+        >
+          {pages.map(row)}
+        </ScrollView>
+      ) : (
+        pages.map(row)
+      )}
     </Pressable>
   );
   if (props.native) return content;

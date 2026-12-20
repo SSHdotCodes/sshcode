@@ -46,6 +46,7 @@ vi.mock("./ServerBrowserContexts.ts", () => ({
       contexts.push(context);
       return context as unknown as BrowserContext;
     }
+    async refreshProfile() {}
     async scratchPage() {
       return makeContext().page as unknown as Page;
     }
@@ -144,7 +145,9 @@ function makeContext(onClose?: (context: BrowserContext) => void) {
       interactiveElements: [],
     })),
     ariaSnapshot: vi.fn(async () => '- button "delete" [ref=e1]'),
-    locator: vi.fn(() => {
+    // Snapshots read the page's hidden fields; this page has none. Actions stub their own.
+    locator: vi.fn((selector: string) => {
+      if (selector === "input, textarea") return { evaluateAll: async () => [] };
       throw new Error("Unexpected locator action");
     }),
     isClosed: () => closed,
@@ -668,7 +671,9 @@ it.live(
           .invoke<void>({ scope, tabId, operation: "click", input: { locator: `aria-ref=${ref}` } })
           .pipe(Effect.flip);
         expect(stale._tag).toBe("PreviewAutomationInvalidSelectorError");
-        expect(contexts[0]!.page.locator).not.toHaveBeenCalled();
+        expect(contexts[0]!.page.locator).not.toHaveBeenCalledWith(
+          expect.stringMatching(/^aria-ref=/),
+        );
         expect(
           yield* broker.invoke({
             scope,
@@ -1674,6 +1679,39 @@ it.live(
           reason:
             'No browser profile is named "Personal". Use one of: Default (id default), Incognito (id incognito), Work (id profile-work).',
         });
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.live(
+  "selecting Default after an isolated tab opens the right profile without upgrading that tab",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker, tabId } = yield* ready;
+        const selected = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { profileId: "Default", show: false },
+        });
+        expect(selected.tabId).not.toBe(tabId);
+        expect(contextRequests).toEqual([
+          { profileId: "default", isolated: true },
+          { profileId: "default", isolated: false },
+        ]);
+        const mismatch = yield* broker
+          .invoke<PreviewAutomationStatus>({
+            scope,
+            tabId,
+            operation: "open",
+            input: { profileId: "Default", show: false, url: "https://example.com" },
+          })
+          .pipe(Effect.flip);
+        expect(mismatch).toMatchObject({
+          _tag: "PreviewAutomationExecutionError",
+          reason: expect.stringContaining("different browser profile"),
+        });
+        expect(contexts[0]!.page.goto).not.toHaveBeenCalled();
       }),
     ).pipe(Effect.provide(layer)),
 );

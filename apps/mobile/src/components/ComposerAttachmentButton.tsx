@@ -1,12 +1,10 @@
-import type { MenuAction } from "@react-native-menu/menu";
 import { memo } from "react";
 import { Pressable, View } from "react-native";
 
 import { useAndroidControlSizing } from "./useAndroidControlSizing";
 import { SymbolView } from "./AppSymbol";
-import { ControlPillMenu } from "./ControlPill";
-
-const MEDIA_MENU_ACTIONS: MenuAction[] = [{ id: "photos", title: "Photo Library", image: "photo" }];
+import { AttachmentMenu } from "./AttachmentMenu";
+import { composerAttachmentMenuActions } from "./composerAttachmentMenu";
 
 export const ComposerAttachmentButton = memo(function ComposerAttachmentButton(props: {
   readonly disabled?: boolean;
@@ -14,6 +12,8 @@ export const ComposerAttachmentButton = memo(function ComposerAttachmentButton(p
   readonly supportsFiles: boolean;
   readonly onScheduleMessage?: () => void;
   readonly scheduleUnavailableReason?: string | null;
+  /** Opens Settings › Scheduled tasks, like the Mac's "Scheduled messages…". */
+  readonly onManageScheduledMessages?: () => void;
   readonly onPickCamera?: () => Promise<void>;
   readonly onPickMedia: () => Promise<void>;
   readonly onPickFiles: () => Promise<void>;
@@ -29,6 +29,7 @@ export const ComposerAttachmentButton = memo(function ComposerAttachmentButton(p
     props.supportsFiles ||
     props.onPickCamera !== undefined ||
     props.onScheduleMessage !== undefined ||
+    props.onManageScheduledMessages !== undefined ||
     props.onSubagentsChange !== undefined ||
     props.onOpenAgents !== undefined;
   const icon = (
@@ -60,43 +61,27 @@ export const ComposerAttachmentButton = memo(function ComposerAttachmentButton(p
   }
 
   return (
-    <ControlPillMenu
+    <AttachmentMenu
       accessible={!hidden}
       accessibilityElementsHidden={hidden}
       importantForAccessibility={hidden ? "no-hide-descendants" : "auto"}
       accessibilityLabel={hidden ? undefined : "Add attachment"}
       accessibilityRole={hidden ? undefined : "button"}
-      actions={[
-        ...MEDIA_MENU_ACTIONS,
-        ...(props.onScheduleMessage
-          ? [
-              {
-                id: "schedule",
-                title: props.scheduleUnavailableReason
-                  ? "Schedule Message (Update Server)"
-                  : "Schedule Message…",
-                image: "calendar.badge.clock",
-                attributes: { disabled: props.scheduleUnavailableReason != null },
-              },
-            ]
-          : []),
-        ...(props.onPickCamera ? [{ id: "camera", title: "Take Photo", image: "camera" }] : []),
-        ...(props.supportsFiles ? [{ id: "files", title: "Choose Files", image: "folder" }] : []),
-        ...(props.onOpenAgents ? [{ id: "agents", title: "Agents", image: "person.3" }] : []),
-        ...(props.onSubagentsChange
-          ? [
-              {
-                id: "subagents",
-                title: props.subagentsEnabled === false ? "Subagents Off" : "Subagents On",
-                image: "person.2",
-                state: props.subagentsEnabled === false ? ("off" as const) : ("on" as const),
-              },
-            ]
-          : []),
-      ]}
+      actions={composerAttachmentMenuActions({
+        supportsFiles: props.supportsFiles,
+        schedule: props.onScheduleMessage !== undefined,
+        scheduleUnavailableReason: props.scheduleUnavailableReason,
+        manageScheduled: props.onManageScheduledMessages !== undefined,
+        camera: props.onPickCamera !== undefined,
+        agents: props.onOpenAgents !== undefined,
+        subagentsEnabled:
+          props.onSubagentsChange === undefined ? null : props.subagentsEnabled !== false,
+      })}
       onPressAction={({ nativeEvent }) => {
         if (nativeEvent.event === "schedule") {
           props.onScheduleMessage?.();
+        } else if (nativeEvent.event === "scheduled") {
+          props.onManageScheduledMessages?.();
         } else if (nativeEvent.event === "photos") {
           void props.onPickMedia();
         } else if (nativeEvent.event === "camera") {
@@ -117,6 +102,6 @@ export const ComposerAttachmentButton = memo(function ComposerAttachmentButton(p
       >
         {icon}
       </View>
-    </ControlPillMenu>
+    </AttachmentMenu>
   );
 });

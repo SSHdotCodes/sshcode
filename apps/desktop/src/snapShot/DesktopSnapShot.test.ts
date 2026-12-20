@@ -381,6 +381,8 @@ vi.mock("electron", () => {
           this.state.capturedRegions.push(bounds);
           await transitionCapturePageMock();
         },
+        setWindowOpenHandler: vi.fn(),
+        on: vi.fn(),
       };
     }
 

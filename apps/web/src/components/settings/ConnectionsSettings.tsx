@@ -101,6 +101,8 @@ import {
 } from "./EnvironmentRow";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { isOutsideAgentSession, OutsideAgentsSettings } from "./OutsideAgentsSettings";
+import { EncryptedDevicesSections } from "./EncryptedDevicesSection";
+import { OwnerPhonesSections } from "./OwnerPhonesSection";
 import { LoadBalancingSettings } from "./LoadBalancingSettings";
 import { GitHubRoutingSettings } from "./GitHubRoutingSettings";
 import { Input } from "../ui/input";
@@ -1511,8 +1513,8 @@ function EncryptionChoiceAction({
           <AlertDialogHeader>
             <AlertDialogTitle>Connect without encryption?</AlertDialogTitle>
             <AlertDialogDescription>
-              The encrypted connection didn't work. Without it, the T3 Connect relay can read this
-              connection until you turn encryption back on.
+              The encrypted connection didn't work. Without it, the T3 Connect relay or the network
+              in between can read this connection until you turn encryption back on.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -4131,6 +4133,14 @@ export function ConnectionsSettings() {
   return (
     <SettingsPageContainer>
       {primarySettings}
+      <OwnerPhonesSections
+        primaryEnvironment={primaryEnvironment}
+        savedEnvironments={savedEnvironments}
+      />
+      <EncryptedDevicesSections
+        primaryEnvironment={primaryEnvironment}
+        savedEnvironments={savedEnvironments}
+      />
       <SettingsSection
         {...searchableSetting("remote-environments")}
         title="Environments"

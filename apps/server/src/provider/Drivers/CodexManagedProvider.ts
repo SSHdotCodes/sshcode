@@ -222,7 +222,12 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Stream.filter((state) => ["idle", "succeeded", "failed", "cancelled"].includes(state.phase)),
     // Sign-out closes the scope of an in-flight probe, which fails that refresh
     // with an interrupt. Keep listening so the sign-out's own idle still refreshes.
-    Stream.runForEach(() => snapshot.refresh.pipe(Effect.ignoreCause({ log: true }))),
+    Stream.runForEach(() =>
+      (snapshot.invalidate ?? Effect.void).pipe(
+        Effect.andThen(snapshot.refresh),
+        Effect.ignoreCause({ log: true }),
+      ),
+    ),
     Effect.forkScoped,
   );
   const resolveRuntime = runtime.auth.controller.withAccess!(runtime.resolve);

@@ -1,3 +1,4 @@
+import { rememberedOptionsForModel } from "@t3tools/shared/harnessDefaults";
 import type { OrchestrationV2Subagent, ProjectId, ServerProvider } from "@t3tools/contracts";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import { accountAcceptsModel } from "@t3tools/shared/accountBalance";
@@ -79,13 +80,17 @@ export function newSubagentCandidates(input: {
   }).flatMap((used): ContinueCandidate[] => {
     const found = resolve(used);
     if (found === undefined) return [];
+    const options = rememberedOptionsForModel(
+      found.model.capabilities?.optionDescriptors,
+      used.options,
+    );
     return [
       {
         instanceId: found.entry.instanceId,
         model: found.model.slug,
         label: found.model.name,
         providerLabel: found.entry.displayName,
-        ...(used.options ? { options: used.options } : {}),
+        ...(options?.length ? { options } : {}),
       },
     ];
   });

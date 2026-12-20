@@ -52,6 +52,14 @@ export function formatDuration(durationMs: number): string {
   return parts.join(" ");
 }
 
+/** Active clocks use completed seconds and the same units in every client. */
+export function formatLiveElapsed(totalSeconds: number): string {
+  const seconds = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds >= 3600) return formatDuration(seconds * 1_000);
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
 export function formatWorkDuration(durationMs: number): string {
   return durationMs >= 0 && durationMs < 1_000 ? "under 1s" : formatDuration(durationMs);
 }

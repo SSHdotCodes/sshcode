@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { HARNESS_MASCOTS } from "@t3tools/shared/harnessMascots";
 import {
@@ -618,6 +619,29 @@ describe("happening now", () => {
     expect(result.entries.map((entry) => entry.thread.id)).toEqual(["asked"]);
     expect(result).toMatchObject({ needsYou: 1, working: 0 });
   });
+
+  it("picks faces against the full chat set so active chats match the list", () => {
+    const older = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      id: ThreadId.make("older"),
+      title: "Mobile test one",
+      createdAt: DateTime.makeUnsafe("2026-11-07T09:00:00.000Z"),
+      boxFace: "topic-mobile-3",
+    });
+    const active = {
+      ...presentThreadShell(environmentId, {
+        ...v2ThreadShell,
+        id: ThreadId.make("active"),
+        title: "Mobile test two",
+        createdAt: DateTime.makeUnsafe("2026-11-07T09:05:00.000Z"),
+        boxFace: "topic-mobile-3",
+      }),
+      runtime: running,
+    };
+    const result = select([older, active]);
+    expect(result.entries).toHaveLength(1);
+    expect(result.entries[0]?.box.face).not.toBe("topic-mobile-3");
+  });
 });
 
 describe("chat backdrop mood", () => {
@@ -687,13 +711,16 @@ describe("newChatAccounts", () => {
     expect(onSecond?.note).toBe(
       "New chats start on Max 2: it has the most left to use before its reset.",
     );
-    // Picked by hand: the rows hold still and the note still says where new chats start.
+    // On Max 1 the rows hold still. Both have room per hour until the reset, so a draft keeps
+    // its account and the note names it, never the other row than "This chat".
     const onFirst = newChatAccounts(config, { instanceId: "claudeAgent", model }, now);
     expect(onFirst?.rows.map((row) => [row.name, row.current])).toEqual([
       ["Max 2", false],
       ["Max 1", true],
     ]);
-    expect(onFirst?.note).toBe(onSecond?.note);
+    expect(onFirst?.note).toBe(
+      "New chats start on Max 1: both have about the same to use per hour until their resets.",
+    );
   });
 
   it("keeps an older reading and tells unknown limits from none", () => {

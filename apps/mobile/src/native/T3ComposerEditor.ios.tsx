@@ -10,9 +10,11 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type Ref,
 } from "react";
 import type { NativeSyntheticEvent, StyleProp, ViewProps, ViewStyle } from "react-native";
@@ -36,6 +38,7 @@ import {
   type ComposerNativeEventSnapshot,
 } from "./composerEditorRevision";
 import { DEFAULT_COMPOSER_ENTER_BEHAVIOR } from "../lib/composerEnterBehavior";
+import { useComposerAutocorrect, type ComposerAutocorrectEditor } from "./useComposerAutocorrect";
 import type { ComposerEditorProps, ComposerEditorSelection } from "./T3ComposerEditor.types";
 
 const NATIVE_MODULE_NAME = "T3ComposerEditor";
@@ -43,6 +46,8 @@ const NATIVE_MODULE_NAME = "T3ComposerEditor";
 const RESET_GRACE_MS = 2_000;
 const EMPTY_MODELS: NonNullable<ComposerEditorProps["models"]> = [];
 const EMPTY_SKILLS: NonNullable<ComposerEditorProps["skills"]> = [];
+const subscribeToNothing = () => () => {};
+const readNoResetGeneration = () => 0;
 
 type NativeEditorEvent = NativeSyntheticEvent<{
   readonly value: string;
@@ -77,6 +82,7 @@ interface NativeComposerEditorRef {
   focus: () => Promise<void>;
   blur: () => Promise<void>;
   setSelection: (start: number, end: number) => Promise<void>;
+  applyAutocorrect: ComposerAutocorrectEditor["applyAutocorrect"];
   readState: () => Promise<{
     readonly value: string;
     readonly selection: ComposerEditorSelection;
@@ -105,6 +111,8 @@ interface NativeComposerEditorProps extends ViewProps {
   readonly autoFocus: boolean;
   readonly autoCorrect: boolean;
   readonly spellCheck: boolean;
+  /** Fixed words to underline and revert: `{ accent, marks }`, or "" for none. */
+  readonly autocorrectMarksJson: string;
   readonly onComposerContentSizeChange?: (
     event: NativeSyntheticEvent<{ width: number; height: number }>,
   ) => void;
@@ -150,6 +158,90 @@ function fileIconUri(path: string): string | null {
   return markdownIconAssetUri(markdownFileIconSource(resolveMarkdownFileIcon(path))) ?? null;
 }
 
+interface ComposerNativeEventHistorySnapshot {
+  readonly snapshots: ReadonlyArray<ComposerNativeEventSnapshot>;
+  readonly mostRecentEventCount: number;
+}
+
+interface ComposerNativeEventHistory {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => ComposerNativeEventHistorySnapshot;
+  readonly getMostRecentEventCount: () => number;
+  readonly recordNativeEvent: (
+    eventCount: number,
+    value: string,
+    selection: ComposerEditorSelection,
+  ) => number | null;
+  readonly keepLatestSnapshot: () => void;
+  readonly pruneAcknowledged: (acknowledgedEventCount: number) => void;
+  readonly assumeControlled: (eventCount: number, value: string) => void;
+  readonly notify: () => void;
+}
+
+/**
+ * Per-editor snapshot history bridging synchronous UIKit native events and React renders.
+ * The native editor mounts empty, so the history starts empty: the first controlled payload
+ * must be a non-echo so a restored draft (or a recycled native view) is applied rather than
+ * skipped. Post-commit pruning and controlled-state assumptions update the stored snapshot
+ * silently so the next render sees them without triggering a redundant re-render.
+ */
+function createComposerNativeEventHistory(): ComposerNativeEventHistory {
+  let state: ComposerNativeEventHistorySnapshot = {
+    snapshots: [],
+    mostRecentEventCount: 0,
+  };
+  const listeners = new Set<() => void>();
+
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => state,
+    getMostRecentEventCount: () => state.mostRecentEventCount,
+    recordNativeEvent: (eventCount, value, selection) => {
+      const acknowledgedEventCount = acknowledgeComposerNativeEvent(
+        state.mostRecentEventCount,
+        eventCount,
+      );
+      if (acknowledgedEventCount === null) {
+        return null;
+      }
+      state = {
+        mostRecentEventCount: acknowledgedEventCount,
+        snapshots: [...state.snapshots, { eventCount: acknowledgedEventCount, value, selection }],
+      };
+      return acknowledgedEventCount;
+    },
+    keepLatestSnapshot: () => {
+      state = {
+        ...state,
+        snapshots: state.snapshots.slice(-1),
+      };
+    },
+    pruneAcknowledged: (acknowledgedEventCount) => {
+      state = {
+        ...state,
+        snapshots: pruneAcknowledgedComposerNativeEvents(state.snapshots, acknowledgedEventCount),
+      };
+    },
+    assumeControlled: (eventCount, value) => {
+      if (eventCount !== state.mostRecentEventCount) return;
+      state = {
+        ...state,
+        snapshots: assumeComposerControlledState(state.snapshots, eventCount, value),
+      };
+    },
+    notify: () => {
+      for (const listener of listeners) {
+        listener();
+      }
+    },
+  };
+}
+
 export function ComposerEditor({
   ref,
   skills = EMPTY_SKILLS,
@@ -166,27 +258,45 @@ export function ComposerEditor({
   onSubmit,
   contentInsetVertical = 0,
   readResetGeneration,
+  fixTypos = false,
   ...props
 }: ComposerEditorProps) {
   const nativeRef = useRef<NativeComposerEditorRef>(null);
   const [contentHeight, setContentHeight] = useState(0);
   const { fontScale } = useWindowDimensions();
-  const mostRecentEventCountRef = useRef(0);
-  const [mostRecentEventCount, setMostRecentEventCount] = useState(0);
-  const [, forceNativeEventRender] = useState(0);
-  // The native editor mounts empty, so the snapshot history starts empty: the
-  // first controlled payload must be a non-echo so a restored draft (or a
-  // recycled native view) is applied rather than skipped.
-  const nativeEventSnapshotsRef = useRef<ComposerNativeEventSnapshot[]>([]);
+  const [eventHistory] = useState(createComposerNativeEventHistory);
+  const { snapshots, mostRecentEventCount } = useSyncExternalStore(
+    eventHistory.subscribe,
+    eventHistory.getSnapshot,
+  );
   // The parent emptying text it had in sync with the editor (the clear after sending) is a
   // reset: it must win even when the keyboard commits an autocorrection first, which the
   // revision guard would otherwise treat as newer typing and keep, bringing the sent text back.
   // Events the editor sent before applying the reset are dropped for a moment.
-  const resetSequenceRef = useRef(0);
-  const previousValueRef = useRef(props.value);
-  const renderedResetGenerationRef = useRef(readResetGeneration?.() ?? 0);
-  const droppingSinceRef = useRef(0);
-  const confirmedTokensRef = useRef(collectComposerInlineTokens(props.value));
+  // The owner's generation lives outside React, so a store hook reads it: React calls the reader
+  // on every render. The compiler memoizes a plain call on the reader's identity, and an owner
+  // passing one stable function would never see its reset and lose all typing after it.
+  const resetGeneration = useSyncExternalStore(
+    subscribeToNothing,
+    readResetGeneration ?? readNoResetGeneration,
+  );
+  const [resetState, setResetState] = useState(() => ({
+    renderedResetGeneration: resetGeneration,
+    previousValue: props.value,
+    resetSequence: 0,
+  }));
+  const droppingWindowRef = useRef({ sequence: -1, since: 0 });
+  const [tokenState, setTokenState] = useState(() => ({
+    value: props.value,
+    tokens: collectComposerInlineTokens(props.value),
+  }));
+  let inlineTokens = tokenState.tokens;
+  if (tokenState.value !== props.value) {
+    inlineTokens = collectComposerInlineTokens(props.value, {
+      preserveTrailingFrom: tokenState.tokens,
+    });
+    setTokenState({ value: props.value, tokens: inlineTokens });
+  }
   const bodyText = useScaledTextRole("body");
   const theme = useUniwindTheme();
   const fontFamily = useFontFamily("regular");
@@ -196,18 +306,15 @@ export function ComposerEditor({
     [skills],
   );
   const { modelsBySource, modelTokens } = useComposerModelTokens(props.value, models);
-  const tokensJson = useMemo(() => {
-    const tokens = collectComposerInlineTokens(props.value, {
-      preserveTrailingFrom: confirmedTokensRef.current,
-    });
-    confirmedTokensRef.current = tokens;
-    return JSON.stringify(
-      composerContextEditorTokens(
-        props.value,
-        tokens,
-        modelTokens,
-        collectComposerLinkTokens(props.value),
-      ).map((token) => {
+  const { editorTokens, tokensJson } = useMemo(() => {
+    const editorTokens = composerContextEditorTokens(
+      props.value,
+      inlineTokens,
+      modelTokens,
+      collectComposerLinkTokens(props.value),
+    );
+    const tokensJson = JSON.stringify(
+      editorTokens.map((token) => {
         const model = token.type === "model" ? modelsBySource.get(token.source) : undefined;
         const record =
           token.type === "context"
@@ -254,7 +361,24 @@ export function ComposerEditor({
         };
       }),
     );
-  }, [props.value, props.context, skillLabels, modelTokens, modelsBySource, theme]);
+    return { editorTokens, tokensJson };
+  }, [props.value, props.context, inlineTokens, skillLabels, modelTokens, modelsBySource, theme]);
+  const value = props.value;
+  const { marks: autocorrectMarks, observe: observeAutocorrect } = useComposerAutocorrect({
+    enabled: fixTypos,
+    value,
+    selection,
+    editor: nativeRef,
+    // Chips are atoms to the corrector: one stand-in character, never a word to fix.
+    atomRanges: (text) => (text === value ? editorTokens : collectComposerInlineTokens(text)),
+  });
+  const autocorrectMarksJson = useMemo(
+    () =>
+      autocorrectMarks.length === 0
+        ? ""
+        : JSON.stringify({ accent: citationChipAccent(theme), marks: autocorrectMarks }),
+    [autocorrectMarks, theme],
+  );
   // Every render resolves against the snapshot history, so a render whose
   // (value, selection) lags the acknowledged native state is stamped behind
   // the native revision and rejected by the editor instead of re-applying a
@@ -262,33 +386,43 @@ export function ComposerEditor({
   // Only a parent value going from text to empty counts. An empty parent lagging the first
   // keystroke never had text, and an empty value the editor itself reported is the user
   // deleting, not a reset.
-  const snapshots = nativeEventSnapshotsRef.current;
-  const resetGeneration = readResetGeneration?.() ?? 0;
-  const ownerReset = resetGeneration !== renderedResetGenerationRef.current;
-  renderedResetGenerationRef.current = resetGeneration;
+  const ownerReset = resetGeneration !== resetState.renderedResetGeneration;
+  const valueClearedReset =
+    props.value === "" &&
+    resetState.previousValue !== "" &&
+    snapshots.length > 0 &&
+    snapshots.every((snapshot) => snapshot.value !== "");
+  const resetSequence =
+    ownerReset || valueClearedReset ? resetState.resetSequence + 1 : resetState.resetSequence;
   if (
     ownerReset ||
-    (props.value === "" &&
-      previousValueRef.current !== "" &&
-      snapshots.length > 0 &&
-      snapshots.every((snapshot) => snapshot.value !== ""))
+    valueClearedReset ||
+    resetState.previousValue !== props.value ||
+    resetState.renderedResetGeneration !== resetGeneration
   ) {
-    resetSequenceRef.current += 1;
-    // Each reset gets its own grace window for events from before it.
-    droppingSinceRef.current = 0;
+    setResetState({
+      renderedResetGeneration: resetGeneration,
+      previousValue: props.value,
+      resetSequence,
+    });
   }
-  previousValueRef.current = props.value;
+  const resetSequenceRef = useRef(resetSequence);
+  const renderedResetGenerationRef = useRef(resetGeneration);
+  useLayoutEffect(() => {
+    resetSequenceRef.current = resetSequence;
+    renderedResetGenerationRef.current = resetGeneration;
+  }, [resetSequence, resetGeneration]);
   const controlledEventCount = resolveComposerControlledEventCount(
     props.value,
     selection ?? null,
     mostRecentEventCount,
-    nativeEventSnapshotsRef.current,
+    snapshots,
   );
   const acknowledgesLatestNativeEvent = isComposerNativeEcho(
     props.value,
     selection ?? null,
     mostRecentEventCount,
-    nativeEventSnapshotsRef.current,
+    snapshots,
   );
   const isNativeEcho =
     controlledEventCount === mostRecentEventCount && acknowledgesLatestNativeEvent;
@@ -298,60 +432,53 @@ export function ComposerEditor({
     tokensJson,
     mostRecentEventCount: controlledEventCount,
     isNativeEcho,
-    resetSequence: resetSequenceRef.current,
+    resetSequence,
   });
   useEffect(() => {
     if (!acknowledgesLatestNativeEvent) return;
-    nativeEventSnapshotsRef.current = pruneAcknowledgedComposerNativeEvents(
-      nativeEventSnapshotsRef.current,
-      mostRecentEventCount,
-    );
-  }, [acknowledgesLatestNativeEvent, mostRecentEventCount]);
+    eventHistory.pruneAcknowledged(mostRecentEventCount);
+  }, [acknowledgesLatestNativeEvent, eventHistory, mostRecentEventCount]);
   const assumedValue = props.value;
   useEffect(() => {
     // A native event that arrived after this render was committed moves the
     // acknowledged revision forward; the editor rejects this payload, so the
     // snapshot history must not assume it applied.
-    if (isNativeEcho || controlledEventCount !== mostRecentEventCountRef.current) return;
-    nativeEventSnapshotsRef.current = assumeComposerControlledState(
-      nativeEventSnapshotsRef.current,
-      controlledEventCount,
-      assumedValue,
-    );
-  }, [assumedValue, controlledEventCount, isNativeEcho, controlledDocumentJson]);
+    if (isNativeEcho) return;
+    eventHistory.assumeControlled(controlledEventCount, assumedValue);
+  }, [assumedValue, controlledEventCount, eventHistory, isNativeEcho]);
   const acceptNativeEvent = useCallback(
     (
       eventCount: number,
       value: string,
       nextSelection: ComposerEditorSelection,
-      resetSequence: number | undefined,
+      incomingResetSequence: number | undefined,
     ) => {
       if (readResetGeneration && readResetGeneration() !== renderedResetGenerationRef.current)
         return false;
-      if ((resetSequence ?? 0) < resetSequenceRef.current) {
+      const currentResetSequence = resetSequenceRef.current;
+      if ((incomingResetSequence ?? 0) < currentResetSequence) {
         if (readResetGeneration) return false;
         const now = Date.now();
-        if (droppingSinceRef.current === 0) droppingSinceRef.current = now;
-        if (now - droppingSinceRef.current < RESET_GRACE_MS) return false;
+        // Each reset gets its own grace window for events from before it.
+        if (droppingWindowRef.current.sequence !== currentResetSequence) {
+          droppingWindowRef.current = { sequence: currentResetSequence, since: now };
+        }
+        if (now - droppingWindowRef.current.since < RESET_GRACE_MS) return false;
       } else {
-        droppingSinceRef.current = 0;
+        droppingWindowRef.current = { sequence: -1, since: 0 };
       }
-      const acknowledgedEventCount = acknowledgeComposerNativeEvent(
-        mostRecentEventCountRef.current,
+      const acknowledgedEventCount = eventHistory.recordNativeEvent(
         eventCount,
+        value,
+        nextSelection,
       );
       if (acknowledgedEventCount === null) {
         return false;
       }
-      mostRecentEventCountRef.current = acknowledgedEventCount;
-      nativeEventSnapshotsRef.current.push({
-        eventCount: acknowledgedEventCount,
-        value,
-        selection: nextSelection,
-      });
+      observeAutocorrect(value, nextSelection);
       return acknowledgedEventCount;
     },
-    [readResetGeneration],
+    [eventHistory, readResetGeneration, observeAutocorrect],
   );
   useImperativeHandle(ref, () => ({
     focus: () => settleViewCommand(nativeRef.current?.focus()),
@@ -363,7 +490,7 @@ export function ComposerEditor({
         .then(() => nativeRef.current?.readState())
         .catch(() => undefined);
       // Do not acknowledge past an intercepted paste whose payload JS has yet to receive.
-      if (!state || state.pasteEventCount > mostRecentEventCountRef.current) return;
+      if (!state || state.pasteEventCount > eventHistory.getMostRecentEventCount()) return;
       const count = acceptNativeEvent(
         state.eventCount,
         state.value,
@@ -373,8 +500,7 @@ export function ComposerEditor({
       if (count === false) return;
       onChangeText(state.value);
       onSelectionChange?.(state.selection);
-      setMostRecentEventCount(count);
-      forceNativeEventRender((sequence) => sequence + 1);
+      eventHistory.notify();
     },
   }));
   const themeJson = useMemo(() => JSON.stringify(createNativeComposerTheme(theme)), [theme]);
@@ -416,6 +542,7 @@ export function ComposerEditor({
       autoFocus={props.autoFocus ?? false}
       autoCorrect={props.autoCorrect ?? true}
       spellCheck={props.spellCheck ?? true}
+      autocorrectMarksJson={autocorrectMarksJson}
       textPasteThresholdBytes={onPasteText ? PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES : 0}
       maxInputChars={PROVIDER_SEND_TURN_MAX_INPUT_CHARS}
       style={[style as StyleProp<ViewStyle>, height === undefined ? undefined : { height }]}
@@ -437,10 +564,9 @@ export function ComposerEditor({
         } else {
           // Everything recorded before the reset (including parent values the editor rejected
           // while it was pending) is superseded by the editor's confirmed empty state.
-          nativeEventSnapshotsRef.current = nativeEventSnapshotsRef.current.slice(-1);
+          eventHistory.keepLatestSnapshot();
         }
-        setMostRecentEventCount(acknowledgedEventCount);
-        forceNativeEventRender((sequence) => sequence + 1);
+        eventHistory.notify();
       }}
       onComposerSelectionChange={(event) => {
         const acknowledgedEventCount = acceptNativeEvent(
@@ -458,8 +584,7 @@ export function ComposerEditor({
           onChangeText(event.nativeEvent.value);
         }
         onSelectionChange?.(event.nativeEvent.selection);
-        setMostRecentEventCount(acknowledgedEventCount);
-        forceNativeEventRender((sequence) => sequence + 1);
+        eventHistory.notify();
       }}
       onComposerPasteImages={(event) => onPasteImages?.(event.nativeEvent.uris)}
       onComposerContextPress={(event) => props.onContextPress?.(event.nativeEvent)}
@@ -475,8 +600,7 @@ export function ComposerEditor({
         onChangeText(paste.value);
         onSelectionChange?.(paste.selection);
         props.onPasteContext?.(paste);
-        setMostRecentEventCount(acknowledgedEventCount);
-        forceNativeEventRender((sequence) => sequence + 1);
+        eventHistory.notify();
       }}
       onComposerPasteText={(event) => {
         const paste = event.nativeEvent;
@@ -492,8 +616,7 @@ export function ComposerEditor({
         onChangeText(paste.value);
         onSelectionChange?.(paste.selection);
         onPasteText?.(paste);
-        setMostRecentEventCount(acknowledgedEventCount);
-        forceNativeEventRender((sequence) => sequence + 1);
+        eventHistory.notify();
       }}
       onComposerFocus={onFocus}
       onComposerBlur={onBlur}

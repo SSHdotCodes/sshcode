@@ -1,4 +1,6 @@
 import { Link } from "@tanstack/react-router";
+import { planActivityKey, planVerdict } from "@t3tools/client-runtime/state/usage-contributors";
+import { PlanActivity } from "./PlanActivity";
 import {
   CHATGPT_USAGE_URL,
   collectLimitAccounts,
@@ -32,8 +34,6 @@ import {
   currentResetCredits,
   describeBankedResetTip,
   describeLimitForecast,
-  headlineWindows,
-  poolForecast,
   type BankedResetTip,
 } from "@t3tools/shared/usageLimitForecast";
 import type { StorageUsageSnapshot } from "@t3tools/contracts";
@@ -318,7 +318,10 @@ function PoolSegment({
             type="button"
             style={{ gridColumn: index, gridRow: 1 }}
             aria-label={`${account.displayName ?? (account.email ? accountInitials(account.email) : account.driver)}: ${remainingLabel} left${resetsIn ? `, ${resetsIn}` : ""}${account.asOf === undefined ? "" : `, ${formatAsOf(account.asOf, now)}`}${credits ? `, ${credits} reset ${credits === 1 ? "credit" : "credits"} banked` : ""}`}
-            className="relative h-5 min-w-0 cursor-pointer overflow-hidden rounded-md bg-muted text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[popup-open]:ring-1 data-[popup-open]:ring-inset data-[popup-open]:ring-border @2xl/pool:h-8"
+            className={cn(
+              "relative min-w-0 cursor-pointer overflow-hidden rounded-md bg-muted text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[popup-open]:ring-1 data-[popup-open]:ring-inset data-[popup-open]:ring-border",
+              showAccountName ? "h-5 @2xl/pool:h-8" : "h-7",
+            )}
           />
         }
       >
@@ -351,7 +354,12 @@ function PoolSegment({
             {index}
           </span>
         ) : null}
-        <div className="relative hidden h-full min-w-0 items-center gap-1.5 px-2 text-xs @2xl/pool:flex">
+        <div
+          className={cn(
+            "relative h-full min-w-0 items-center gap-1.5 px-2 text-xs",
+            showAccountName ? "hidden @2xl/pool:flex" : "flex",
+          )}
+        >
           {showAccountName ? (
             <AccountName
               account={account}
@@ -359,7 +367,7 @@ function PoolSegment({
             />
           ) : null}
           <span className="shrink-0 font-semibold text-foreground tabular-nums">
-            {remainingLabel}
+            {remainingLabel} left
           </span>
           {/* Countdown and badge get their own plate: fill and hatching run under them otherwise. */}
           <span className="ms-auto flex shrink-0 items-center gap-1.5 rounded-sm bg-background/85 px-1.5 py-0.5 text-2xs text-foreground tabular-nums">
@@ -380,14 +388,16 @@ function PoolSegment({
           </span>
         </div>
       </PopoverTrigger>
-      <LegendRow
-        account={account}
-        window={window}
-        color={color}
-        now={now}
-        index={index}
-        showIndex={showAccountName}
-      />
+      {showAccountName ? (
+        <LegendRow
+          account={account}
+          window={window}
+          color={color}
+          now={now}
+          index={index}
+          showIndex
+        />
+      ) : null}
       {account.redeem ? (
         <RedeemableSegmentPopup
           account={account}
@@ -454,7 +464,9 @@ function LegendRow({
         </span>
       ) : null}
       <AccountName account={account} className="min-w-0 truncate font-medium text-foreground" />
-      <span className="shrink-0 font-semibold text-foreground tabular-nums">{remainingLabel}</span>
+      <span className="shrink-0 font-semibold text-foreground tabular-nums">
+        {remainingLabel} left
+      </span>
       <span className="ms-auto flex shrink-0 items-center gap-1.5 text-2xs text-muted-foreground tabular-nums">
         <ResetsIn label={resetsIn} />
         {credits ? (
@@ -592,18 +604,23 @@ function PoolWindowCard({
   // The soonest reset that hands anything back; an untouched account resets to no effect.
   const nextRefill = pool.resets.find((reset) => reset.at > now && reset.restoresPercent > 0);
   return (
-    <div className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-border/60 p-4 md:grid-cols-[11rem_minmax(0,1fr)]">
+    <div className="grid grid-cols-1 items-center gap-x-4 gap-y-1.5 @min-[23rem]/account:grid-cols-[minmax(6rem,8.5rem)_minmax(0,1fr)]">
       <div className="flex flex-col gap-1">
-        <span className="text-sm font-medium text-foreground">{label ?? pool.label}</span>
-        <span className="flex items-baseline gap-2">
-          <span className="text-3xl font-semibold text-foreground tabular-nums">
-            {remainingPercentLabel(pool)}
-          </span>
-          <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
-            <span>left</span>
-            {pool.pace ? <PaceIcon pace={pool.pace} /> : null}
-          </span>
+        <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          {label ?? pool.label}
+          {pool.columns.length === 1 && pool.pace ? <PaceIcon pace={pool.pace} /> : null}
         </span>
+        {pool.columns.length > 1 ? (
+          <span className="flex items-baseline gap-2">
+            <span className="text-lg font-semibold text-foreground tabular-nums">
+              {remainingPercentLabel(pool)}
+            </span>
+            <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
+              <span>left</span>
+              {pool.pace ? <PaceIcon pace={pool.pace} /> : null}
+            </span>
+          </span>
+        ) : null}
         {nextRefill && pool.columns.length > 1 ? (
           <span className="text-xs font-medium text-foreground tabular-nums">
             <TimerResetIcon aria-hidden className="mr-1 inline size-3 align-[-0.125em]" />+
@@ -613,9 +630,9 @@ function PoolWindowCard({
       </div>
       <PoolBar pool={pool} color={color} now={now} />
       {description ? (
-        <p className="text-xs text-muted-foreground md:col-span-2">{description}</p>
+        <p className="text-xs text-muted-foreground col-span-full">{description}</p>
       ) : null}
-      {note ? <p className="text-xs text-warning-foreground md:col-span-2">{note}</p> : null}
+      {note ? <p className="text-xs text-warning-foreground col-span-full">{note}</p> : null}
     </div>
   );
 }
@@ -635,45 +652,32 @@ function IncidentLink({ incident }: { readonly incident: LimitAccount["incident"
   );
 }
 
-/**
- * Where the provider is heading at its faster recent or average pace: when the tightest window
- * runs dry before its reset, or that the longest one makes it. A Google plan's headline follows
- * Gemini's limits, not the pool it shares out to Claude and GPT.
- */
-function PoolForecast({
-  driver,
-  windows: allWindows,
-  now,
-}: {
-  readonly driver: string;
-  readonly windows: readonly LimitPoolWindow[];
-  readonly now: number;
-}) {
-  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
-  const windows = headlineWindows(driver, allWindows);
-  const forecast = poolForecast(windows, now);
-  if (!forecast) return null;
-  const { text, warn } = describeLimitForecast(forecast, now, (ms) =>
-    formatClockTime(ms, timestampFormat),
-  );
-  return (
-    <div className="flex flex-col gap-0.5">
-      <p className={cn("text-sm", warn ? "text-warning-foreground" : "text-muted-foreground")}>
-        {forecast.kind === "runsOut" ? "Heads up. " : ""}
-        {text}
-      </p>
-      {windows.length > 1 ? (
-        <p className="text-xs text-muted-foreground">Based on the {forecast.label} limit</p>
-      ) : null}
-    </div>
-  );
+function poolSummary(pool: LimitPool, now: number) {
+  const verdicts = pool.accounts.map((account) => ({ account, ...planVerdict(account, now) }));
+  const first = verdicts.sort((a, b) => b.priority - a.priority)[0];
+  const headline = !first?.text
+    ? ""
+    : pool.accounts.length > 1 && first.account.displayName
+      ? `${first.account.displayName} · ${first.text}`
+      : first.text;
+  return {
+    pool,
+    headline,
+    attention: first?.attention ?? false,
+    priority: first?.priority ?? 0,
+    primary: pool.accounts.some((account) => account.primary),
+  };
 }
 
 function PoolSection({
   pool,
   now,
   startsNewChats,
+  headline,
+  attention,
 }: {
+  readonly headline: string;
+  readonly attention: boolean;
   readonly pool: LimitPool;
   readonly now: number;
   /** Of the user's accounts of this provider, the one new chats start on. */
@@ -681,6 +685,10 @@ function PoolSection({
 }) {
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const color = barColor(pool.driver);
+  const activity = pool.accounts.flatMap((account) => {
+    const key = planActivityKey(account, now);
+    return key ? [{ key, name: account.displayName, account }] : [];
+  });
   const label = pool.label ?? providerClients.get(pool.driver)?.label ?? String(pool.driver);
   const windows = displayLimitWindows(pool);
   const clock = (ms: number) => formatClockTime(ms, timestampFormat);
@@ -698,23 +706,35 @@ function PoolSection({
     return [`${name}${status} ${formatAsOf(account.asOf, now, clock)}`];
   });
   return (
-    <section className="flex flex-col gap-3">
-      <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
-        <ProviderInstanceIcon
-          driverKind={pool.driver}
-          displayName={label}
-          acpRegistryIconUrl={limitPoolIconUrl(pool)}
-          indicatorBackground="var(--background)"
-          className="size-5"
-          iconClassName="size-4 text-foreground/80"
-        />
-        {label}
-        {startsNewChats ? (
-          <span className="rounded-full border border-border/70 px-1.5 text-2xs font-normal leading-4 text-muted-foreground">
-            New chats start here
-          </span>
-        ) : null}
-      </h2>
+    <section className="@container/account flex min-w-0 flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <h2 className="flex flex-wrap items-center gap-2 text-sm font-medium text-foreground">
+          <ProviderInstanceIcon
+            driverKind={pool.driver}
+            displayName={label}
+            acpRegistryIconUrl={limitPoolIconUrl(pool)}
+            indicatorBackground="var(--background)"
+            className="size-5"
+            iconClassName="size-4 text-foreground/80"
+          />
+          {label}
+          {startsNewChats ? (
+            <span className="rounded-full border border-border/70 px-1.5 text-2xs font-normal leading-4 text-muted-foreground">
+              New chats start here
+            </span>
+          ) : null}
+        </h2>
+      </div>
+      {headline ? (
+        <p
+          className={cn(
+            "text-sm leading-snug text-foreground/85",
+            attention && "text-warning-foreground",
+          )}
+        >
+          {headline}
+        </p>
+      ) : null}
       {incidents.map((incident) => (
         <IncidentLink key={incident.url} incident={incident} />
       ))}
@@ -726,7 +746,6 @@ function PoolSection({
           {notice}
         </p>
       ))}
-      <PoolForecast driver={pool.driver} windows={windows} now={now} />
       {pool.accounts.map((account) => {
         // An older reading stopped counting when it was read; its pace says nothing now.
         const tip = account.asOf === undefined ? bankedResetTip(account.limits, now) : null;
@@ -776,6 +795,15 @@ function PoolSection({
           </div>,
         ];
       })}
+      {activity.map(({ key, name, account }) => (
+        <PlanActivity
+          key={key}
+          query={key}
+          account={account}
+          now={now}
+          label={pool.accounts.length > 1 ? name : null}
+        />
+      ))}
       {pool.unread.map((account) => (
         <UnreadPlan key={account.key} account={account} />
       ))}
@@ -967,8 +995,10 @@ export function UsageLimitsPooled({
     accounts.filter((account) => account.notice === undefined),
     now,
   );
-  // Most used first: the hours each plan's chats and subagents ran this past week.
-  const pools = collectLimitPools(accounts, clock, recentUseBySource(presentations));
+  // Preserve recent-use order among accounts with the same urgency and ownership.
+  const pools = collectLimitPools(accounts, clock, recentUseBySource(presentations))
+    .map((pool) => poolSummary(pool, clock))
+    .sort((a, b) => b.priority - a.priority || Number(b.primary) - Number(a.primary));
   const notices = collectLimitNotices(presentations, clock);
   const startsNewChats = newSessionAccountKeys(presentations, clock);
   const externalLinks = collectExternalUsageLinks(presentations);
@@ -983,8 +1013,8 @@ export function UsageLimitsPooled({
   }, [focusedPlan]);
   const cursorPromptAt =
     Math.max(
-      pools.findLastIndex((pool) => pool.driver === "codex"),
-      pools.findLastIndex((pool) => pool.driver === "claudeAgent"),
+      pools.findLastIndex(({ pool }) => pool.driver === "codex"),
+      pools.findLastIndex(({ pool }) => pool.driver === "claudeAgent"),
     ) + 1;
   return (
     <div className="flex flex-col gap-8">
@@ -1004,20 +1034,33 @@ export function UsageLimitsPooled({
           </Button>
         </Empty>
       ) : null}
-      {pools.map((pool, index) => (
-        <Fragment key={pool.key}>
-          {index === cursorPromptAt ? cursorPrompt : null}
-          <div id={usageLimitsPlanId(pool.key)} className="scroll-mt-6">
-            <PoolSection
-              pool={pool}
-              now={clock}
-              startsNewChats={pool.accounts.some((account) =>
-                account.sourceKeys.some((key) => startsNewChats.has(key)),
-              )}
-            />
+      {pools.length > 0 ? (
+        <div className="@container/plans">
+          <div className="grid grid-cols-1 items-start gap-x-7 gap-y-6 @min-[57rem]/plans:grid-cols-2">
+            {pools.map(({ pool, headline, attention }, index) => (
+              <Fragment key={pool.key}>
+                {cursorPrompt && index === cursorPromptAt ? (
+                  <div className="col-span-full">{cursorPrompt}</div>
+                ) : null}
+                <div
+                  id={usageLimitsPlanId(pool.key)}
+                  className="scroll-mt-6 min-w-0 border-t border-border pt-4"
+                >
+                  <PoolSection
+                    pool={pool}
+                    now={clock}
+                    headline={headline}
+                    attention={attention}
+                    startsNewChats={pool.accounts.some((account) =>
+                      account.sourceKeys.some((key) => startsNewChats.has(key)),
+                    )}
+                  />
+                </div>
+              </Fragment>
+            ))}
           </div>
-        </Fragment>
-      ))}
+        </div>
+      ) : null}
       {cursorPromptAt === pools.length ? cursorPrompt : null}
       <StorageSection presentations={presentations} now={clock} />
       {externalLinks.map((link) => (

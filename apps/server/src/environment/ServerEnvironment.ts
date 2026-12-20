@@ -249,6 +249,8 @@ export const make = Effect.gen(function* () {
       threadAccountTipDismissal: true,
       environmentThemes: true,
       usageLimitSources: true,
+      usageContributors: true,
+      threadCatchUp: true,
       usagePriceOverrides: true,
       usageModelAliases: true,
       chatTabs: true,

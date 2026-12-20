@@ -2,6 +2,7 @@ import type { GrokSettings } from "../settings.ts";
 import { grokProbeEnvironment, runGrokCliCommand } from "./probeEnvironment.ts";
 import { resolveGrokHomePath } from "./home.ts";
 import type { ServerProviderUsageWindow } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -11,6 +12,10 @@ import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import {
+  PROVIDER_STAT_CACHE_MAX_AGE_MS,
+  statPathsFingerprint,
+} from "@t3tools/provider-core/server/snapshotProbe";
 import {
   clampPercent,
   makeUnavailableUsageLimits,
@@ -233,36 +238,166 @@ const decodeIdentity = Schema.decodeOption(
   ),
 );
 
-export const readGrokAccount = Effect.fn("readGrokAccount")(function* (
+/** Longest a `grok whoami` identity reading is reused while `auth.json` stat looks unchanged. */
+export const GROK_IDENTITY_CACHE_MAX_AGE_MS = PROVIDER_STAT_CACHE_MAX_AGE_MS;
+
+export interface GrokIdentityCache {
+  current?: {
+    readonly fingerprint: string;
+    readonly readAt: number;
+    readonly email: string | undefined;
+  };
+}
+
+const isLegacyUsageSubcommandError = (stderr: string) =>
+  /(?:unrecognized subcommand|unknown (?:sub)?command) ['"`]usage['"`]|(?:unexpected argument|unknown (?:argument|option)) ['"`]--json['"`]/i.test(
+    stderr,
+  );
+
+const isLegacyWhoamiSubcommandError = (stderr: string) =>
+  /(?:unrecognized subcommand|unknown (?:sub)?command) ['"`]whoami['"`]|(?:unexpected argument|unknown (?:argument|option)) ['"`]--format['"`]/i.test(
+    stderr,
+  );
+
+const grokIdentityStatKey = (environment: NodeJS.ProcessEnv) =>
+  Effect.gen(function* () {
+    if (environment.GROK_AUTH?.trim() || environment.XAI_API_KEY?.trim()) return null;
+    const path = yield* Path.Path;
+    const home = yield* resolveGrokHomePath({ homePath: "" }, environment);
+    return yield* statPathsFingerprint([
+      path.join(home, "auth.json"),
+      path.join(home, "config.toml"),
+    ]);
+  }).pipe(Effect.orElseSucceed(() => null));
+
+/**
+ * Reads only Grok's account email (`grok whoami --format json`). When `cache`
+ * is provided, reuses the last reading while `auth.json` / `config.toml` stat
+ * is unchanged for up to `maxAgeMs`.
+ */
+export const readGrokEmail = Effect.fn("readGrokEmail")(function* (
+  settings: Pick<GrokSettings, "binaryPath">,
+  environment: NodeJS.ProcessEnv,
+  options?: {
+    readonly cache?: GrokIdentityCache;
+    readonly maxAgeMs?: number;
+  },
+) {
+  const cache = options?.cache;
+  const maxAgeMs = options?.maxAgeMs ?? GROK_IDENTITY_CACHE_MAX_AGE_MS;
+  const fingerprint = cache ? yield* grokIdentityStatKey(environment) : null;
+  const now = yield* Clock.currentTimeMillis;
+  if (
+    cache?.current !== undefined &&
+    fingerprint !== null &&
+    cache.current.fingerprint === fingerprint &&
+    now - cache.current.readAt < maxAgeMs
+  ) {
+    return cache.current.email;
+  }
+
+  const identity = yield* runGrokCliCommand(
+    settings,
+    ["whoami", "--format", "json"],
+    grokProbeEnvironment(environment),
+  ).pipe(Effect.timeout("15 seconds"), Effect.option);
+
+  if (
+    Option.isSome(identity) &&
+    identity.value.code !== 0 &&
+    isLegacyWhoamiSubcommandError(identity.value.stderr)
+  ) {
+    const credential = yield* Effect.option(
+      readGrokCredential(environment).pipe(Effect.timeout("10 seconds")),
+    );
+    const email = Option.getOrUndefined(credential)?.email?.trim() || undefined;
+    if (cache && fingerprint !== null && Option.isSome(credential)) {
+      cache.current = { fingerprint, readAt: now, email };
+    }
+    return email;
+  }
+
+  const decoded = identity.pipe(
+    Option.filter((result) => result.code === 0),
+    Option.flatMap((result) => decodeIdentity(result.stdout)),
+    Option.map((body) => body.userInfo.email.trim()),
+    Option.filter((value) => value.length > 0),
+  );
+  const email = Option.getOrUndefined(decoded);
+  if (cache && fingerprint !== null && Option.isSome(identity) && identity.value.code === 0) {
+    cache.current = { fingerprint, readAt: now, email };
+  }
+  return email;
+});
+
+/**
+ * Reads only Grok's usage limits (`grok usage --json`, falling back to legacy
+ * billing HTTP on older CLIs) without spawning `grok whoami` or re-running the
+ * full provider status probe.
+ */
+export const readGrokUsageLimits = Effect.fn("readGrokUsageLimits")(function* (
   settings: Pick<GrokSettings, "binaryPath">,
   environment: NodeJS.ProcessEnv,
 ) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  const probe = (args: ReadonlyArray<string>) =>
-    runGrokCliCommand(settings, args, grokProbeEnvironment(environment)).pipe(
-      Effect.timeout("15 seconds"),
-      Effect.option,
-    );
-  const usage = yield* probe(["usage", "--json"]);
+  const usage = yield* runGrokCliCommand(
+    settings,
+    ["usage", "--json"],
+    grokProbeEnvironment(environment),
+  ).pipe(Effect.timeout("15 seconds"), Effect.option);
   if (
     Option.isSome(usage) &&
     usage.value.code !== 0 &&
-    /(?:unrecognized subcommand|unknown (?:sub)?command) ['"`]usage['"`]|(?:unexpected argument|unknown (?:argument|option)) ['"`]--json['"`]/i.test(
-      usage.value.stderr,
-    )
+    isLegacyUsageSubcommandError(usage.value.stderr)
+  ) {
+    return (yield* readLegacyGrokAccount(environment)).usageLimits;
+  }
+
+  const quota = usage.pipe(
+    Option.filter((result) => result.code === 0),
+    Option.flatMap((result) => decodeCliUsage(result.stdout)),
+  );
+  // Pay-as-you-go and the subscription are independent. A partial billing reply
+  // can still carry a complete subscription window.
+  if (Option.isNone(quota)) return failedUsageLimits(checkedAt);
+  const { usedPercent, period, resetsAt } = quota.value;
+  return subscriptionLimits(
+    checkedAt,
+    usedPercent,
+    {
+      type: period.toUpperCase(),
+      ...(resetsAt ? { end: resetsAt } : {}),
+    },
+    usedPercent >= 100,
+  );
+});
+
+export const readGrokAccount = Effect.fn("readGrokAccount")(function* (
+  settings: Pick<GrokSettings, "binaryPath">,
+  environment: NodeJS.ProcessEnv,
+  options?: {
+    readonly identityCache?: GrokIdentityCache;
+    readonly maxAgeMs?: number;
+  },
+) {
+  const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  const usage = yield* runGrokCliCommand(
+    settings,
+    ["usage", "--json"],
+    grokProbeEnvironment(environment),
+  ).pipe(Effect.timeout("15 seconds"), Effect.option);
+  if (
+    Option.isSome(usage) &&
+    usage.value.code !== 0 &&
+    isLegacyUsageSubcommandError(usage.value.stderr)
   ) {
     return yield* readLegacyGrokAccount(environment);
   }
 
-  const identity = yield* probe(["whoami", "--format", "json"]);
-  const email = Option.getOrUndefined(
-    identity.pipe(
-      Option.filter((result) => result.code === 0),
-      Option.flatMap((result) => decodeIdentity(result.stdout)),
-      Option.map((body) => body.userInfo.email.trim()),
-      Option.filter((value) => value.length > 0),
-    ),
-  );
+  const email = yield* readGrokEmail(settings, environment, {
+    ...(options?.identityCache ? { cache: options.identityCache } : {}),
+    ...(options?.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
+  });
   const quota = usage.pipe(
     Option.filter((result) => result.code === 0),
     Option.flatMap((result) => decodeCliUsage(result.stdout)),

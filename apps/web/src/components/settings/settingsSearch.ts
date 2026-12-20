@@ -161,6 +161,94 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
   },
 ];
 
+/**
+ * Words people use for a whole page instead of its label, so a setup search
+ * such as "pair phone" or "dark mode" also offers the page that holds it.
+ */
+const SETTINGS_SECTION_SEARCH_TERMS: Partial<Record<SettingsPath, ReadonlyArray<string>>> = {
+  "/settings/general": ["defaults", "updates", "about", "version"],
+  "/settings/appearance": ["theme", "dark mode", "light mode", "colors", "fonts"],
+  "/settings/keybindings": ["shortcuts", "hotkeys"],
+  "/settings/archived": ["archive", "restore"],
+  "/settings/providers": ["sign in", "login", "accounts", "claude", "codex", "cursor"],
+  "/settings/tools": ["mcp"],
+  "/settings/connections": [
+    "pair",
+    "add computer",
+    "add machine",
+    "phone",
+    "remote access",
+    "tailscale",
+    "network",
+  ],
+  "/settings/storage": ["disk", "cleanup"],
+  "/settings/source-control": ["git", "github", "pull requests"],
+  "/settings/integrations": ["integrations", "simulators"],
+};
+
+/** The sidebar group a page sits in, shown under page results. */
+export function settingsNavGroupLabel(path: SettingsPath): string | null {
+  return SETTINGS_NAV_GROUPS.find((group) => group.paths.includes(path))?.label ?? null;
+}
+
+function searchWords(value: string): ReadonlyArray<string> {
+  return normalizeSearchText(value)
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((word) => word.length > 0);
+}
+
+/**
+ * Pages among `paths` (the ones the sidebar shows) whose label or common
+ * alias words start with every query word, in sidebar order.
+ */
+export function searchSettingsSections(
+  query: string,
+  paths: ReadonlyArray<SettingsPath>,
+): ReadonlyArray<SettingsPath> {
+  const normalizedQuery = normalizeSearchText(query);
+  // One letter would offer half the sidebar; settings results still cover it.
+  if (normalizedQuery.length < 2) return [];
+  const queryTokens = searchWords(normalizedQuery);
+  if (queryTokens.length === 0) return [];
+  return paths.filter((path) => {
+    const words = [
+      ...searchWords(SETTINGS_SECTION_LABELS[path]),
+      ...(SETTINGS_SECTION_SEARCH_TERMS[path] ?? []).flatMap(searchWords),
+    ];
+    return queryTokens.every((token) => words.some((word) => word.startsWith(token)));
+  });
+}
+
+export type SettingsSearchResult =
+  | { readonly kind: "page"; readonly to: SettingsPath }
+  | { readonly kind: "setting"; readonly item: SettingsSearchItem };
+
+/**
+ * Matching pages first, then matching settings. A setting that only repeats
+ * a listed page's own title is dropped so the page appears once.
+ */
+export function searchSettingsAndSections(
+  query: string,
+  items: ReadonlyArray<SettingsSearchItem>,
+  paths: ReadonlyArray<SettingsPath>,
+): ReadonlyArray<SettingsSearchResult> {
+  const pages = searchSettingsSections(query, paths);
+  const pageSet = new Set(pages);
+  return [
+    ...pages.map((to) => ({ kind: "page" as const, to })),
+    ...searchSettings(query, items)
+      .filter(
+        (item) =>
+          !(
+            pageSet.has(item.to) &&
+            normalizeSearchText(item.title) ===
+              normalizeSearchText(SETTINGS_SECTION_LABELS[item.to])
+          ),
+      )
+      .map((item) => ({ kind: "setting" as const, item })),
+  ];
+}
+
 /** Anchor id of the first row bound to `command` on the Keybindings page. */
 export function keybindingSearchAnchorId<Command extends KeybindingCommand>(command: Command) {
   return `keybinding-${command}` as const;
@@ -301,6 +389,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "harness-comparison",
+    title: "Session configuration · Compare computers",
+    to: "/settings/general",
+    scope: "project-defaults",
+    searchTerms: [
+      "computers differences versions compaction context auto compact instructions skills capabilities effort",
+    ],
+  },
+  {
     id: "auto-model",
     title: "Auto model suggestions",
     to: "/settings/general",
@@ -313,7 +410,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Ask a decision model",
     to: "/settings/general",
     searchTerms: [
-      "auto model decision system one openrouter zero data retention zdr privacy first message smarter suggestion",
+      "auto model decision system one openrouter perplexity gemini decision 2 ai studio zero data retention zdr privacy first message smarter suggestion",
     ],
   },
   {
@@ -658,6 +755,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["command menu dollar $ slash /"],
   },
   {
+    id: "composer-autocorrect",
+    title: "Fix typos as you type",
+    to: "/settings/chats",
+    searchTerms: ["autocorrect auto correct spelling spell check typo mistakes keyboard"],
+  },
+  {
     id: "composer-rich-text",
     title: "Rich text composer",
     to: "/settings/chats",
@@ -988,10 +1091,10 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "shared-keys",
-    title: "Shared keys",
+    title: "Provider credentials",
     to: "/settings/providers",
     searchTerms: [
-      "shared API keys OpenRouter OpenCode Go token paste once reuse harness provider variables environment",
+      "shared keys provider sign-ins API keys OpenRouter OpenCode Go token paste once reuse harness provider variables environment",
     ],
     providerSettingsOnly: true,
   },
@@ -1025,6 +1128,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Keep the server awake while agents work",
     to: "/settings/general",
     searchTerms: ["sleep caffeinate systemd inhibit prevent idle awake server headless npx"],
+  },
+  {
+    id: "background-compaction",
+    title: "Background compaction",
+    to: "/settings/general",
+    searchTerms: [
+      "long chat context window summaries async shrink compress claude codex opencode pi",
+    ],
   },
   {
     id: "keep-idle-claude-chats-warm",
@@ -1348,13 +1459,17 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/connections",
     searchTerms: [
       "connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint",
+      "pair phone iphone android mobile",
     ],
   },
   {
     id: "remote-environments",
     title: "Environments",
     to: "/settings/connections",
-    searchTerms: ["add pair backend host code ssh config agent tunnel saved sshcode connect"],
+    searchTerms: [
+      "add pair backend host code ssh config agent tunnel saved sshcode connect",
+      "add computer machine remote",
+    ],
   },
   {
     id: "load-balancing",
@@ -1429,6 +1544,7 @@ const MOVED_SETTINGS_TARGETS: Partial<Record<SettingsPath, ReadonlySet<string>>>
     "diff-layout",
     "proactive-panels",
     "skills-in-slash-menu",
+    "composer-autocorrect",
     "composer-rich-text",
     "composer-collapse",
     "send-shortcut",

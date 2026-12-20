@@ -20,7 +20,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { createModelCapabilities } from "@t3tools/shared/model";
+import { createModelCapabilities, reportedContextWindow } from "@t3tools/shared/model";
 
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import {
@@ -227,8 +227,10 @@ export function buildGrokModelCapabilities(
 ): ModelCapabilities {
   const reasoning = grokReasoningOptionsFromModel(model);
   const fast = fastMode === undefined ? [] : [grokFastModeDescriptor(fastMode)];
-  return reasoning.options.length > 0 || fast.length > 0
+  const contextWindow = reportedContextWindow(model);
+  return reasoning.options.length > 0 || fast.length > 0 || contextWindow !== undefined
     ? createModelCapabilities({
+        contextWindow,
         optionDescriptors: [
           ...(reasoning.options.length > 0
             ? [

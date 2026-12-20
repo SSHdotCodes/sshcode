@@ -158,7 +158,16 @@ function RankingChip({
       className={`max-w-full flex-row items-center gap-2 rounded-xl border border-border-subtle bg-grouped-card px-3 py-2.5 ${tier === null ? "opacity-60" : ""}`}
     >
       {provider ? (
-        <ProviderIcon provider={provider.driver} iconUrl={provider.iconUrl} size={18} />
+        <ProviderIcon
+          model={
+            "family" in entry
+              ? { family: entry.family, slug: row.modelLabel ?? entry.label }
+              : entry.selection.model
+          }
+          provider={provider.driver}
+          iconUrl={provider.iconUrl}
+          size={18}
+        />
       ) : null}
       <View className="min-w-0 shrink">
         <Text numberOfLines={1} className="text-sm font-t3-medium">

@@ -1,3 +1,4 @@
+import { useSubagentTakeover } from "./useSubagentTakeover";
 import { usePrivacyLabel, usePrivacyMode } from "../../state/use-privacy-mode";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useUiMode } from "../discord/useUiMode";
@@ -19,6 +20,10 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useThreadShell } from "../../state/entities";
 import type { ScreenHeaderMenu, ScreenHeaderMenuItem } from "../../components/ScreenHeader.types";
 import { useWorkspaceListNavigation } from "../workspace/useAndroidWorkspaceNavigation";
+import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
+import { SubagentTakeoverSheet } from "./SubagentTakeoverSheet";
+import type { ThreadChatMenuItem } from "./threadChatMenu";
+import { useThreadChatMenu } from "./useThreadChatMenu";
 
 function androidLinkMenuItems(
   items: ReadonlyArray<import("./useThreadLinkMenu").ThreadLinkMenuItem>,
@@ -37,6 +42,30 @@ function androidLinkMenuItems(
           title: item.label,
           icon: item.icon,
           onPress: () => void handle(item.id),
+        },
+  );
+}
+
+function androidChatMenuItems(
+  items: ReadonlyArray<ThreadChatMenuItem>,
+  handle: (id: string) => void,
+): ScreenHeaderMenu["items"] {
+  return items.map((item) =>
+    item.items
+      ? {
+          id: item.id,
+          title: item.label,
+          icon: item.icon,
+          items: androidChatMenuItems(item.items, handle),
+        }
+      : {
+          id: item.id,
+          title: item.label,
+          icon: item.icon,
+          ...(item.subtitle === undefined ? {} : { subtitle: item.subtitle }),
+          ...(item.disabled ? { disabled: true } : {}),
+          ...(item.checked === undefined ? {} : { selected: item.checked }),
+          onPress: () => handle(item.id),
         },
   );
 }
@@ -82,12 +111,33 @@ export function ThreadHeader(
     (() => {
       if (linkPeer !== null) openThread(linkPeer);
     });
+  const headerEnvironmentId = EnvironmentId.make(props.gitControls.environmentId);
+  // iOS keeps it in its native More menu.
+  const takeover = useSubagentTakeover(
+    headerEnvironmentId,
+    Platform.OS === "android" ? headerThread : null,
+  );
   const archiveChat = props.onArchiveChat;
+  // Offered where Archive is: this connection can change the chat and it is still here.
+  const chatMenu = useThreadChatMenu(headerThread, archiveChat !== undefined);
   // Android's chat menu; iOS puts the same items in its native More menu.
   const androidMenus = useMemo<ReadonlyArray<ScreenHeaderMenu>>(() => {
     const items: ScreenHeaderMenuItem[] = [
       ...androidLinkMenuItems(linkMenu.items, linkMenu.handle),
     ];
+    if (takeover !== null)
+      items.push({
+        id: "take-over-subagents",
+        title: takeover.label,
+        icon: "arrow.down.to.line",
+        onPress: takeover.onPress,
+      });
+    if (chatMenu.items.length > 0)
+      items.push({
+        id: "chat-actions",
+        inline: true,
+        items: androidChatMenuItems(chatMenu.items, chatMenu.handle),
+      });
     if (archiveChat !== undefined)
       items.push({
         id: "archive-chat",
@@ -95,11 +145,14 @@ export function ThreadHeader(
         icon: "archivebox",
         onPress: archiveChat,
       });
+    if (chatMenu.deleteItem !== null)
+      items.push(...androidChatMenuItems([chatMenu.deleteItem], chatMenu.handle));
     return items.length === 0 ? [] : [{ title: "More", icon: "ellipsis.circle", items }];
-  }, [linkMenu, archiveChat]);
+  }, [linkMenu, takeover, archiveChat, chatMenu.items, chatMenu.deleteItem, chatMenu.handle]);
   const native = useThreadHeaderOptions({
     ...props,
     headerColor: themeVariables["--color-header"],
+    chatMenu,
   });
   const { visibleHeaderItems } = native;
   const androidHeaderActions = useMemo<ReadonlyArray<ScreenHeaderAction>>(() => {
@@ -264,6 +317,10 @@ export function ThreadHeader(
         hideBottomBorder
       />
       {native.fallback}
+      {chatMenu.customSnoozeOpen ? (
+        <CustomSnoozeSheet onClose={chatMenu.closeCustomSnooze} onSnooze={chatMenu.snoozeUntil} />
+      ) : null}
+      {takeover?.picker ? <SubagentTakeoverSheet picker={takeover.picker} /> : null}
     </>
   );
 }

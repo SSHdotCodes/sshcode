@@ -4,7 +4,7 @@ import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
 import { CLAUDE_RC_TAB } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
 import type { ReactNode } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
@@ -20,6 +20,7 @@ import {
 } from "../overview/useOverview";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { useWorkflowsEnabled } from "../workflows/state";
+import { compactMachineLabel } from "./machineTabLabels";
 
 /** The neutral fill of the chosen tab: the same quiet fill as the open chat's row. */
 function chosenFill(dark: boolean) {
@@ -50,6 +51,8 @@ export function HomeControlRow(props: {
   const { chatTabs } = props;
   const dark = useAppearancePreferences().themeAppearance === "dark";
   const environmentLabels = useEnvironmentDisplayLabels();
+  const { width } = useWindowDimensions();
+  const narrow = props.compact || width < 520;
   const privateLabel = usePrivacyLabel();
   const terminalOpen = chatTabs.enabled && chatTabs.selected === CLAUDE_RC_TAB;
   const namedTabOpen = chatTabs.selected !== ALL_CHATS_TAB && !terminalOpen;
@@ -113,7 +116,7 @@ export function HomeControlRow(props: {
     const chosen = !terminalOpen && props.selectedMachine === id && (id !== null || !namedTabOpen);
     return tab({
       key: id ?? "all",
-      label,
+      label: narrow ? compactMachineLabel(label, environmentLabels) : label,
       accessibilityLabel: `${id === null ? "All chats" : label}${countsKnown && summary.needsYou ? `, ${summary.needsYou} need you` : ""}${countsKnown && summary.unread ? ", unread" : ""}`,
       chosen,
       mark: countsKnown && summary.needsYou ? "attention" : null,

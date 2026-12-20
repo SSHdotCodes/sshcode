@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - cleanup uses Node's retrying rm, which the FileSystem service does not expose.
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
 import { vi } from "vite-plus/test";
+import * as Cache from "effect/Cache";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
@@ -15,19 +16,29 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
+import { remainingPercentLabel } from "@t3tools/shared/usageLimits";
 
 import {
+  awaitClaudeLoginRenewal,
   buildClaudeCapabilitiesProbeQueryOptions,
+  checkClaudeProviderStatus,
+  makeClaudeCapabilitiesCache,
   spawnClaudeProbeThroughEnv,
   CLAUDE_CAPABILITIES_PROBE_SETTING_SOURCES,
   CLAUDE_USAGE_TIMEOUT_MS,
   makeClaudeWorkspaceSnapshots,
   probeClaudeCapabilities,
+  probeClaudeCapabilitiesWithFallbackToken,
 } from "./ClaudeProvider.ts";
+import { makeClaudeLoginFallback } from "./Drivers/ClaudeLogin.ts";
+import { claudeRateLimitEventToUpdate } from "./claudeUsageLimits.ts";
 import {
   CLAUDE_BTW_SLASH_COMMAND,
   COMPACT_SLASH_COMMAND,
@@ -526,6 +537,214 @@ it.effect("preserves initialized capabilities when optional usage times out", ()
     assert.equal(capabilities?.usage, undefined);
     // Claude Code ends the request itself once its input closes.
     assert.equal(abortSignal?.aborted, false);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const planAccount = { email: "plan@example.com", subscriptionType: "max", tokenSource: "oauth" };
+const noLimits = { rate_limits_available: false, rate_limits: null };
+const planLimits = {
+  rate_limits_available: true,
+  rate_limits: { five_hour: { utilization: 60, resets_at: null } },
+};
+
+const makeStatusCheck = Effect.fnUntraced(function* (
+  calls: Parameters<typeof fakeProbeQuery>[1],
+  options: {
+    environment?: NodeJS.ProcessEnv;
+    fallbackToken?: string;
+    process?: Parameters<typeof fakeProbeQuery>[2];
+  } = {},
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-status-" });
+  const query = vi
+    .spyOn(ClaudeSdk, "query")
+    .mockImplementation((input) => fakeProbeQuery(input, calls, options.process));
+  yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+  const settings = decodeClaudeSettings({ homePath, enabled: true });
+  const environment = options.environment ?? {};
+  const cache = yield* makeClaudeCapabilitiesCache((startup) =>
+    probeClaudeCapabilitiesWithFallbackToken(
+      settings,
+      environment,
+      options.fallbackToken,
+      homePath,
+      startup,
+    ),
+  );
+  const check = checkClaudeProviderStatus(
+    settings,
+    () => Cache.get(cache, homePath),
+    environment,
+    homePath,
+    undefined,
+    undefined,
+    undefined,
+    () => Effect.succeed(Result.succeed(Option.some({ code: 0, stdout: "2.1.330", stderr: "" }))),
+  );
+  return { check, query, homePath };
+});
+
+it.effect.each([true, false])(
+  "a missing login is superseded only by an endpoint response, fresh=%s",
+  (fresh) =>
+    Effect.gen(function* () {
+      let signedIn = false;
+      const { check, query } = yield* makeStatusCheck({
+        initializationResult: async () => ({
+          account: signedIn
+            ? planAccount
+            : { tokenSource: "none", apiKeySource: "none", apiProvider: "firstParty" },
+        }),
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+          ...planLimits,
+          rate_limits: { ...planLimits.rate_limits, ...(fresh ? { model_scoped: [] } : {}) },
+        }),
+      });
+      assert.equal((yield* check).auth.status, fresh ? "authenticated" : "unauthenticated");
+      assert.equal(query.mock.calls.length, fresh ? 1 : 2);
+      // A real sign-out must be rechecked on the next refresh.
+      signedIn = true;
+      assert.equal((yield* check).auth.status, "authenticated");
+      assert.equal(query.mock.calls.length, fresh ? 1 : 3);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["login", "plan limits", "account metadata"])(
+  "confirms missing %s once after startup renewal before using a saved token",
+  (missing) =>
+    Effect.gen(function* () {
+      const renewing = yield* Deferred.make<void>();
+      const renewal = Promise.withResolvers<void>();
+      let ready = false;
+      const { check, query, homePath } = yield* makeStatusCheck(
+        {
+          initializationResult: async () => {
+            if (!ready && missing === "account metadata") return {};
+            return {
+              account: !ready && missing === "login" ? { tokenSource: "none" } : planAccount,
+            };
+          },
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () =>
+            ready ? planLimits : noLimits,
+        },
+        {
+          fallbackToken: "saved-fallback",
+          process: {
+            exit: renewal.promise,
+            onInputEnded: () => Deferred.doneUnsafe(renewing, Effect.void),
+            onExit: () => {
+              ready = true;
+            },
+          },
+        },
+      );
+      const readLogin = vi.fn(() => (ready ? { expiresAt: 10_000_000 } : undefined));
+      const login = yield* makeClaudeLoginFallback(
+        "saved-fallback",
+        Effect.sync(readLogin),
+        awaitClaudeLoginRenewal(homePath),
+      );
+      const first = yield* check.pipe(Effect.forkChild);
+      yield* Deferred.await(renewing);
+      const second = yield* check.pipe(Effect.forkChild);
+      const status = yield* login.usingToken.pipe(Effect.forkChild);
+      const launch = yield* login
+        .environment({ CLAUDE_CONFIG_DIR: homePath })
+        .pipe(Effect.forkChild);
+      yield* awaitClaudeLoginRenewal(homePath + "-other");
+      yield* TestClock.adjust("10 seconds");
+      assert.isUndefined(launch.pollUnsafe());
+      assert.equal(readLogin.mock.calls.length, 0);
+      assert.equal(query.mock.calls.length, 1);
+      renewal.resolve();
+      assert.isFalse(yield* Fiber.join(status));
+      assert.deepEqual(yield* Fiber.join(launch), { CLAUDE_CONFIG_DIR: homePath });
+      assert.equal(readLogin.mock.calls.length, 1);
+      for (const result of [yield* Fiber.join(first), yield* Fiber.join(second), yield* check]) {
+        assert.equal(result.auth.status, "authenticated");
+        assert.isUndefined(result.usageLimits?.unavailable);
+        assert.equal(remainingPercentLabel(result.usageLimits!.windows[0]!), "40%");
+      }
+      assert.equal(query.mock.calls.length, 2);
+      assert.isUndefined(query.mock.calls[1]![0].options?.env?.CLAUDE_CODE_OAUTH_TOKEN);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a failed login confirmation stays unknown until a fresh check succeeds", () =>
+  Effect.gen(function* () {
+    let attempts = 0;
+    const { check } = yield* makeStatusCheck({
+      initializationResult: async () => {
+        attempts++;
+        if (attempts === 2) throw new Error("startup interrupted");
+        return { account: attempts === 1 ? { tokenSource: "none" } : planAccount };
+      },
+    });
+    const first = yield* check;
+    assert.equal(first.auth.status, "unknown");
+    assert.isTrue(first.refreshing);
+    assert.equal((yield* check).auth.status, "authenticated");
+    assert.equal(attempts, 3);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "a missing subscription reading accepts live limits and does not survive the next check",
+  () =>
+    Effect.gen(function* () {
+      let ready = false;
+      const { check, query } = yield* makeStatusCheck({
+        initializationResult: async () => ({ account: planAccount }),
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () =>
+          ready ? planLimits : noLimits,
+      });
+      const initial = yield* check;
+      assert.equal(initial.auth.status, "authenticated");
+      assert.equal(initial.usageLimits?.unavailable?.reason, "probeFailed");
+      assert.equal(query.mock.calls.length, 2);
+      const update = claudeRateLimitEventToUpdate(
+        { status: "allowed", rateLimitType: "five_hour", utilization: 0.6 },
+        { overageIncluded: undefined },
+      );
+      const live = applyUsageLimitsUpdate({
+        previous: initial.usageLimits,
+        update: update!,
+        checkedAt: initial.checkedAt,
+      });
+      assert.equal(remainingPercentLabel(live!.windows[0]!), "40%");
+      assert.isUndefined(live?.unavailable);
+      ready = true;
+      assert.equal((yield* check).usageLimits?.windows[0]?.usedPercent, 60);
+      assert.equal(query.mock.calls.length, 3);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  {
+    name: "API key",
+    account: { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" },
+    environment: {},
+  },
+  {
+    name: "third party",
+    account: { ...planAccount, apiProvider: "vertex" as const },
+    environment: {},
+  },
+  {
+    name: "setup token",
+    account: planAccount,
+    environment: { CLAUDE_CODE_OAUTH_TOKEN: "saved-token" },
+  },
+])("keeps genuinely unsupported Claude limits for $name", ({ account, environment }) =>
+  Effect.gen(function* () {
+    const { check, query } = yield* makeStatusCheck(
+      { initializationResult: async () => ({ account }) },
+      { environment },
+    );
+    assert.equal((yield* check).usageLimits?.unavailable?.reason, "unsupported");
+    yield* check;
+    assert.equal(query.mock.calls.length, 1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

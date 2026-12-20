@@ -10,6 +10,7 @@ import { ModelPickerColumnHeader, moveBetweenLevels } from "./ModelPickerReasoni
 export type ModelPickerRunsInRoute = {
   readonly key: string;
   readonly label: string;
+  readonly wrapLabel?: boolean;
   readonly driverKind: ProviderDriverKind;
   readonly displayName: string;
   readonly acpRegistryAgentId?: string | undefined;
@@ -66,7 +67,13 @@ function RouteRow(props: {
           className="size-3.5"
           iconClassName="size-3.5"
         />
-        <span className="min-w-0 flex-1 truncate" data-model-picker-route-name="true">
+        <span
+          className={cn(
+            "min-w-0 flex-1",
+            route.wrapLabel ? "whitespace-normal text-balance" : "truncate",
+          )}
+          data-model-picker-route-name="true"
+        >
           {route.label}
         </span>
         {route.health?.outOfCredit ? (

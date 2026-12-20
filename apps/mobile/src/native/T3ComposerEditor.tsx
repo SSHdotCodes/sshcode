@@ -20,6 +20,7 @@ export function ComposerEditor({
   readResetGeneration: _readResetGeneration,
   enterBehavior: _enterBehavior,
   readOnly = false,
+  fixTypos: _fixTypos,
   ...props
 }: ComposerEditorProps) {
   const inputRef = useRef<TextInputInstance>(null);

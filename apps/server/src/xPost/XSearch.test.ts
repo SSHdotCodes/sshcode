@@ -112,15 +112,10 @@ it("renders API posts with author, time, counts, full text and link", () => {
   expect(XSearch.renderXApiPosts("not json")).toBeUndefined();
 });
 
-it.effect("answers from the X API when a key is saved, without starting Grok", () =>
+it.effect("uses the paid recent endpoint when no Grok searcher is enabled", () =>
   Effect.gen(function* () {
     const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(reply));
-    const posts = yield* search(
-      "from:testingcatalog",
-      key(" fake-bearer "),
-      grok(Effect.die("Grok must not run")),
-      fetch,
-    );
+    const posts = yield* search("from:testingcatalog", key(" fake-bearer "), noGrok, fetch);
     expect(posts).toContain("https://x.com/testingcatalog/status/2120186956642468232");
     const [url, init] = fetch.mock.calls[0]!;
     expect(String(url)).toContain("query=from%3Atestingcatalog+-is%3Aretweet");
@@ -128,33 +123,134 @@ it.effect("answers from the X API when a key is saved, without starting Grok", (
   }),
 );
 
-it.effect("returns an empty recent search without starting Grok", () =>
+it.effect("answers ordinary and empty searches without reading a key or calling the X API", () =>
   Effect.gen(function* () {
-    const callGrok = vi.fn(() => "Grok result");
-    const nothing = async () => new Response(encodeJson({ meta: { result_count: 0 } }));
-    const posts = yield* search("zzqx", key("k"), grok(Effect.sync(callGrok)), nothing);
-    expect(callGrok).toHaveBeenCalledTimes(0);
-    expect(posts).toBe(
-      "No posts in the last 7 days. For older posts, call search_x again with deep: true (slower, 1-4 min).",
-    );
+    const shared = vi.fn(() => Effect.succeed(Redacted.make("fixture")));
+    const saved = Layer.mock(ApiKeyStore.ApiKeyStore)({ shared });
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(reply));
+    for (const answer of ["@xai · Grok result", "No matching posts on X."]) {
+      const fromGrok = grok(Effect.succeed(answer));
+      expect(yield* search("grok", saved, fromGrok, fetch)).toContain(answer);
+      expect(yield* search("grok", saved, fromGrok, fetch, true)).toContain(answer);
+    }
+    expect(shared).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
   }),
 );
 
-it.effect("falls back to Grok when the API refuses, gives no usable answer or has no key", () =>
+it.effect("keeps an empty recent API response when Grok is disabled", () =>
   Effect.gen(function* () {
-    const fromGrok = grok(Effect.succeed("@xai · post from Grok"));
-    const refused = async () => new Response("{}", { status: 400 });
-    const recent = `@xai · post from Grok${"\n\nLast 7 days only; deep: true searches all dates."}`;
-    expect(yield* search("min_faves:100 grok", key("k"), fromGrok, refused)).toBe(recent);
-    const errorReply = encodeJson({ meta: { result_count: 0 }, errors: [{ title: "refused" }] });
-    for (const body of ["invalid json", "{}", errorReply]) {
-      expect(yield* search("grok", key("k"), fromGrok, async () => new Response(body))).toBe(
-        recent,
-      );
+    const disabled = vi.fn(() => Effect.succeed("disabled"));
+    const registry = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+      listInstances: Effect.succeed([
+        { enabled: false, xSearch: disabled },
+        { enabled: true },
+      ] as unknown as ProviderInstance[]),
+    });
+    const nothing = vi.fn<typeof globalThis.fetch>(
+      async () => new Response(encodeJson({ meta: { result_count: 0 } })),
+    );
+    const posts = yield* search("zzqx", key("k"), registry, nothing);
+    expect(disabled).not.toHaveBeenCalled();
+    expect(nothing).toHaveBeenCalledTimes(1);
+    expect(posts).toContain("No posts in the last 7 days.");
+  }),
+);
+
+const failedSearch = (account: string) =>
+  Effect.fail(
+    new ProviderDriverError({
+      driver: ProviderDriverKind.make("grok"),
+      instanceId: ProviderInstanceId.make(account),
+      detail: "Unavailable",
+    }),
+  );
+
+it.effect(
+  "charges at most once and only after all Grok accounts fail, including both history windows",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T19:00:00Z"));
+      const attempts: string[] = [];
+      const accounts = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+        listInstances: Effect.succeed(
+          ["first", "second"].map(
+            (name) =>
+              ({
+                enabled: true,
+                xSearch: (q: string) =>
+                  Effect.suspend(() => {
+                    attempts.push(name + (q.includes("until:") ? "-older" : "-recent"));
+                    return failedSearch(name);
+                  }),
+              }) as unknown as ProviderInstance,
+          ),
+        ),
+      });
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+        attempts.push("api");
+        return new Response(reply);
+      });
+      for (const deep of [false, true]) {
+        attempts.length = 0;
+        fetch.mockClear();
+        const posts = yield* search("from:a", key("k"), accounts, fetch, deep, unreadable, true);
+        expect(posts).toContain("Carbon & Argon");
+        expect(attempts.at(-1)).toBe("api");
+        expect(attempts.slice(0, -1).sort()).toEqual(
+          deep
+            ? ["first-older", "first-recent", "second-older", "second-recent"]
+            : ["first-recent", "second-recent"],
+        );
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(new URL(String(fetch.mock.calls[0]?.[0])).pathname).toBe(
+          deep ? "/2/tweets/search/all" : "/2/tweets/search/recent",
+        );
+      }
+    }),
+);
+
+it.effect("keeps partial history results, including empty ones, without a paid search", () =>
+  Effect.gen(function* () {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(reply));
+    for (const olderWorks of [false, true]) {
+      const registry = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+        listInstances: Effect.succeed([
+          {
+            enabled: true,
+            xSearch: (q: string) =>
+              q.includes("until:") === olderWorks
+                ? Effect.succeed("No matching posts on X.")
+                : failedSearch("first"),
+          } as unknown as ProviderInstance,
+        ]),
+      });
+      const posts = yield* search("from:a", key("k"), registry, fetch, true);
+      expect(posts).toContain("No matching posts on X.");
+      expect(posts).toContain("Unavailable");
     }
-    const offline = vi.fn<typeof globalThis.fetch>().mockRejectedValue(new TypeError("offline"));
-    expect(yield* search("grok", key("k"), fromGrok, offline)).toBe(recent);
-    expect(yield* search("grok", key(undefined), fromGrok)).toBe(recent);
+    expect(fetch).not.toHaveBeenCalled();
+  }),
+);
+
+it.effect("reports an invalid or offline backup without repeating the paid call", () =>
+  Effect.gen(function* () {
+    const errorReply = encodeJson({ meta: { result_count: 0 }, errors: [{ title: "refused" }] });
+    for (const body of ["invalid json", "{}", errorReply, undefined]) {
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+        if (body === undefined) throw new TypeError("offline");
+        return new Response(body);
+      });
+      const failure = yield* search("from:a", key("k"), grok(failedSearch("first")), fetch).pipe(
+        Effect.flip,
+      );
+      expect(failure._tag).toBe("XSearchError");
+      if (failure._tag === "XSearchError") {
+        expect(failure.detail).toContain("Unavailable");
+        expect(failure.detail).toContain("X API");
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
   }),
 );
 
@@ -186,8 +282,7 @@ it.effect("reports the cause when no provider can answer", () =>
       yield* search("grok", key(undefined), noGrok, undefined, true).pipe(Effect.flip),
     ).toMatchObject({
       reason: "unavailable",
-      message:
-        "Searching older X posts needs Grok Build switched on and signed in (Settings > Providers).",
+      message: XSearch.X_SEARCH_UNAVAILABLE,
     });
     const noCredits = async () => new Response("{}", { status: 402 });
     expect(
@@ -211,6 +306,8 @@ it("sends history searches to the archive from X's first post unless since: says
   expect(XSearch.isXHistorySearch("nemotron since:2026-11-01", NOW)).toBe(true);
   expect(XSearch.isXHistorySearch("nemotron since:2026-11-22", NOW)).toBe(false);
   expect(XSearch.isXHistorySearch("nemotron", NOW)).toBe(false);
+  expect(XSearch.isXHistorySearch("nemotron until:2026-11-01", NOW)).toBe(true);
+  expect(XSearch.isXHistorySearch("nemotron until:2026-11-25", NOW)).toBe(false);
 });
 
 it("adds a Grok search ending six days back unless the bounds already settle the index", () => {
@@ -226,16 +323,10 @@ it("adds a Grok search ending six days back unless the bounds already settle the
   expect(XSearch.grokXSearchQueries("x since:2026-11-22", NOW)).toEqual(["x since:2026-11-22"]);
 });
 
-it.effect("answers a deep search from the archive without starting Grok", () =>
+it.effect("uses the paid archive only as backup for a history query", () =>
   Effect.gen(function* () {
     const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(reply));
-    const posts = yield* search(
-      "from:testingcatalog",
-      key("k"),
-      grok(Effect.die("Grok must not run")),
-      fetch,
-      true,
-    );
+    const posts = yield* search("from:testingcatalog", key("k"), noGrok, fetch, true);
     expect(posts).not.toContain("Last 7 days");
     expect(String(fetch.mock.calls[0]![0])).toContain("/2/tweets/search/all?");
   }),
@@ -373,6 +464,7 @@ const twoGrokAccounts = (balanceAccounts: boolean) =>
         ),
       ),
     });
+    const paid = vi.fn<typeof globalThis.fetch>(async () => new Response(reply));
     const program = Effect.gen(function* () {
       const xSearch = yield* XSearch.XSearch;
       const first = yield* xSearch.search("from:a");

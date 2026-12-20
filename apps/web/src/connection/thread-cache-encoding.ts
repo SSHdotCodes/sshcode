@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -26,57 +27,62 @@ function compactSnapshot<Projection extends Schema.Top>(projection: Projection) 
 }
 const CompactStoredThreadSnapshot = compactSnapshot(OrchestrationV2ThreadProjection);
 
-// The reducer preserves unchanged rows by reference. Never cache a failed
-// encode or use a row's identifier to infer that its contents are unchanged.
+// Live projections are immutable. Keep only the last few MiB of serialized
+// blocks per array. A changed row invalidates its whole block, even if its id
+// is unchanged. No failed block can be reused.
+const BLOCK_SIZE = 32;
+const CACHE_CHARS = 8 * 1024 * 1024;
 function memoizeRows<Row extends object>(
-  encode: (rows: readonly Row[]) => Effect.Effect<unknown, Schema.SchemaError>,
+  encode: (rows: readonly Row[]) => Effect.Effect<string, Schema.SchemaError>,
 ) {
-  const canonical = new WeakMap<Row, unknown>();
-  const omitted = new WeakMap<Row, unknown>();
-  return Effect.fnUntraced(function* (
-    rows: readonly Row[],
-    source?: (row: Row, index: number) => Row,
-  ) {
-    const missing: Row[] = [];
-    const positions: number[] = [];
-    const result = rows.map((row, index) => {
-      const key = source?.(row, index) ?? row;
-      const cached = (row === key ? canonical : omitted).get(key);
-      if (cached === undefined) {
-        missing.push(row);
-        positions.push(index);
+  type Block = { readonly rows: readonly Row[]; readonly json: string };
+  let previous: readonly Block[] = [];
+  return Effect.fnUntraced(function* (rows: readonly Row[], checkpoint: Effect.Effect<void>) {
+    const blocks: Block[] = [];
+    let json = "[";
+    for (let start = 0; start < rows.length; start += BLOCK_SIZE) {
+      const current = rows.slice(start, start + BLOCK_SIZE);
+      let block = previous[start / BLOCK_SIZE];
+      if (
+        !block ||
+        block.rows.length !== current.length ||
+        !current.every((row, index) => block!.rows[index] === row)
+      ) {
+        yield* checkpoint;
+        const encoded = yield* encode(current);
+        // The codec emits a JSON array. Keep only its elements, so adjacent
+        // blocks can be joined without parsing or escaping any user text.
+        block = { rows: current, json: encoded.slice(1, -1) };
       }
-      return cached;
-    });
-    if (missing.length) {
-      const fresh = (yield* encode(missing)) as readonly unknown[];
-      positions.forEach((index, n) => {
-        const row = missing[n]!;
-        const key = source?.(row, index) ?? row;
-        (key === row ? canonical : omitted).set(key, fresh[n]);
-        result[index] = fresh[n];
-      });
+      if (block.json) json += (json.length > 1 ? "," : "") + block.json;
+      if (json.length <= CACHE_CHARS) blocks.push(block);
     }
-    return result;
+    previous = blocks;
+    return json + "]";
   });
 }
 
-// Each row has already gone through its canonical codec. A second toCodecJson
-// on Schema.Unknown here would walk every cached object again.
-const EncodedRows = Schema.declare<ReadonlyArray<unknown>>(Array.isArray, {
-  toCodecJson: () => undefined,
-});
+// Supply fragments only for the three arrays encoded by their canonical
+// codecs above. The rest of the envelope still passes through its own schema.
+// In particular, a message that looks like JSON cannot substitute a field.
+function stringifyWith(value: object, fragments: ReadonlyMap<string, string>): string {
+  let json = "{";
+  for (const [key, field] of Object.entries(value)) {
+    const encoded = fragments.get(key) ?? JSON.stringify(field);
+    if (encoded !== undefined)
+      json += (json.length > 1 ? "," : "") + JSON.stringify(key) + ":" + encoded;
+  }
+  return json + "}";
+}
 
-const encodeCompact = Schema.encodeEffect(Schema.fromJsonString(CompactStoredThreadSnapshot));
 const encodeWithRows = Schema.encodeEffect(
-  Schema.fromJsonString(
-    compactSnapshot(
-      OrchestrationV2ThreadProjection.mapFields((fields) => ({
-        ...fields,
-        visibleTurnItems: EncodedRows,
-        messages: EncodedRows,
-      })),
-    ),
+  compactSnapshot(
+    OrchestrationV2ThreadProjection.mapFields((fields) => ({
+      ...fields,
+      visibleTurnItems: Schema.String,
+      messages: Schema.String,
+      turnItems: Schema.String,
+    })),
   ),
 );
 const decodeStored = Schema.decodeUnknownEffect(
@@ -100,57 +106,76 @@ function compactLocalItems(projection: OrchestrationV2ThreadProjection) {
 }
 
 const encodeMessages = Schema.encodeEffect(
-  Schema.toCodecJson(OrchestrationV2ThreadProjection.fields.messages),
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadProjection.fields.messages)),
 );
 const encodeVisible = Schema.encodeEffect(
-  Schema.toCodecJson(OrchestrationV2ThreadProjection.fields.visibleTurnItems),
+  Schema.fromJsonString(
+    Schema.toCodecJson(OrchestrationV2ThreadProjection.fields.visibleTurnItems),
+  ),
+);
+
+const encodeItems = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadProjection.fields.turnItems)),
 );
 
 /** Scoped to a live thread, so closing the chat releases its encoded copies. */
-export function makeStoredThreadSnapshotEncoder() {
+export function makeStoredThreadSnapshotEncoder(yieldToHost?: Effect.Effect<void>) {
   const messagesFor = memoizeRows<OrchestrationV2ConversationMessage>(encodeMessages);
   const visibleFor = memoizeRows<OrchestrationV2ProjectedTurnItem>(encodeVisible);
-  const firstRows = new WeakSet<OrchestrationV2ProjectedTurnItem>();
+  const itemsFor = memoizeRows<OrchestrationV2TurnItem>(encodeItems);
+  const omitted = new WeakMap<OrchestrationV2ProjectedTurnItem, OrchestrationV2ProjectedTurnItem>();
   return Effect.fnUntraced(function* (stored: typeof StoredOrchestrationThreadSnapshot.Type) {
+    let since = yield* Clock.currentTimeMillis;
+    const checkpoint =
+      yieldToHost === undefined
+        ? Effect.void
+        : Effect.gen(function* () {
+            if ((yield* Clock.currentTimeMillis) - since < 3) return;
+            yield* yieldToHost;
+            since = yield* Clock.currentTimeMillis;
+          });
+
     const projection = dedupeSnapshotBodies(stored.snapshot.projection);
     const compact = compactLocalItems(projection);
-    const record = {
+    const source = stored.snapshot.projection.visibleTurnItems;
+    // An unchanged message has two possible forms, with text or with
+    // textOmitted. Give only the latter a stable, distinct identity.
+    const rows = projection.visibleTurnItems.map((row, index) => {
+      const original = source[index]!;
+      if (
+        row === original ||
+        (row.item.type !== "user_message" && row.item.type !== "assistant_message")
+      )
+        return row;
+      const previous = omitted.get(original);
+      if (previous) return previous;
+      omitted.set(original, row);
+      return row;
+    });
+    const visibleTurnItems = yield* visibleFor(rows, checkpoint);
+    const messages = yield* messagesFor(projection.messages, checkpoint);
+    const turnItems = yield* itemsFor((compact ?? projection).turnItems, checkpoint);
+    yield* checkpoint;
+    const record = yield* encodeWithRows({
       ...stored,
       schemaVersion: WEB_THREAD_CACHE_SCHEMA_VERSION,
       snapshot: {
         ...stored.snapshot,
-        projection: compact ?? projection,
+        projection: { ...projection, messages, visibleTurnItems, turnItems },
         ...(compact === null ? {} : { turnItemsOmitLocalVisible: true as const }),
       },
-    } as const;
-
-    // A one-off save or a fresh history lacks reusable rows. Only populate
-    // the maps when a subsequent save shares the same first row.
-    const original = stored.snapshot.projection.visibleTurnItems;
-    const first = original[0];
-    if (!first || !firstRows.has(first)) {
-      const encoded = yield* encodeCompact(record);
-      if (first) firstRows.add(first);
-      return encoded;
-    }
-
-    // Only messages have exactly two forms: the original and a fresh row
-    // with its text omitted. These must not share an encoding if the message
-    // record changes. Other items can omit different combinations of fields,
-    // so key those by the actual row after deduplication.
-    const visibleTurnItems = yield* visibleFor(projection.visibleTurnItems, (row, index) =>
-      row.item.type === "user_message" || row.item.type === "assistant_message"
-        ? original[index]!
-        : row,
-    );
-    const messages = yield* messagesFor(projection.messages);
-    return yield* encodeWithRows({
-      ...record,
-      snapshot: {
-        ...record.snapshot,
-        projection: { ...record.snapshot.projection, visibleTurnItems, messages },
-      },
     });
+    // toCodecJson erases the projection struct's encoded type to Json.
+    const body = stringifyWith(
+      record.snapshot.projection as object,
+      new Map([
+        ["messages", messages],
+        ["turnItems", turnItems],
+        ["visibleTurnItems", visibleTurnItems],
+      ]),
+    );
+    const snapshot = stringifyWith(record.snapshot, new Map([["projection", body]]));
+    return stringifyWith(record, new Map([["snapshot", snapshot]]));
   });
 }
 

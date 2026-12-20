@@ -28,6 +28,15 @@ export const ServerProviderUsageWindow = Schema.Struct({
   usedPercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
   /** Recent measured rise, in percentage points per hour, when enough history exists. */
   recentPercentPerHour: Schema.optional(Schema.Finite.check(Schema.isGreaterThan(0))),
+  /** Live readings show no rise for at least 30 minutes. Omitted with insufficient history. */
+  recentUsageFlat: Schema.optional(Schema.Literal(true)),
+  /** Two adjacent half-hour samples normalized to percentage points per hour. */
+  recentPaceComparison: Schema.optional(
+    Schema.Struct({
+      previous: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+      latest: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    }),
+  ),
   /** Provider verdict, when known; a rounded 100% alone may still allow requests. */
   limited: Schema.optional(Schema.Boolean),
   resetsAt: Schema.optional(IsoDateTime),

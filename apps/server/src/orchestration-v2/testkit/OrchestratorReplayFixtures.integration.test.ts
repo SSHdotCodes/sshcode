@@ -322,9 +322,7 @@ describe("orchestrator replay fixtures", () => {
     writeAgentQualityArtifact(
       "expected-scenarios",
       ORCHESTRATOR_REPLAY_FIXTURES.flatMap((fixture) =>
-        fixture.name === "grok_auto_blocked_command"
-          ? []
-          : fixture.providers.map((provider) => `${fixture.name}/${provider.driver}`),
+        fixture.providers.map((provider) => `${fixture.name}/${provider.driver}`),
       ),
     ),
   );

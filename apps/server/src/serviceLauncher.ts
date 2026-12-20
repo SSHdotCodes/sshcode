@@ -134,7 +134,11 @@ function runCp(args: ReadonlyArray<string>): Promise<boolean> {
  * full copy. Anywhere cloning is unavailable, or `cp` fails, this is a
  * regular copy.
  */
-async function copyDatabaseFile(source: string, destination: string): Promise<void> {
+async function copyDatabaseFile(
+  source: string,
+  destination: string,
+  fallback: (source: string, destination: string) => Promise<void> = NodeFSP.copyFile,
+): Promise<void> {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const platform = process.platform;
   // `cp -c` replaces the destination with a new file, which would cut a
@@ -148,7 +152,14 @@ async function copyDatabaseFile(source: string, destination: string): Promise<vo
       : platform === "linux"
         ? ["--reflink=auto", source, destination]
         : undefined;
-  if (args === undefined || !(await runCp(args))) await NodeFSP.copyFile(source, destination);
+  if (args === undefined || !(await runCp(args))) await fallback(source, destination);
+}
+
+// A child-process copy: closing any descriptor this process opens on the database drops the snapshot's POSIX locks.
+async function copyWithoutOpening(source: string, destination: string): Promise<void> {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
+  if (process.platform === "win32") return NodeFSP.copyFile(source, destination);
+  if (!(await runCp([source, destination]))) throw new Error(`cp ${source} failed.`);
 }
 
 const GIB = 1024 ** 3;
@@ -261,6 +272,27 @@ export async function databaseBackupBlocker(
   return `Not enough free disk space to back up the database before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.`;
 }
 
+// A read transaction stops another process (a `t3` CLI command) closing the database from
+// checkpointing past the snapshot and deleting the WAL mid-copy. Leave out `-shm`: its backfill
+// count could make SQLite trust pages the copy caught mid-checkpoint.
+async function openDatabaseSnapshot(
+  dbPath: string,
+): Promise<{ readonly close: () => void } | undefined> {
+  const { DatabaseSync } = await import("node:sqlite");
+  // Another process opening or closing the database holds its locks briefly; wait as servers do.
+  const snapshot = new DatabaseSync(dbPath, { readOnly: true, timeout: 5_000 });
+  try {
+    snapshot.exec("BEGIN");
+    snapshot.prepare("SELECT count(*) FROM sqlite_schema").get();
+    return snapshot;
+  } catch (cause) {
+    snapshot.close();
+    // SQLITE_NOTADB: nothing SQLite can lock, so copy the files as they are.
+    if (cause instanceof Error && "errcode" in cause && cause.errcode === 26) return undefined;
+    throw cause;
+  }
+}
+
 /**
  * Snapshots the database once per update before the first trial. A completed
  * backup is never overwritten because a restarted launcher may be looking at
@@ -274,13 +306,26 @@ async function backupDatabaseOnce(baseDir: string, pending: PendingServiceUpdate
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
-    for (const suffix of DB_FILE_SUFFIXES) {
-      const source = `${pending.dbPath}${suffix}`;
-      if (suffix !== "" && !(await pathExists(source))) continue;
-      const destination = databaseBackupFile(stagingDir, suffix);
-      await copyDatabaseFile(source, destination);
-      await syncFile(destination);
+    // SQLite keeps -wal and -shm beside the resolved file, not beside a symlink to it.
+    const dbPath = await NodeFSP.realpath(pending.dbPath);
+    const snapshot = await openDatabaseSnapshot(dbPath);
+    try {
+      for (const suffix of DB_FILE_SUFFIXES) {
+        if (suffix === "-shm" && snapshot !== undefined) continue;
+        const source = `${dbPath}${suffix}`;
+        if (suffix !== "" && !(await pathExists(source))) continue;
+        const destination = databaseBackupFile(stagingDir, suffix);
+        await copyDatabaseFile(
+          source,
+          destination,
+          snapshot === undefined ? undefined : copyWithoutOpening,
+        );
+        await syncFile(destination);
+      }
+    } finally {
+      snapshot?.close();
     }
+    await syncDirectory(stagingDir);
     await NodeFSP.rename(stagingDir, backupDir);
     await syncDirectory(NodePath.dirname(backupDir));
   } catch (cause) {
@@ -657,10 +702,12 @@ export class Launcher {
 
   async #startTrial(pending: PendingServiceUpdate): Promise<void> {
     if (await this.#deferForDiskSpace(() => this.#startTrial(pending))) return;
-    // The previous child is dead here, so all three SQLite files are quiescent.
     try {
       await backupDatabaseOnce(this.#baseDir, pending);
-    } catch {
+    } catch (error) {
+      this.#log(
+        `[service-launcher] Backing up the database before the update failed: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
       await this.#returnToPrevious(pending, "failed", "db-backup-failed");
       return;
     }

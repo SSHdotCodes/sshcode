@@ -1,4 +1,4 @@
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type { OrchestrationV2Run, OrchestrationV2TurnItem, RunId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
 const RESTART_NOTICE_SUFFIX = ":signal:server-restart";
@@ -6,6 +6,30 @@ const RESTART_CONTINUATION_PREFIX = "message:restart-continuation:";
 const MESSAGE_ITEM_PREFIX = "turn-item:message:";
 /** A wake that starts this soon after the cut carried the chat on, like a resume. */
 const WAKE_CONTINUES_WITHIN_MS = 5 * 60_000;
+
+/** Restart recovery cancels the original run. The link on the successor
+ * distinguishes that cancellation from a person pressing Stop. */
+export function indexTimelineRuns<
+  T extends Pick<OrchestrationV2Run, "id" | "restartContinuationOfRunId">,
+>(runs: readonly T[] | undefined) {
+  const runsById = new Map<RunId, T>();
+  const resumed = new Set<RunId>();
+  for (const run of runs ?? []) {
+    runsById.set(run.id, run);
+    if (run.restartContinuationOfRunId) resumed.add(run.restartContinuationOfRunId);
+  }
+  return {
+    runsById,
+    stoppedLabel: (runId: RunId, duration: string | null) =>
+      resumed.has(runId)
+        ? duration
+          ? `Worked for ${duration} before restart`
+          : "Interrupted by restart"
+        : duration
+          ? `You stopped after ${duration}`
+          : "You stopped this response",
+  };
+}
 
 /** The message id a notification row was made from: `turn-item:message:<encoded message id>`. */
 export function notificationMessageId(itemId: string): string | null {

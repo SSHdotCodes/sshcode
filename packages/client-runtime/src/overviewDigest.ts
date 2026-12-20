@@ -1,4 +1,9 @@
 import {
+  hasBackgroundWork,
+  quietTurnSince,
+  NO_PROGRESS_AFTER_MS,
+} from "@t3tools/shared/chatControls";
+import {
   isHelperThreadId,
   isLiveSubagentShell,
   type OrchestrationV2ThreadShell,
@@ -12,6 +17,14 @@ import { failureWords, type NeedsYouRow } from "./needsYou.ts";
 import { sessionBoxStepText } from "./state/sessionBoxes.ts";
 import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
+
+export {
+  overviewMinute,
+  overviewReportAt,
+  overviewJob,
+  overviewWorkInput,
+  overviewAttention,
+} from "./overviewWork.ts";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -100,7 +113,7 @@ export function compactOverviewDigest(
 const at = (instant: DateTime.Utc | null | undefined) =>
   instant == null ? 0 : DateTime.toEpochMillis(instant);
 
-function hasActiveRun(shell: OrchestrationV2ThreadShell): boolean {
+export function hasActiveRun(shell: OrchestrationV2ThreadShell): boolean {
   return (
     shell.activeRunId !== null ||
     isLiveSubagentShell({
@@ -112,20 +125,13 @@ function hasActiveRun(shell: OrchestrationV2ThreadShell): boolean {
   );
 }
 
-function hasBackgroundWork(shell: OrchestrationV2ThreadShell): boolean {
-  const work = shell.longRunningWork;
-  return (
-    (shell.pendingBackgroundTasks?.length ?? 0) > 0 ||
-    (work !== undefined &&
-      work.monitorCount + work.backgroundTaskCount + work.runningSubagentCount > 0)
-  );
-}
-
 function finishedWaitAt(
   shell: OrchestrationV2ThreadShell,
   byId: ReadonlyMap<string, OrchestrationV2ThreadShell>,
   byTask: ReadonlyMap<string, OrchestrationV2ThreadShell>,
 ): number {
+  // A previously completed child cannot make a different foreground step look stuck.
+  if (shell.currentStep?.running && !shell.blockedOnThreadWait) return 0;
   const targets = shell.overviewWaitTargets;
   const completedChildAt = (child: OrchestrationV2ThreadShell | undefined) =>
     !child ||
@@ -223,13 +229,7 @@ export function overviewDigest(
     const startedAt =
       at(shell.activityRunStartedAt ?? shell.latestRunStartedAt ?? shell.latestRunRequestedAt) ||
       at(shell.createdAt);
-    const lastOutputAt = Math.max(
-      startedAt,
-      at(shell.updatedAt),
-      at(shell.latestVisibleMessage?.updatedAt),
-      at(shell.currentStep?.startedAt),
-      shell.liveProgress?.reportedAt ?? 0,
-    );
+    const lastOutputAt = active && !background ? quietTurnSince(shell) : null;
     if (waitingSince > 0 && now - waitingSince >= 2 * MINUTE) {
       stuck.push({
         shell,
@@ -238,10 +238,9 @@ export function overviewDigest(
         detail: "Says it's waiting, but its subagents are done",
       });
     } else if (
-      active &&
-      !background &&
+      lastOutputAt !== null &&
       shell.pendingRuntimeRequest === null &&
-      now - lastOutputAt >= 30 * MINUTE
+      now - lastOutputAt >= NO_PROGRESS_AFTER_MS
     ) {
       stuck.push({
         shell,
@@ -277,6 +276,7 @@ export function overviewDigest(
             shell.liveProgress?.stages.find((stage) => stage.status === "active")?.title ??
             shell.liveProgress?.updates[0]?.text ??
             shell.pendingBackgroundTasks?.find((task) => task.description)?.description ??
+            (active && step?.running ? sessionBoxStepText(activity, step) : null) ??
             (active ? shell.replyPreview?.trim() || null : null) ??
             shell.latestRequest ??
             shell.boxName ??

@@ -1,3 +1,4 @@
+import { makeThreadCacheReader } from "./thread-cache-reader";
 import { retainedThreadCaches } from "./thread-cache-retention";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -11,7 +12,7 @@ import { setBootSnapshotDatabaseProvider } from "./boot-snapshot";
 
 const DATABASE_NAME = "t3code-client.db";
 const LEGACY_CACHE_SCHEMA_VERSION = 1;
-export const MOBILE_DATABASE_SCHEMA_VERSION = 2;
+export const MOBILE_DATABASE_SCHEMA_VERSION = 3;
 const LEGACY_CACHE_DIRECTORIES = [
   "connection-shell-snapshots",
   "shell-snapshots",
@@ -214,6 +215,7 @@ export class MobileDatabase extends Context.Service<
       cacheKey: string,
       schemaVersion: number,
       payload: string,
+      firstScreen?: string,
     ) => Effect.Effect<void, MobileDatabaseError>;
     readonly removeCache: (
       environmentId: EnvironmentId,
@@ -256,6 +258,29 @@ const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS client_cache_environment_updated
     ON client_cache (environment_id, updated_at DESC);
+
+  -- Keep the small synchronous iOS read and LRU updates off the transcript's
+  -- overflow pages. Existing records can still supply their inline preview.
+  CREATE TABLE IF NOT EXISTS client_thread_access (
+    environment_id TEXT NOT NULL,
+    cache_key TEXT NOT NULL,
+    accessed_at INTEGER NOT NULL,
+    first_screen TEXT,
+    PRIMARY KEY (environment_id, cache_key)
+  ) WITHOUT ROWID;
+
+  CREATE TRIGGER IF NOT EXISTS client_thread_delete AFTER DELETE ON client_cache
+  WHEN OLD.kind = 'thread' BEGIN
+    DELETE FROM client_thread_access
+    WHERE environment_id = OLD.environment_id AND cache_key = OLD.cache_key;
+  END;
+
+  -- Older clients can still write inline previews after a downgrade.
+  CREATE TRIGGER IF NOT EXISTS client_thread_replace AFTER UPDATE OF payload ON client_cache
+  WHEN OLD.kind = 'thread' BEGIN
+    DELETE FROM client_thread_access
+    WHERE environment_id = OLD.environment_id AND cache_key = OLD.cache_key;
+  END;
 
   CREATE TABLE IF NOT EXISTS client_preferences (
     singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
@@ -474,26 +499,32 @@ const makeAvailable = Effect.gen(function* () {
       ),
   );
 
+  const lastAccessSql = `SELECT MAX(
+    COALESCE((SELECT MAX(updated_at) FROM client_cache WHERE kind = 'thread'), 0),
+    COALESCE((SELECT MAX(accessed_at) FROM client_thread_access), 0)
+  ) AS timestamp`;
   let lastThreadAccess = yield* Effect.suspend(() =>
     typeof database.getFirstSync === "function"
       ? Effect.try({
           try: () =>
-            database.getFirstSync<{ readonly timestamp: number }>(
-              "SELECT COALESCE(MAX(updated_at), 0) AS timestamp FROM client_cache WHERE kind = 'thread'",
-            )?.timestamp ?? 0,
+            database.getFirstSync<{ readonly timestamp: number }>(lastAccessSql)?.timestamp ?? 0,
           catch: databaseError("load-cache"),
         })
       : Effect.tryPromise({
           try: async () =>
-            (
-              await database.getFirstAsync<{ readonly timestamp: number }>(
-                "SELECT COALESCE(MAX(updated_at), 0) AS timestamp FROM client_cache WHERE kind = 'thread'",
-              )
-            )?.timestamp ?? 0,
+            (await database.getFirstAsync<{ readonly timestamp: number }>(lastAccessSql))
+              ?.timestamp ?? 0,
           catch: databaseError("load-cache"),
         }),
   );
   const threadAccessTime = () => (lastThreadAccess = Math.max(Date.now(), lastThreadAccess + 1));
+
+  const threadReader = makeThreadCacheReader(
+    database,
+    typeof database.getFirstSync === "function" && isIosRuntime(),
+    threadAccessTime,
+  );
+  yield* Effect.addFinalizer(() => Effect.promise(threadReader.flushVisits));
 
   const loadPreferencesSql = `SELECT payload, updated_at AS updatedAt
                  FROM client_preferences
@@ -501,7 +532,23 @@ const makeAvailable = Effect.gen(function* () {
 
   return MobileDatabase.of({
     loadCache: Effect.fn("MobileDatabase.loadCache")((environmentId, kind, cacheKey, field) => {
-      const sql = `SELECT ${field === "firstScreen" ? "CASE WHEN json_valid(payload) THEN CASE WHEN json_type(payload, '$.firstScreen') = 'text' THEN json_extract(payload, '$.firstScreen') WHEN length(payload) <= 65536 THEN payload END END AS payload" : "payload"}
+      if (kind === "thread" && field === undefined) {
+        return Effect.tryPromise({
+          try: () => threadReader.read(environmentId, cacheKey),
+          catch: databaseError("load-cache"),
+        }).pipe(Effect.map(Option.fromNullishOr));
+      }
+      // COALESCE short-circuits before touching a large payload. Only a
+      // small record or a pre-upgrade snapshot needs the inline fallback.
+      const firstScreen = `COALESCE(
+        (SELECT first_screen FROM client_thread_access a
+         WHERE a.environment_id = client_cache.environment_id AND a.cache_key = client_cache.cache_key),
+        CASE WHEN json_valid(payload) THEN
+          CASE WHEN json_type(payload, '$.firstScreen') = 'text' THEN json_extract(payload, '$.firstScreen')
+               WHEN length(payload) <= 65536 THEN payload END
+        END
+      ) AS payload`;
+      const sql = `SELECT ${kind === "thread" && field === "firstScreen" ? firstScreen : "payload"}
                      FROM client_cache
                      WHERE environment_id = ? AND kind = ? AND cache_key = ?
                        AND (kind != 'pull-request' OR updated_at >= ?)`;
@@ -526,39 +573,33 @@ const makeAvailable = Effect.gen(function* () {
         }).pipe(Effect.map((row) => Option.fromNullishOr(row?.payload)));
       }
       return Effect.tryPromise({
-        try: async () => {
-          const row = await database.getFirstAsync<{ readonly payload: string }>(
+        try: () =>
+          database.getFirstAsync<{ readonly payload: string }>(
             sql,
             environmentId,
             kind,
             cacheKey,
             minUpdatedAt,
-          );
-          if (row && kind === "thread" && field === undefined) {
-            await database.runAsync(
-              "UPDATE client_cache SET updated_at = ? WHERE environment_id = ? AND kind = 'thread' AND cache_key = ?",
-              threadAccessTime(),
-              environmentId,
-              cacheKey,
-            );
-          }
-          return row;
-        },
+          ),
         catch: databaseError("load-cache"),
       }).pipe(Effect.map((row) => Option.fromNullishOr(row?.payload)));
     }),
     listCache: Effect.fn("MobileDatabase.listCache")((kind) =>
       Effect.tryPromise({
-        try: () =>
-          database.getAllAsync<{ readonly payload: string }>(
-            "SELECT payload FROM client_cache WHERE kind = ? ORDER BY updated_at",
+        try: async () => {
+          if (kind === "thread") await threadReader.flushVisits();
+          return database.getAllAsync<{ readonly payload: string }>(
+            `SELECT payload FROM client_cache c LEFT JOIN client_thread_access a
+             ON c.kind = 'thread' AND a.environment_id = c.environment_id AND a.cache_key = c.cache_key
+             WHERE kind = ? ORDER BY COALESCE(a.accessed_at, c.updated_at)`,
             kind,
-          ),
+          );
+        },
         catch: databaseError("list-cache"),
       }).pipe(Effect.map((rows) => rows.map((row) => row.payload))),
     ),
     saveCache: Effect.fn("MobileDatabase.saveCache")(
-      (environmentId, kind, cacheKey, schemaVersion, payload) =>
+      (environmentId, kind, cacheKey, schemaVersion, payload, firstScreen) =>
         Effect.tryPromise({
           try: async () => {
             // Diffs can be large. Keep the offline PR cache within 32 MiB and 256
@@ -568,9 +609,15 @@ const makeAvailable = Effect.gen(function* () {
               new TextEncoder().encode(payload).length > 4 * 1024 * 1024
             )
               return;
-            if (kind === "thread" && new TextEncoder().encode(payload).length > 8 * 1024 * 1024)
-              return;
+            if (kind === "thread") {
+              const encoder = new TextEncoder();
+              const bytes =
+                encoder.encode(payload).length +
+                (firstScreen ? encoder.encode(firstScreen).length : 0);
+              if (bytes > 8 * 1024 * 1024) return;
+            }
             const save = async (transaction: SQLiteDatabase) => {
+              const savedAt = kind === "thread" ? threadAccessTime() : Date.now();
               await transaction.runAsync(
                 `INSERT INTO client_cache
                   (environment_id, kind, cache_key, schema_version, payload, updated_at)
@@ -584,9 +631,19 @@ const makeAvailable = Effect.gen(function* () {
                 cacheKey,
                 schemaVersion,
                 payload,
-                kind === "thread" ? threadAccessTime() : Date.now(),
+                savedAt,
               );
               if (kind === "thread") {
+                if (firstScreen !== undefined) {
+                  await transaction.runAsync(
+                    `INSERT INTO client_thread_access (environment_id, cache_key, accessed_at, first_screen)
+                     VALUES (?, ?, ?, ?)`,
+                    environmentId,
+                    cacheKey,
+                    savedAt,
+                    firstScreen,
+                  );
+                }
                 // Bound offline threads globally to 100 records and 64 MiB.
                 // Visible chats rank first and stay protected even over budget.
                 const retained = retainedThreadCaches();
@@ -602,9 +659,11 @@ const makeAvailable = Effect.gen(function* () {
                         ROW_NUMBER() OVER (ORDER BY protected DESC, updated_at DESC, environment_id, cache_key) AS position,
                         SUM(payload_bytes) OVER (ORDER BY protected DESC, updated_at DESC, environment_id, cache_key) AS total_bytes
                       FROM (
-                        SELECT environment_id, cache_key, updated_at, LENGTH(CAST(payload AS BLOB)) AS payload_bytes,
+                        SELECT environment_id, cache_key, COALESCE(accessed_at, updated_at) AS updated_at,
+                          octet_length(payload) + COALESCE(octet_length(first_screen), 0) AS payload_bytes,
                           CASE WHEN ${protectedWhere} THEN 1 ELSE 0 END AS protected
-                        FROM client_cache WHERE kind = 'thread'
+                        FROM client_cache LEFT JOIN client_thread_access USING (environment_id, cache_key)
+                        WHERE kind = 'thread'
                       )
                     ) WHERE protected = 0 AND (position > 100 OR total_bytes > 67108864)
                   )`,
@@ -618,7 +677,7 @@ const makeAvailable = Effect.gen(function* () {
                      SELECT cache_key FROM (
                        SELECT cache_key, updated_at,
                          ROW_NUMBER() OVER (ORDER BY updated_at DESC, cache_key) AS position,
-                         SUM(LENGTH(CAST(payload AS BLOB))) OVER (
+                         SUM(octet_length(payload)) OVER (
                            ORDER BY updated_at DESC, cache_key
                          ) AS total_bytes
                        FROM client_cache WHERE environment_id = ? AND kind = 'pull-request'
@@ -630,8 +689,11 @@ const makeAvailable = Effect.gen(function* () {
                 );
               }
             };
-            if (kind === "thread") await database.withExclusiveTransactionAsync(save);
-            else await save(database);
+            if (kind === "thread") {
+              // Eviction, unlike opening a chat, needs the latest visit order.
+              await threadReader.flushVisits();
+              await database.withExclusiveTransactionAsync(save);
+            } else await save(database);
           },
           catch: databaseError("save-cache"),
         }).pipe(Effect.asVoid),
@@ -678,8 +740,9 @@ const makeAvailable = Effect.gen(function* () {
                   environment_id AS environmentId,
                   kind,
                   COUNT(*) AS recordCount,
-                  COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS payloadBytes
-                FROM client_cache
+                  COALESCE(SUM(octet_length(payload) + CASE WHEN kind = 'thread'
+                    THEN COALESCE(octet_length(first_screen), 0) ELSE 0 END), 0) AS payloadBytes
+                FROM client_cache LEFT JOIN client_thread_access USING (environment_id, cache_key)
                 GROUP BY environment_id, kind
                 ORDER BY environment_id, kind
               `),

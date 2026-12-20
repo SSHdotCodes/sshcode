@@ -8,6 +8,7 @@ import {
 import { modelGeneration } from "@t3tools/shared/modelGenerations";
 import { parseModelRef } from "@t3tools/shared/modelRefs";
 import { isGoogleSubscription } from "@t3tools/shared/usageLimits";
+import { pickerNameFromId, pickerReleaseId } from "@t3tools/shared/modelPickerRelease";
 
 import {
   canonicalModelId,
@@ -22,6 +23,20 @@ import {
   type ModelRouteRef,
   type ModelRouteSource,
 } from "./modelMakers.ts";
+
+const releaseKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9.]/g, "");
+
+/** Whether a search names this release outright: its name, name without the maker, or id. */
+function namesRelease(source: { readonly name: string; readonly slug: string }, query: string) {
+  const wanted = releaseKey(query);
+  if (wanted.length < 2) return false;
+  return [
+    source.name,
+    source.name.split(/\s+/).slice(1).join(" "),
+    source.slug,
+    source.slug.split("/").at(-1) ?? "",
+  ].some((name) => releaseKey(name) === wanted);
+}
 
 export interface ModelPickerCatalogInput {
   /** Only the destination environment's catalog, before picker/continuation filters. */
@@ -148,7 +163,6 @@ function registryAgentId(provider: ServerProvider, config: ReturnType<typeof ins
   );
 }
 
-/** Exact model names/ids reopen old releases without a broad maker search exposing them all. */
 /**
  * A search reaches every model the curation hides: each typed word must appear in the
  * model's id, name or maker ("inkling 2 small", "thinking machines", "glm5.3"). A pasted
@@ -161,12 +175,8 @@ function modelSearchMatcher(search: string): ((source: ModelRouteSource) => bool
   return (source) => {
     const family = modelVendorFamily(source);
     const maker = modelMakerForFamily(family);
-    const text = [
-      source.slug,
-      source.name,
-      canonicalModelId(source, family),
-      modelMakerSearchNames(maker),
-    ]
+    const id = canonicalModelId(source, family);
+    const text = [source.slug, source.name, id, pickerNameFromId(id), modelMakerSearchNames(maker)]
       .join(" ")
       .toLowerCase();
     const spaced = text.replace(/[/_:,-]+/g, " ");
@@ -221,7 +231,12 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   );
   const deliberateRefs = new Set(
     inventory
-      .filter((source) => source.isCustom || customSlugs.get(source.instanceId)?.has(source.slug))
+      .filter(
+        (source) =>
+          source.isCustom ||
+          source.aliasFor ||
+          customSlugs.get(source.instanceId)?.has(source.slug),
+      )
       .map(routeKey),
   );
   const isDeliberate = (source: ModelRouteSource) => deliberateRefs.has(routeKey(source));
@@ -258,6 +273,9 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
                 superseded.has(
                   modelRankingSelectionKey({ instanceId: provider.instanceId, model: model.slug }),
                 ),
+              replacement: superseded.get(
+                modelRankingSelectionKey({ instanceId: provider.instanceId, model: model.slug }),
+              ),
             },
           ] as const,
       ),
@@ -391,6 +409,17 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     return family !== null && nativeFamilies.has(family) && !isOwnHarness(source);
   };
   const selected = new Set(input.selected?.map(routeKey));
+  // A selected route keeps every route of its own release listed: an old snapshot's
+  // picker alias launches it.
+  const releaseOf = (source: ModelRouteSource) =>
+    `${source.instanceId}\u0000${pickerReleaseId(canonicalModelId(source, vendorFamilyOf(source)))}`;
+  const selectedReleases = new Set(
+    (input.selected ?? []).flatMap((ref) => {
+      const source = inventoryByRef.get(routeKey(ref));
+      return source ? [releaseOf(source)] : [];
+    }),
+  );
+  const isDefaultSlug = (source: ModelRouteSource) => source.slug.toLowerCase() === "default";
   // Curation trims a catalog's long tail by maker. A harness none of whose models has a
   // known maker (a custom agent's own house models) has no tail: it lists them all.
   const instancesWithKnownMakers = new Set(
@@ -399,7 +428,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
       .map((source) => source.instanceId as string),
   );
   const curatedVisible = (source: T) => {
-    const family = modelVendorFamily(source);
+    const family = vendorFamilyOf(source);
     if (
       family === "llama" ||
       MODEL_PICKER_CURATION.excludedModels.test(
@@ -410,6 +439,11 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     if (isDeliberate(source)) return true;
     if (
       !isOwnHarness(source) &&
+      // An unfamiliar family from a plan's native list is still a usable
+      // release. Keep existing exclusions, routing and supersession rules.
+      !(
+        family === null && ["codex", "claudeAgent", "antigravity", "grok"].includes(source.driver)
+      ) &&
       !isCuratedModel(source, family) &&
       (family !== null || instancesWithKnownMakers.has(source.instanceId))
     )
@@ -434,7 +468,22 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     input.favorites?.map((ref) => routeKey(aliases.get(routeKey(ref)) ?? ref)),
   );
   const searchMatches = modelSearchMatcher(input.search ?? "");
-  const visibleSources = sources.filter((source) => {
+  // Both clients pass a presentation option as the source. Join the release
+  // metadata from the original catalog without changing the launch option.
+  const pickerSources = sources.map((source): T => {
+      const key = routeKey(source);
+      const model = inventoryByRef.get(key);
+      const isConfigured = deliberateRefs.has(key);
+      const aliasFor = model?.aliasFor ?? aliases.get(key)?.slug;
+      if (!isConfigured && !model?.releasedAt && !aliasFor) return source;
+      return {
+        ...source,
+        ...(isConfigured ? { isConfigured: true } : {}),
+        ...(aliasFor ? { aliasFor } : {}),
+        ...(model?.releasedAt ? { releasedAt: model.releasedAt } : {}),
+      };
+    });
+  const visibleSources = pickerSources.filter((source) => {
     if (selected.has(routeKey(source))) return true;
     // Frontier makers stay in their own harness even in search.
     if (nativeRoutingHides(source)) return false;
@@ -442,9 +491,43 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     if (isAliasCopy(source)) return false;
     // A star on a model found by search keeps it listed, until a newer version replaces it.
     if (starred.has(routeKey(source)) && !isOld(source)) return true;
-    return searchMatches !== null && searchMatches(source);
+    if (searchMatches === null || !searchMatches(source)) return false;
+    // A search that also finds an older release's replacement lists only the newer one,
+    // unless it names the old release itself ("opus 5", `claude-opus-5`).
+    const replacement = modelMetadata.get(routeKey(source))?.replacement;
+    const newer = replacement
+      ? inventoryByRef.get(
+          routeKey({ instanceId: replacement.instanceId, slug: replacement.model }),
+        )
+      : undefined;
+    return (
+      newer === undefined ||
+      !searchMatches(newer) ||
+      selectedReleases.has(releaseOf(source)) ||
+      namesRelease(source, input.search ?? "")
+    );
   });
-  const groups = groupModelsByMaker(visibleSources);
+  // A hidden checkpoint can still be the id behind a saved star or a
+  // pasted query. Join it to its visible sibling on this same instance,
+  // without giving it a separate option or letting it replace the launcher.
+  const visibleKeys = new Set(visibleSources.map(routeKey));
+  const configuredTargets = new Map(
+    visibleSources.flatMap((source) =>
+      source.aliasFor && source.isConfigured
+        ? [[routeKey({ instanceId: source.instanceId, slug: source.aliasFor }), source] as const]
+        : [],
+    ),
+  );
+  const joined = pickerSources.filter((source) => {
+    const key = routeKey(source);
+    const target = aliases.get(key);
+    return (
+      !visibleKeys.has(key) &&
+      (configuredTargets.has(key) || (target && visibleKeys.has(routeKey(target)))) &&
+      !nativeRoutingHides(source)
+    );
+  });
+  const groups = groupModelsByMaker([...visibleSources, ...joined]);
   // Lazily index the full catalog only when a caller resolves favorite routes:
   // mobile's model sheet never calls `resolveFavorite` and avoids a second grouping pass.
   let favoriteLookup:
@@ -457,11 +540,11 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   const getFavoriteLookup = () => {
     if (favoriteLookup === undefined) {
       favoriteLookup = {
-        allGroups: groupModelsByMaker(sources),
+        allGroups: groupModelsByMaker(pickerSources),
         visibleByKey: new Map(
           groups.flatMap((group) => group.models.map((model) => [model.key, model] as const)),
         ),
-        sourceByRef: new Map(sources.map((source) => [routeKey(source), source])),
+        sourceByRef: new Map(pickerSources.map((source) => [routeKey(source), source])),
       };
     }
     return favoriteLookup;
@@ -472,13 +555,16 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     /** Keep stored favorites untouched; stars and picks resolve through the surviving native route. */
     resolveFavorite(ref: ModelRouteRef): ModelRouteRef | null {
       const { allGroups, visibleByKey, sourceByRef } = getFavoriteLookup();
-      const canonicalRef = aliases.get(routeKey(ref)) ?? ref;
+      const canonicalRef =
+        configuredTargets.get(routeKey(ref)) ?? aliases.get(routeKey(ref)) ?? ref;
       const original = findMakerModel(allGroups, canonicalRef);
       const model = original ? visibleByKey.get(original.key) : undefined;
       if (!model) return null;
       const source = sourceByRef.get(routeKey(canonicalRef));
       const existing = model.routes.find((route) => modelRouteHasSlug(route, canonicalRef));
-      if (existing && (!source || !nativeRoutingHides(source))) return canonicalRef;
+      if (existing && (!source || !nativeRoutingHides(source))) {
+        return { instanceId: existing.source.instanceId, slug: existing.source.slug };
+      }
       const native = model.routes.filter((route) => isOwnHarness(route.source));
       const route = defaultModelRoute({ ...model, routes: native });
       return route ? { instanceId: route.source.instanceId, slug: route.source.slug } : null;

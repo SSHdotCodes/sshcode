@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   environmentAxisValue,
+  formatScopeMachineList,
   projectAxisValue,
   selectEnvironmentAxis,
   selectProjectAxis,
@@ -84,5 +85,15 @@ describe("environmentAxisValue", () => {
     expect(environmentAxisValue({ project: "p", checkout: "c" }, "laptop")).toBe("laptop");
     expect(environmentAxisValue({ project: "p" }, null)).toBe("all");
     expect(environmentAxisValue({ machine: "desk" }, "laptop")).toBe("desk");
+  });
+});
+
+describe("formatScopeMachineList", () => {
+  it("names the machines an all-environments change reaches", () => {
+    expect(formatScopeMachineList([])).toBe("none connected");
+    expect(formatScopeMachineList(["Mac"])).toBe("Mac");
+    expect(formatScopeMachineList(["Mac", "Workstation"])).toBe("Mac and Workstation");
+    expect(formatScopeMachineList(["Mac", "Workstation", "Pi"])).toBe("Mac, Workstation and Pi");
+    expect(formatScopeMachineList(["Mac", "Workstation", "Pi", "Laptop"])).toBe("Mac, Workstation and 2 more");
   });
 });

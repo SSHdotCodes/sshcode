@@ -4,7 +4,7 @@ import {
   findRecordedWorktreeSetup,
   resolveVisibleWorktreeSetup,
 } from "./ChatView.logic";
-import { derivePhase } from "../session-logic";
+import { derivePhase, deriveTimelineEntriesFromVisibleTurnItems } from "../session-logic";
 import {
   recallCheckoutIsRepo,
   rememberCheckoutIsRepo,
@@ -39,7 +39,7 @@ import { Atom, AsyncResult } from "effect/reactivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
 
-import type { Thread, TurnDiffSummary } from "../types";
+import type { ChatMessage, Thread, TurnDiffSummary } from "../types";
 import {
   makeStreamingTimelineFixture,
   makeThreadFixture,
@@ -69,7 +69,7 @@ import {
   scheduleEnvironmentReconnectWarning,
   codexArtifactTemplatePromptToAppend,
   shouldDockDraftHeroForSubmission,
-  shouldReleaseTimelineAnchorForToolActivity,
+  shouldReleaseTimelineAnchor,
   shouldRefocusComposerOnWindowFocus,
   shouldOpenProactivePullRequest,
   shouldRetargetThreadPullRequestPanel,
@@ -1584,7 +1584,7 @@ describe("resolveThreadSwitchTimeline", () => {
   });
 });
 
-describe("shouldReleaseTimelineAnchorForToolActivity", () => {
+describe("shouldReleaseTimelineAnchor", () => {
   const activeTurnId = RunId.make("active-turn");
   const anchorMessageId = MessageId.make("anchored-message");
   const activeToolEntry = {
@@ -1601,9 +1601,46 @@ describe("shouldReleaseTimelineAnchorForToolActivity", () => {
     },
   };
 
+  it("returns to the end as soon as a follow-up appears, before its run starts", () => {
+    const { visibleTurnItems, historyRunId } = makeStreamingTimelineFixture();
+    const history = visibleTurnItems.filter((row) => row.item.runId === historyRunId);
+    const prompt = {
+      id: anchorMessageId,
+      role: "user" as const,
+      text: "Review these changes",
+      runId: null,
+      streaming: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const project = (items: typeof history, message: ChatMessage) =>
+      deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: items,
+        optimisticMessages: [message],
+      });
+    const input = {
+      anchorMessageId,
+      liveFollowEnabled: true,
+      runningTurnId: null,
+      timelineEntries: project(history, prompt),
+    };
+
+    expect(shouldReleaseTimelineAnchor(input)).toBe(true);
+    expect(shouldReleaseTimelineAnchor({ ...input, liveFollowEnabled: false })).toBe(false);
+    expect(
+      shouldReleaseTimelineAnchor({
+        ...input,
+        timelineEntries: project(history, { ...prompt, inputIntent: "queued_turn" }),
+      }),
+    ).toBe(false);
+    expect(shouldReleaseTimelineAnchor({ ...input, timelineEntries: project([], prompt) })).toBe(
+      false,
+    );
+  });
+
   it("releases the send anchor for tool activity in the active turn", () => {
     expect(
-      shouldReleaseTimelineAnchorForToolActivity({
+      shouldReleaseTimelineAnchor({
         anchorMessageId,
         liveFollowEnabled: true,
         runningTurnId: activeTurnId,
@@ -1614,7 +1651,7 @@ describe("shouldReleaseTimelineAnchorForToolActivity", () => {
 
   it("keeps the anchor while the user reads history", () => {
     expect(
-      shouldReleaseTimelineAnchorForToolActivity({
+      shouldReleaseTimelineAnchor({
         anchorMessageId,
         liveFollowEnabled: false,
         runningTurnId: activeTurnId,
@@ -1625,7 +1662,7 @@ describe("shouldReleaseTimelineAnchorForToolActivity", () => {
 
   it("ignores tool activity from earlier turns", () => {
     expect(
-      shouldReleaseTimelineAnchorForToolActivity({
+      shouldReleaseTimelineAnchor({
         anchorMessageId,
         liveFollowEnabled: true,
         runningTurnId: activeTurnId,
@@ -1644,7 +1681,7 @@ describe("shouldReleaseTimelineAnchorForToolActivity", () => {
 
   it("ignores thinking and error rows without tool activity", () => {
     expect(
-      shouldReleaseTimelineAnchorForToolActivity({
+      shouldReleaseTimelineAnchor({
         anchorMessageId,
         liveFollowEnabled: true,
         runningTurnId: activeTurnId,
@@ -1675,7 +1712,7 @@ describe("shouldReleaseTimelineAnchorForToolActivity", () => {
     ).toBe(false);
   });
 
-  it("does nothing without an anchor or running turn", () => {
+  it("ignores tools without an anchor or running turn", () => {
     const input = {
       anchorMessageId,
       liveFollowEnabled: true,
@@ -1683,12 +1720,8 @@ describe("shouldReleaseTimelineAnchorForToolActivity", () => {
       timelineEntries: [activeToolEntry],
     };
 
-    expect(shouldReleaseTimelineAnchorForToolActivity({ ...input, anchorMessageId: null })).toBe(
-      false,
-    );
-    expect(shouldReleaseTimelineAnchorForToolActivity({ ...input, runningTurnId: null })).toBe(
-      false,
-    );
+    expect(shouldReleaseTimelineAnchor({ ...input, anchorMessageId: null })).toBe(false);
+    expect(shouldReleaseTimelineAnchor({ ...input, runningTurnId: null })).toBe(false);
   });
 });
 
@@ -1758,6 +1791,7 @@ describe("resolveComposerProviderSelection", () => {
       itemCount: 1,
     });
   }
+
 
   it("shows the model a chat switched to, not the provider session still idling", () => {
     // Real case: the chat ran Opus on Max 2, then Gemini 4 Neon on Google Ultra was picked.

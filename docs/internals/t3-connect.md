@@ -149,9 +149,15 @@ handshake is refused on the plain RPC socket at the same address unless its
 proof carries that claim, and both outcomes are logged
 ([check](../../apps/server/src/auth/EnvironmentAuth.ts)). The claim is signed by
 the device, so the carrier cannot add it. This memory lasts as long as the
-server process, and it is keyed by the address the proof names, so a LAN or
-tailnet address is unaffected. The client rule is the guard; the server rule
-catches a client that breaks it.
+server process, and it is keyed by the address the proof names, so each LAN or
+tailnet address a client has reached encrypted counts on its own. The client
+rule is the guard; the server rule catches a client that breaks it.
+
+The LAN and tailnet routes a client learns over T3 Connect sign in with the
+same credential and open the same encrypted socket. No relay carries them, so
+until the client has reached the server encrypted the server's own descriptor
+decides, and a failed socket connects as before; after that they follow the
+rules above ([notes](first-contact-notes.md)).
 
 ### The login belongs to one handshake
 

@@ -82,6 +82,18 @@ function browserLocks() {
 }
 
 describe("web thread snapshot retention", () => {
+  it("drops a superseded write without evicting a current thread", async () => {
+    const memory = memoryBackend();
+    const cache = makeThreadCacheRetention({ ...memory, locks: browserLocks(), maxBytes: 250 });
+    await cache.save(environment, write("kept"));
+    let current = true;
+    const saving = cache.save(environment, { ...write("obsolete"), isCurrent: () => current });
+    current = false;
+    await saving;
+    expect(memory.values.has(key("kept"))).toBe(true);
+    expect(memory.values.has(key("obsolete"))).toBe(false);
+  });
+
   it("budgets UTF-8 bytes rather than character counts", async () => {
     const memory = memoryBackend();
     const cache = makeThreadCacheRetention({ ...memory, locks: browserLocks(), maxBytes: 450 });

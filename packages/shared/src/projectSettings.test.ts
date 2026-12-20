@@ -662,6 +662,85 @@ describe("resolveNewChatModelSelection", () => {
   const resolve = (input: Omit<Parameters<typeof resolveNewChatModelSelection>[0], "providers">) =>
     resolveNewChatModelSelection({ providers, ...input });
 
+  it.each(["high", null])(
+    "drops stale local Neon effort after the personal choice %s, retaining other selections",
+    (value) => {
+      const agy = ProviderInstanceId.make("antigravity");
+      const model = "gemini-4-neon";
+      const p = {
+        ...providers[0]!,
+        driver: ProviderDriverKind.make("antigravity"),
+        instanceId: agy,
+        models: [
+          {
+            ...providers[0]!.models[0]!,
+            slug: model,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "thought_level",
+                  type: "select" as const,
+                  label: "Thinking",
+                  currentValue: "medium",
+                  options: ["medium", "high", "xhigh"].map((id) => ({ id, label: id })),
+                },
+                {
+                  id: "speed",
+                  type: "select" as const,
+                  label: "Speed",
+                  options: [{ id: "fast", label: "Fast" }],
+                },
+              ],
+            },
+          },
+        ],
+      };
+      const speed = { id: "speed", value: "fast" };
+      const stale = {
+        instanceId: agy,
+        model,
+        options: [{ id: "thought_level", value: "xhigh" }, speed],
+      };
+      expect(
+        resolveNewChatModelSelection({
+          providers: [p],
+          stickyActiveProvider: agy,
+          stickyModelSelectionByProvider: { [agy]: stale },
+          harnessDefaults: {
+            harnesses: {},
+            modelEfforts: { [model]: { value, pickedAt: 10 } },
+          },
+        }),
+      ).toEqual({ instanceId: agy, model, options: [speed] });
+    },
+  );
+
+  it("leaves a supported harness effort for turn start, including over device history", () => {
+    const provider = { ...providers[1]!, driver: ProviderDriverKind.make("claudeAgent") };
+    const selection = { instanceId: claude, model: "sonnet" };
+    const defaults = {
+      defaultHarness: claude,
+      harnesses: { [claude]: { options: { effort: "max" } } },
+    };
+    const sticky = {
+      ...selection,
+      options: [
+        { id: "effort", value: "low" },
+        { id: "speed", value: "fast" },
+      ],
+    };
+    expect(
+      resolveNewChatModelSelection({
+        providers: [provider],
+        harnessDefaults: defaults,
+        stickyModelSelectionByProvider: { [claude]: sticky },
+      }),
+    ).toEqual({ ...selection, options: [{ id: "speed", value: "fast" }] });
+    expect(
+      resolveNewChatModelSelection({ providers: [provider], fallbackSelection: selection }),
+    ).toEqual({ ...selection, options: [{ id: "speed", value: "normal" }] });
+  });
+
   it("uses the explicit harness and that harness's own last model", () => {
     expect(
       resolve({ ...history, harnessDefaults: { defaultHarness: claude, harnesses: {} } }),
@@ -873,7 +952,7 @@ describe("resolveNewChatModelSelection across the user's accounts", () => {
         },
         balanceAccounts: { now },
       }),
-    ).toEqual(expected);
+    ).toEqual({ instanceId: first, model: "opus" });
   });
   it("keeps the remembered account when it has the room or balancing is off", () => {
     expect(resolveNewChatModelSelection({ providers, ...history })?.instanceId).toBe(first);

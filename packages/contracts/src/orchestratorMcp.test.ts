@@ -108,7 +108,17 @@ describe("orchestrator MCP contracts", () => {
     expectTypeOf(request.target?.providerInstanceId).toEqualTypeOf<
       ProviderInstanceId | undefined
     >();
-    expectTypeOf(status.taskId).toEqualTypeOf<NodeId>();
+    expectTypeOf(status.taskId).toEqualTypeOf<NodeId | undefined>();
+  });
+  it("opts task_status into a team page with true or a cursor", () => {
+    expect(decodeTaskStatusInput({ team: true })).toEqual({ team: true });
+    expect(decodeTaskStatusInput({ team: 12 })).toEqual({ team: 12 });
+    expect(decodeTaskStatusInput({ taskId: "task", team: false })).toEqual({
+      taskId: "task",
+      team: false,
+    });
+    for (const team of [-1, 1.5, "all", null])
+      expect(() => decodeTaskStatusInput({ team })).toThrow();
   });
 
   it("accepts optional tail and search inputs without changing forward calls", () => {
@@ -135,6 +145,14 @@ describe("orchestrator MCP contracts", () => {
 
   it("accepts explicit worktree isolation and keeps shared delegation as the default", () => {
     expect(decodeDelegateTaskInput({ task: "Review changes" }).isolation).toBeUndefined();
+    expect(decodeDelegateTaskInput({ task: "Review changes" }).teamBoard).toBeUndefined();
+    for (const teamBoard of [false, true]) {
+      expect(
+        decodeDelegateTaskInput({ task: "Review changes", isolation: "worktree", teamBoard })
+          .teamBoard,
+      ).toBe(teamBoard);
+    }
+    expect(() => decodeDelegateTaskInput({ task: "Review changes", teamBoard: "true" })).toThrow();
     expect(
       decodeDelegateTaskInput({ task: "Review changes", isolation: "worktree" }).isolation,
     ).toBe("worktree");

@@ -10,7 +10,11 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts";
-import { pickerFavoriteRefs } from "./modelPickerFavorites";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import { modelPickerJumpIndexFromCommand, resolveShortcutCommand } from "../../keybindings";
+import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
+import { pickerFavoriteRefs, favoriteMovePeer } from "./modelPickerFavorites";
 
 const mac = EnvironmentId.make("mac");
 const tower = EnvironmentId.make("tower");
@@ -105,4 +109,52 @@ describe("remote picker favorites", () => {
       ...planModelFavoriteToggle({ ...toggle, configs, connectedEnvironmentIds: new Set([mac]) }),
     ]).toEqual([[mac, { setModelFavorites: [{ ...macStar, favorite: false }] }]]);
   });
+});
+
+it("only mirrors a drag to the paired computer when its base still matches", () => {
+  const stars = [macStar, towerStar];
+  const configs = new Map([
+    [mac, config(stars)],
+    [tower, config(stars)],
+    [offline, config(stars)],
+  ]);
+  expect(favoriteMovePeer(mac, mac, tower, stars, configs)).toBe(tower);
+  expect(favoriteMovePeer(tower, mac, tower, stars, configs)).toBe(mac);
+  expect(favoriteMovePeer(offline, mac, tower, stars, configs)).toBeNull();
+  expect(favoriteMovePeer(mac, mac, null, stars, configs)).toBeNull();
+  expect(favoriteMovePeer(mac, mac, tower, stars.toReversed(), configs)).toBeNull();
+  expect(favoriteMovePeer(tower, mac, tower, [macStar], configs)).toBeNull();
+  configs.delete(tower);
+  expect(favoriteMovePeer(mac, mac, tower, stars, configs)).toBeNull();
+});
+
+it("keeps Command-1 on the moved favorite after a refresh with older rows hidden", () => {
+  const work = ProviderInstanceId.make("codex_work");
+  const saved = [macStar, { provider: work, model: "retired" }, { provider: work, model: "astra" }];
+  const astra = saved[2]!;
+  const settings = applyServerSettingsPatch(
+    { ...DEFAULT_SERVER_SETTINGS, favorites: saved },
+    {
+      moveModelFavorite: { from: astra, to: macStar, shown: [macStar, astra] },
+    },
+  );
+  const refresh = sortProviderModelItems(
+    [macStar, astra].map(({ provider, model }) => ({ instanceId: provider, slug: model })),
+    {
+      favoriteOrder: settings.favorites!.map((f) => providerModelKey(f.provider, f.model)),
+    },
+  );
+  const command = resolveShortcutCommand(
+    { key: "1", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+    DEFAULT_RESOLVED_KEYBINDINGS,
+    {
+      platform: "MacIntel",
+      context: { isDesktop: true, modelPickerOpen: true },
+    },
+  );
+  expect(refresh[modelPickerJumpIndexFromCommand(command ?? "")!]).toEqual({
+    instanceId: work,
+    slug: "astra",
+  });
+  expect(settings.favorites?.[1]?.model).toBe("retired");
 });

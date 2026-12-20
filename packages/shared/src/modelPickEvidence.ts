@@ -759,7 +759,7 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
       !provider.hiddenModels?.includes(family) &&
       !offered?.isLegacy &&
       offered?.unavailableReason === undefined &&
-      (provider.driver !== "antigravity" || offered !== undefined)
+      (offered !== undefined || provider.driver !== "antigravity")
     );
   };
   return pickBestModels({

@@ -6,6 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
+import { AuthAccessWriteScope, AuthStandardClientScopes } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -66,7 +67,10 @@ export class QaSandboxHost extends Context.Service<
     ) => Effect.Effect<SandboxFiles, QaSandboxHostError>;
     readonly launch: (files: SandboxFiles) => Effect.Effect<void, QaSandboxHostError>;
     readonly ready: (files: SandboxFiles) => Effect.Effect<void, QaSandboxHostError>;
-    readonly pair: (files: SandboxFiles) => Effect.Effect<string, QaSandboxHostError>;
+    readonly pair: (
+      files: SandboxFiles,
+      role?: "owner" | "standard",
+    ) => Effect.Effect<string, QaSandboxHostError>;
     readonly seed: (files: SandboxFiles) => Effect.Effect<void, QaSandboxHostError>;
     readonly dispose: (
       files: SandboxFiles,
@@ -346,7 +350,7 @@ setInterval(async () => {
           }
           throw new Error("Readiness deadline exceeded.");
         }),
-      pair: (files) =>
+      pair: (files, role = "standard") =>
         attempt("pairing", async () => {
           const result = await runCli(files, [
             "auth",
@@ -357,6 +361,13 @@ setInterval(async () => {
             "--ttl",
             "30m",
             "--json",
+            // Only the release smoke opts in to owner-only cards in its disposable home.
+            ...(role === "owner"
+              ? [...AuthStandardClientScopes, AuthAccessWriteScope].flatMap((scope) => [
+                  "--scope",
+                  scope,
+                ])
+              : []),
           ]);
           const credential = decodePairing(JSON.parse(result.stdout)).credential;
           return `http://127.0.0.1:${files.serverPort}/#token=${encodeURIComponent(credential)}`;

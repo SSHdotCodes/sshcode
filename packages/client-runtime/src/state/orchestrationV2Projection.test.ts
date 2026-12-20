@@ -380,6 +380,24 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
         occurredAt: now,
         payload,
       }) as OrchestrationV2DomainEvent;
+    it("appends newer items and repairs noncanonical positions on a partial page", () => {
+      const initial = windowOf([run], [runItem("first", run.id, 1)]);
+      for (const position of [0, 42]) {
+        const page = {
+          ...initial,
+          visibleTurnItems: [{ ...initial.visibleTurnItems[0]!, position }],
+        };
+        const next = applyOrchestrationV2ProjectionEvent(
+          page,
+          itemEvent(runItem("next", run.id, 2)),
+          { partialTimeline: true, latestLocalTurnOrdinal: 1 },
+        );
+        expect(next?.visibleTurnItems.map((row) => [row.sourceItemId, row.position])).toEqual([
+          ["first", 0],
+          ["next", 1],
+        ]);
+      }
+    });
     const runEvent = (payload: OrchestrationV2Run) =>
       ({
         id: `event-${payload.id}-${payload.status}`,
@@ -670,6 +688,78 @@ it("restores deduped bodies from the records it already holds, also in a partial
     event("subagent.updated", anotherSubagent),
   );
   expect(findProjectedSubagent(appended?.subagents, anotherSubagent.id)).toEqual(anotherSubagent);
+});
+
+it("drops subagents another chat took over when their move notice arrives", () => {
+  const moved = NodeId.make("node-moved");
+  const kept = NodeId.make("node-kept");
+  const task = (id: NodeId) =>
+    ({
+      id,
+      threadId,
+      runId,
+      parentNodeId: NodeId.make("node-root"),
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: "codex",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: null,
+      childThreadId: null,
+      nativeTaskRef: null,
+      prompt: "brief",
+      title: null,
+      model: null,
+      status: "running",
+      result: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+    }) as OrchestrationV2ThreadProjection["subagents"][number];
+  const card = (id: NodeId, ordinal: number) =>
+    ({
+      ...commandItem(`card-${id}`, "", ordinal),
+      type: "subagent",
+      subagentId: id,
+      origin: "app_owned",
+      driver: "codex",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: null,
+      prompt: "brief",
+      result: null,
+    }) as unknown as OrchestrationV2TurnItem;
+  const event = (type: string, payload: unknown) =>
+    ({
+      id: `event-${type}`,
+      type,
+      threadId,
+      occurredAt: now,
+      payload,
+    }) as OrchestrationV2DomainEvent;
+  let projection: OrchestrationV2ThreadProjection | null = {
+    ...emptyProjection,
+    runs: [run],
+    subagents: [task(moved), task(kept)],
+  };
+  for (const item of [card(moved, 1), card(kept, 2)])
+    projection = applyOrchestrationV2ProjectionEvent(projection, event("turn-item.updated", item));
+  const notice = {
+    ...commandItem("notice-moved", "", 3),
+    type: "system_notice",
+    runId: null,
+    message: "Moved 1 subagent to “Lead”.",
+    movedSubagents: { threadId: ThreadId.make("thread-lead"), taskIds: [moved] },
+  } as unknown as OrchestrationV2TurnItem;
+
+  const next = applyOrchestrationV2ProjectionEvent(projection, event("turn-item.updated", notice));
+
+  expect(next?.subagents.map((row) => row.id)).toEqual([kept]);
+  expect(next?.visibleTurnItems.map((row) => row.item.id)).toEqual([
+    TurnItemId.make(`card-${kept}`),
+    TurnItemId.make("notice-moved"),
+  ]);
+  expect(
+    next?.turnItems.some((item) => item.type === "subagent" && item.subagentId === moved),
+  ).toBe(false);
 });
 
 describe("provider-thread.updated", () => {

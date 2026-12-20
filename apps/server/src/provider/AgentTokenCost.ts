@@ -42,6 +42,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as AgentToolPolicy from "../mcp/AgentToolPolicy.ts";
 import { agentToolDiscoveryCatalog, agentToolListForScope } from "../mcp/AgentToolCatalog.ts";
+import { resolveMcpProviderInstance } from "../mcp/EagerAgentToolCatalog.ts";
 import { listedAgentTools } from "../mcp/listedAgentTools.ts";
 import type { McpCapability, McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { agentToolsListRewrite } from "../mcp/McpHttpServer.ts";
@@ -71,9 +72,23 @@ export interface FixedText {
 
 /** Probe facts that decide which payload a versioned harness really sends. */
 export interface AgentTokenRuntimeFacts {
+  readonly antigravityToolExposure?: "deferred" | "direct";
   readonly openCodeGeneration?: "v1" | "v2";
   readonly piToolExposure?: "deferred" | "direct";
 }
+
+/** `agy` 1.5.26 switched ACP session MCP tools from eager prompt schemas to lazy `call_mcp_tool` loading. */
+export const antigravityToolExposureForVersion = (
+  version: string | null | undefined,
+): "deferred" | "direct" | undefined => {
+  if (version == null) return undefined;
+  const parts = parseSemver(version);
+  if (parts === null) return undefined;
+  return parts.major > 1 ||
+    (parts.major === 1 && (parts.minor > 5 || (parts.minor === 5 && parts.patch >= 26)))
+    ? "deferred"
+    : "direct";
+};
 
 /** OpenCode's adapter choice follows the installed major version (2.x is the v2 protocol). */
 export const openCodeGenerationForVersion = (
@@ -252,16 +267,33 @@ function fixedTextNow(input: Parameters<typeof agentFixedText>[0]): FixedText | 
         toolsLoadOnLookup: true,
       };
     }
-    case "antigravity":
-      // Antigravity declares every listed tool up front.
+    case "antigravity": {
+      const exposure = input.runtime?.antigravityToolExposure;
+      const rulesBytes = acpAddedBytes(
+        "Antigravity",
+        discovery ? antigravityMcpDiscoveryInstructions(discovery) : undefined,
+      );
+      if (exposure === "deferred") {
+        // agy 1.5.26+ lists only lazy tool names under `<mcp_servers>` until `call_mcp_tool` loads one.
+        const lazyNames =
+          listed.length === 0
+            ? ""
+            : `# t3-code\nLazy:\n${listed.map((tool) => `${String(tool.name)}\n`).join("")}`;
+        return {
+          rulesBytes,
+          toolBytes: utf8Bytes(lazyNames),
+          toolsLoadOnLookup: true,
+          detail: "tools looked up when needed",
+        };
+      }
+      // Older Antigravity builds declare every listed tool schema up front.
       return {
-        rulesBytes: acpAddedBytes(
-          "Antigravity",
-          discovery ? antigravityMcpDiscoveryInstructions(discovery) : undefined,
-        ),
+        rulesBytes,
         toolBytes: toolJsonBytes(listed),
         toolsLoadOnLookup: sshcodeDefers,
+        ...(exposure === "direct" ? { detail: "older Antigravity: tools listed in full" } : {}),
       };
+    }
     case "grok":
       // Grok defers every MCP tool behind search_tool; live probes saw no per-tool cost.
       return {
@@ -368,8 +400,42 @@ function fixedTextNow(input: Parameters<typeof agentFixedText>[0]): FixedText | 
         detail: "what SSHCode sends; Cursor adds its own",
       };
     }
+    case "mistralVibe":
+      // Vibe 3.2+ places MCP tools in a programmatic connector group searched via `search_tool_functions`.
+      return {
+        rulesBytes: acpAddedBytes(undefined, undefined),
+        toolBytes: 0,
+        toolsLoadOnLookup: true,
+        detail: "tools looked up when needed",
+      };
+    case "hermes":
+      // Hermes registers SSHCode's compact MCP catalog directly under `mcp__t3_code__`.
+      return {
+        rulesBytes: acpAddedBytes(undefined, undefined),
+        toolBytes: toolJsonBytes(withToolNamePrefix(listed, "mcp__t3_code__")),
+        toolsLoadOnLookup: sshcodeDefers,
+      };
+    case "qwenCode":
+      // Qwen Code has no MCP tool search and forwards listed declarations directly to the model.
+      return {
+        rulesBytes: acpAddedBytes(undefined, undefined),
+        toolBytes: toolJsonBytes(listed),
+        toolsLoadOnLookup: sshcodeDefers,
+        detail: "what SSHCode sends; Qwen Code adds its own",
+      };
   }
 }
+
+const localAcpCommandAgentId = (config: unknown): string | null => {
+  if (typeof config !== "object" || config === null || !("commandPath" in config)) return null;
+  if (typeof config.commandPath !== "string") return null;
+  const command = config.commandPath.trim();
+  if (/(?:^|[/\\])devin(?:\.exe|\.cmd)?$/iu.test(command)) return "devin";
+  if (/(?:^|[/\\])hermes(?:-acp)?(?:\.exe)?$/iu.test(command)) return "hermes";
+  if (/(?:^|[/\\])qwen(?:-code)?(?:\.exe|\.cmd)?$/iu.test(command)) return "qwen-code";
+  if (/(?:^|[/\\])vibe(?:-(?:acp|steer))?(?:\.exe)?$/iu.test(command)) return "mistral-vibe";
+  return null;
+};
 
 export interface TurnSizeRow {
   readonly driver: string | null;
@@ -479,20 +545,18 @@ const make = Effect.gen(function* () {
     const settings = yield* settingsService.getSettings.pipe(Effect.mapError(scanFailed));
     const current = yield* policyState;
     const providers = yield* registry.getProviders;
-    const harnessOf = (driver: string | null, instanceId: string | null) =>
-      agentTokenHarness(
-        driver,
-        harnessMascotAgentId(
-          driver,
-          instanceId === null
-            ? undefined
-            : (
-                settings.providerInstances as Readonly<
-                  Record<string, { readonly config?: unknown }>
-                >
-              )[instanceId]?.config,
-        ),
+    const harnessOf = (driver: string | null, instanceId: string | null) => {
+      const resolved =
+        instanceId === null
+          ? undefined
+          : resolveMcpProviderInstance(settings.providerInstances, instanceId);
+      const effectiveDriver = resolved?.driver ?? driver;
+      return agentTokenHarness(
+        effectiveDriver,
+        harnessMascotAgentId(effectiveDriver, resolved?.config) ??
+          localAcpCommandAgentId(resolved?.config),
       );
+    };
     const turns = summarizeTurnSizes(yield* Cache.get(turnsCache, "recent"), harnessOf);
     // Harnesses used this week, then enabled ones not used yet, measured on their busiest instance.
     const instances = new Map<AgentTokenHarness, string>(
@@ -515,7 +579,16 @@ const make = Effect.gen(function* () {
       providers.map((provider) => [provider.instanceId, provider]),
     );
     const runtimeFacts = (harness: AgentTokenHarness, instanceId: string) => {
-      const version = providerByInstance.get(ProviderInstanceId.make(instanceId))?.version;
+      const version =
+        providerByInstance.get(ProviderInstanceId.make(instanceId))?.version ??
+        (harness === "antigravity"
+          ? providers.find((provider) => provider.driver === "antigravity" && provider.version)
+              ?.version
+          : undefined);
+      if (harness === "antigravity") {
+        const antigravityToolExposure = antigravityToolExposureForVersion(version);
+        return antigravityToolExposure === undefined ? {} : { antigravityToolExposure };
+      }
       if (harness === "opencode") {
         const openCodeGeneration = openCodeGenerationForVersion(version);
         return openCodeGeneration === undefined ? {} : { openCodeGeneration };

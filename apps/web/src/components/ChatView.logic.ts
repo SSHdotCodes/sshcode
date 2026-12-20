@@ -250,29 +250,44 @@ export function shouldDockDraftHeroForSubmission(input: {
   );
 }
 
-export function shouldReleaseTimelineAnchorForToolActivity(input: {
+export function shouldReleaseTimelineAnchor(input: {
   anchorMessageId: MessageId | null;
   liveFollowEnabled: boolean;
   runningTurnId: RunId | null;
   timelineEntries: ReadonlyArray<TimelineEntry>;
 }): boolean {
-  if (input.anchorMessageId === null || !input.liveFollowEnabled || input.runningTurnId === null) {
+  if (input.anchorMessageId === null || !input.liveFollowEnabled) {
     return false;
   }
 
-  return input.timelineEntries.some((timelineEntry) => {
-    if (timelineEntry.kind !== "work" || timelineEntry.entry.runId !== input.runningTurnId) {
-      return false;
+  // Only the first prompt gets anchored end space. Later sends need an explicit
+  // jump once their row exists, even if the list is outside its follow threshold.
+  let sawEarlierPrompt = false;
+  for (const timelineEntry of input.timelineEntries) {
+    if (timelineEntry.kind === "message" && timelineEntry.message.role === "user") {
+      if (sawEarlierPrompt && timelineEntry.message.id === input.anchorMessageId) return true;
+      sawEarlierPrompt = true;
+      continue;
+    }
+    if (
+      input.runningTurnId === null ||
+      timelineEntry.kind !== "work" ||
+      timelineEntry.entry.runId !== input.runningTurnId
+    ) {
+      continue;
     }
 
     const entry = timelineEntry.entry;
-    return (
+    if (
       entry.tone === "tool" ||
       entry.itemType !== undefined ||
       entry.requestKind !== undefined ||
       (entry.command?.trim().length ?? 0) > 0
-    );
-  });
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export {
@@ -800,6 +815,7 @@ export function resolveComposerProviderSelection(input: {
     requestedDriverKind,
     lockedContinuationGroupKey,
     unavailableProviderInstanceId,
+    canReplaceMissingRoute: false,
   };
 }
 
@@ -821,7 +837,8 @@ export function resolveComposerInteractionMode(input: {
 
 export function getAntigravitySendBlockReason(
   provider:
-    | Pick<ServerProvider, "driver" | "installed" | "auth" | "models" | "status">
+    | (Pick<ServerProvider, "driver" | "installed" | "auth" | "models" | "status"> &
+        Partial<Pick<ServerProvider, "instanceId" | "availability">>)
     | null
     | undefined,
   model: string,

@@ -1,9 +1,12 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import type { ModelCapabilities } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -15,6 +18,8 @@ import {
   parseGenericCliVersion,
   providerModelsFromSettings,
   spawnAndCollect,
+  statBinaryFingerprint,
+  statPathsFingerprint,
 } from "./snapshotProbe.ts";
 
 const OPENCODE_CUSTOM_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabilities({
@@ -198,4 +203,95 @@ describe("ProviderCommandNotFoundError", () => {
       expect(error.message).not.toContain("secret-token-value");
     });
   });
+});
+
+const windowsHost = HostProcess.Platform.defaultValue() === "win32";
+
+describe("stat fingerprints", () => {
+  // npm tarballs pin every file to this mtime (1985-10-26), in epoch seconds.
+  const pinnedMtime = 499_162_500;
+
+  it.effect(
+    "statPathsFingerprint sees a file appear, be replaced atomically in place of itself, and go",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "stat-paths-" });
+        const file = path.join(dir, "auth.json");
+        const fingerprint = statPathsFingerprint([file]).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+        );
+
+        const missing = yield* fingerprint;
+        expect(missing).not.toBeNull();
+
+        yield* fs.writeFileString(file, "aaaa");
+        yield* fs.utimes(file, pinnedMtime, pinnedMtime);
+        const first = yield* fingerprint;
+        expect(first).not.toBe(missing);
+        expect(yield* fingerprint).toBe(first);
+
+        // Same size and the same pinned mtime, as a package install leaves them.
+        const replacement = path.join(dir, "auth.json.tmp");
+        yield* fs.writeFileString(replacement, "bbbb");
+        yield* fs.utimes(replacement, pinnedMtime, pinnedMtime);
+        yield* fs.rename(replacement, file);
+        expect(yield* fingerprint).not.toBe(first);
+
+        yield* fs.remove(file);
+        expect(yield* fingerprint).toBe(missing);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("statPathsFingerprint returns null for an error other than a missing file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "stat-paths-" });
+      const notADirectory = path.join(dir, "file");
+      yield* fs.writeFileString(notADirectory, "x");
+      const result = yield* statPathsFingerprint([path.join(notADirectory, "child")]).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+      );
+      expect(result).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "statBinaryFingerprint follows a repointed symlink to an identical-looking binary",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "stat-binary-" });
+        const binaries = ["v1", "v2"].map((name) => path.join(dir, name));
+        for (const binary of binaries) {
+          yield* fs.writeFileString(binary, "#!/bin/sh\n");
+          yield* fs.chmod(binary, 0o755);
+          yield* fs.utimes(binary, pinnedMtime, pinnedMtime);
+        }
+        const link = path.join(dir, "tool");
+        yield* fs.symlink(binaries[0]!, link);
+        const fingerprint = statBinaryFingerprint(link, { PATH: "" }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        );
+
+        const before = yield* fingerprint;
+        expect(before).not.toBeNull();
+        expect(yield* fingerprint).toBe(before);
+
+        const next = path.join(dir, "tool.next");
+        yield* fs.symlink(binaries[1]!, next);
+        yield* fs.rename(next, link);
+        expect(yield* fingerprint).not.toBe(before);
+
+        const missing = yield* statBinaryFingerprint(path.join(dir, "absent"), { PATH: "" }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        );
+        expect(missing).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });

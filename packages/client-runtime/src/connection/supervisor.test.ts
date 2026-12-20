@@ -3632,6 +3632,76 @@ describe("EnvironmentSupervisor routes", () => {
     }),
   );
 
+  it.effect.each([
+    { lanMs: 2500, selected: "bearer:tailnet", byMs: 250 },
+    { lanMs: 75, selected: "bearer:lan", byMs: 175 },
+  ])(
+    "moves a live relay onto $selected within $byMs ms of direct service returning",
+    ({ lanMs, selected, byMs }) =>
+      Effect.gen(function* () {
+        const tailnet = new BearerConnectionTarget({
+          environmentId: TARGET.environmentId,
+          label: TARGET.label,
+          connectionId: "bearer:tailnet",
+        });
+        const entry = {
+          ...LAN_THEN_RELAY_ENTRY,
+          alternateRoutes: [
+            {
+              target: tailnet,
+              profile: Option.some(
+                new BearerConnectionProfile({
+                  connectionId: tailnet.connectionId,
+                  environmentId: tailnet.environmentId,
+                  label: tailnet.label,
+                  httpBaseUrl: "http://100.100.100.12:3774/",
+                  wsBaseUrl: "ws://100.100.100.12:3774/",
+                }),
+              ),
+            },
+            { target: RELAY_TARGET, profile: Option.none() },
+          ],
+        };
+        let restored = false;
+        let lanVerified = false;
+        const harness = yield* makeHarness({
+          checkRoute: ({ target }) => {
+            if (target._tag !== "BearerConnectionTarget") return Effect.succeed("unchecked");
+            if (!restored) return Effect.succeed("silent");
+            if (target.connectionId === tailnet.connectionId) return Effect.succeed("answered");
+            if (lanVerified) return Effect.succeed("answered");
+            // The driver reuses a verified preflight for the subsequent dial.
+            return Effect.sleep(lanMs).pipe(
+              Effect.map(() => {
+                lanVerified = true;
+                return "answered" as const;
+              }),
+            );
+          },
+          prepare: (_attempt, target) => Effect.succeed(preparedFor(target)),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(entry, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        const current = () =>
+          SubscriptionRef.get(supervisor.prepared).pipe(
+            Effect.map((value) => Option.getOrThrow(value).target),
+          );
+        expect((yield* current())._tag).toBe("RelayConnectionTarget");
+        restored = true;
+        yield* harness.wake("network-changed");
+        yield* TestClock.adjust(byMs);
+        expect((yield* SubscriptionRef.get(supervisor.state)).generation).toBe(2);
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.generation === 2 && state.phase === "connected",
+        );
+        expect(yield* current()).toMatchObject({ connectionId: selected });
+        expect(yield* Ref.get(harness.releaseCount)).toBe(1);
+      }),
+  );
+
   it.effect("checks for a better route periodically while on a fallback", () =>
     Effect.gen(function* () {
       const lanReachable = yield* Ref.make(false);
@@ -4272,6 +4342,49 @@ describe("EnvironmentSupervisor background fibers", () => {
   );
 });
 describe("EnvironmentSupervisor speculative warm-resume race", () => {
+  it.effect.each(["frame", "probe"] as const)(
+    "keeps the live socket responsive during slow spare cleanup after a %s",
+    (answer) =>
+      Effect.gen(function* () {
+        const frames = yield* Ref.make(0);
+        const harness = yield* makeHarness({
+          inboundFrames: Ref.get(frames),
+          ready: (attempt) => (attempt === 2 ? Effect.never : Effect.void),
+          release: (attempt) => (attempt === 2 ? Effect.sleep("1 second") : Effect.void),
+          probe: () => Effect.sleep("250 millis"),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(
+          Effect.provide(harness.dependencies),
+          Effect.provideService(ConnectionTimings, MOBILE_CONNECTION_TIMINGS),
+        );
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        const verified: RpcSession.RpcSession[] = [];
+        yield* supervisor.leaseVerified!.pipe(
+          Stream.runForEach((session) => Effect.sync(() => void verified.push(session))),
+          Effect.forkScoped,
+        );
+        const live = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+        yield* harness.wake("application-active-probe");
+        yield* TestClock.adjust("120 millis");
+        if (answer === "frame") yield* Ref.set(frames, 1);
+        yield* TestClock.adjust("131 millis");
+        const first = verified.slice();
+
+        // A second request must not wait behind the spare socket's close handshake.
+        yield* harness.wake("application-active");
+        yield* TestClock.adjust("251 millis");
+        const second = verified.slice();
+        yield* TestClock.adjust("2 seconds");
+        expect(first).toEqual([live]);
+        expect(second).toEqual([live, live]);
+        expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+        expect(yield* Ref.get(harness.releaseCount)).toBe(1);
+        expect((yield* SubscriptionRef.get(supervisor.state)).generation).toBe(1);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect(
     "replaces a dead socket via speculative race after 120ms grace without waiting for 8s probe timeout",
     () =>
@@ -5184,5 +5297,267 @@ describe("speculative dialing races", () => {
         expect(yield* Ref.get(probeCount)).toBe(1);
         expect(yield* Ref.get(verifiedCount)).toBe(1);
       }).pipe(Effect.provide(TestClock.layer())),
+  );
+});
+
+describe("connection wake coalescing", () => {
+  it.effect("coalesces overlapping long resumes without cancelling an in-flight replacement", () =>
+    Effect.gen(function* () {
+      const dialStarted = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        prepare: (attempt) =>
+          attempt === 1
+            ? Effect.succeed(PREPARED_CONNECTION)
+            : Deferred.succeed(dialStarted, undefined).pipe(
+                Effect.andThen(Effect.sleep("80 millis")),
+                Effect.as(PREPARED_CONNECTION),
+              ),
+        probe: (attempt) => (attempt === 1 ? Effect.never : Effect.void),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(
+        Effect.provide(harness.dependencies),
+        Effect.provideService(ConnectionTimings, MOBILE_CONNECTION_TIMINGS),
+      );
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+
+      yield* harness.wake("application-active-reconnect");
+      yield* Deferred.await(dialStarted);
+      expect(yield* Ref.get(harness.prepareCount)).toBe(2);
+
+      // A second resume from the same wake burst must not cancel the replacement
+      // already being prepared for this lease epoch.
+      yield* harness.wake("application-active-reconnect");
+      for (let turn = 0; turn < 5; turn += 1) yield* Effect.yieldNow;
+      expect(yield* Ref.get(harness.prepareCount)).toBe(2);
+      yield* TestClock.adjust("80 millis");
+      yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "connected" && state.generation === 2,
+      );
+      expect(yield* Ref.get(harness.prepareCount)).toBe(2);
+      expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+      expect(yield* Ref.get(harness.releaseCount)).toBe(1);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("coalesces repeated reconnect triggers queued during connection setup", () =>
+    Effect.gen(function* () {
+      const retryStarted = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        prepare: (attempt) =>
+          attempt === 1
+            ? Effect.succeed(PREPARED_CONNECTION)
+            : attempt === 2
+              ? Deferred.succeed(retryStarted, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.never,
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(
+        Effect.provide(harness.dependencies),
+        Effect.provideService(ConnectionTimings, MOBILE_CONNECTION_TIMINGS),
+      );
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+      yield* harness.closeLatestSession();
+      yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "backoff" && state.attempt === 1,
+      );
+      yield* TestClock.adjust("3 seconds");
+      yield* Deferred.await(retryStarted);
+      expect(yield* Ref.get(harness.prepareCount)).toBe(2);
+
+      for (let index = 0; index < 3; index += 1) {
+        yield* harness.wake("application-active-reconnect");
+        for (let turn = 0; turn < 8; turn += 1) yield* Effect.yieldNow;
+      }
+      for (let turn = 0; turn < 30; turn += 1) yield* Effect.yieldNow;
+
+      // One resume restarts setup once; the remaining triggers from the same
+      // burst belong to the superseded epoch instead of cancelling each new attempt.
+      expect(yield* Ref.get(harness.prepareCount)).toBe(3);
+      expect((yield* SubscriptionRef.get(supervisor.state)).phase).toBe("connecting");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("keeps foreground priority when it overlaps a slower resume probe", () =>
+    Effect.gen(function* () {
+      const probeStarted = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        openDurationMs: 150,
+        probe: () => Deferred.succeed(probeStarted, undefined).pipe(Effect.andThen(Effect.never)),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+
+      yield* harness.wake("application-focus");
+      yield* Deferred.await(probeStarted);
+      yield* TestClock.adjust("1 second");
+      // A foreground activation during the resume probe takes over its budget
+      // and desktop retry tolerance instead of letting the shorter resume probe
+      // time out and replace the session at 3 seconds.
+      yield* harness.wake("application-active");
+      for (let turn = 0; turn < 10; turn += 1) yield* Effect.yieldNow;
+      yield* TestClock.adjust("2 seconds");
+      expect((yield* SubscriptionRef.get(supervisor.state)).phase).toBe("connected");
+      expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+
+      yield* TestClock.adjust("12 seconds");
+      expect((yield* SubscriptionRef.get(supervisor.state)).phase).toBe("connected");
+      expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+
+      yield* TestClock.adjust("1 second");
+      expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+      yield* TestClock.adjust("15 seconds");
+      yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "connected" && state.generation === 2,
+      );
+      expect(yield* Ref.get(harness.releaseCount)).toBe(1);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("reconnects once immediately when the live session closes during coalesced wakes", () =>
+    Effect.gen(function* () {
+      const probeStarted = yield* Deferred.make<void>();
+      const probeCount = yield* Ref.make(0);
+      const harness = yield* makeHarness({
+        probe: () =>
+          Ref.update(probeCount, (count) => count + 1).pipe(
+            Effect.andThen(
+              Deferred.succeed(probeStarted, undefined).pipe(Effect.andThen(Effect.never)),
+            ),
+          ),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+
+      yield* harness.wake("application-active");
+      yield* Deferred.await(probeStarted);
+      yield* harness.wake("application-active");
+      yield* harness.wake("application-focus");
+      yield* harness.closeLatestSession();
+
+      const reconnected = yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "connected" && state.generation === 2,
+      );
+      expect(reconnected.attempt).toBe(1);
+      expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+      expect(yield* Ref.get(harness.releaseCount)).toBe(1);
+      expect(yield* Ref.get(probeCount)).toBe(1);
+    }),
+  );
+
+  it.effect(
+    "keeps each computer's wake work independent and never reports transient failure as signed out",
+    () =>
+      Effect.gen(function* () {
+        const targetA = TARGET;
+        const targetB = new PrimaryConnectionTarget({
+          environmentId: EnvironmentId.make("environment-2"),
+          label: "Second computer",
+          httpBaseUrl: "https://second.example.test",
+          wsBaseUrl: "wss://second.example.test",
+        });
+        const prepareByTarget = new Map<string, number>();
+        const probeCount = yield* Ref.make(0);
+        const harness = yield* makeHarness({
+          prepare: (_attempt, target) => {
+            prepareByTarget.set(
+              target.environmentId,
+              (prepareByTarget.get(target.environmentId) ?? 0) + 1,
+            );
+            return Effect.succeed(preparedFor(target));
+          },
+          probe: () => Ref.update(probeCount, (count) => count + 1),
+        });
+        const entryA: ConnectionCatalogEntry = {
+          target: targetA,
+          profile: Option.none(),
+          enabled: true,
+        };
+        const entryB: ConnectionCatalogEntry = {
+          target: targetB,
+          profile: Option.none(),
+          enabled: true,
+        };
+        const supervisorA = yield* EnvironmentSupervisor.make(entryA, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+        const supervisorB = yield* EnvironmentSupervisor.make(entryB, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+        yield* awaitState(supervisorA.state, (state) => state.phase === "connected");
+        yield* awaitState(supervisorB.state, (state) => state.phase === "connected");
+
+        yield* harness.wake("application-active");
+        for (let turn = 0; turn < 30; turn += 1) {
+          if ((yield* Ref.get(probeCount)) === 2) break;
+          yield* Effect.yieldNow;
+        }
+        yield* TestClock.adjust("50 millis");
+        expect(yield* Ref.get(probeCount)).toBe(2);
+        expect(prepareByTarget.get(targetA.environmentId)).toBe(1);
+        expect(prepareByTarget.get(targetB.environmentId)).toBe(1);
+        expect((yield* SubscriptionRef.get(supervisorA.state)).phase).toBe("connected");
+        expect((yield* SubscriptionRef.get(supervisorB.state)).phase).toBe("connected");
+        expect(yield* Ref.get(harness.releaseCount)).toBe(0);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("keeps a transient failure retryable instead of a blocked signed-out state", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        openDurationMs: 20,
+        prepare: (attempt) =>
+          attempt === 1
+            ? Effect.succeed(PREPARED_CONNECTION)
+            : attempt <= 3
+              ? Effect.fail(transient("Temporary network failure."))
+              : Effect.succeed(PREPARED_CONNECTION),
+        probe: (attempt) => (attempt === 1 ? Effect.never : Effect.void),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(
+        Effect.provide(harness.dependencies),
+        Effect.provideService(ConnectionTimings, MOBILE_CONNECTION_TIMINGS),
+      );
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+
+      yield* Effect.all(
+        [
+          harness.wake("application-active-probe"),
+          harness.wake("application-active-probe"),
+          harness.wake("application-active-probe"),
+        ],
+        { concurrency: "unbounded" },
+      );
+      yield* TestClock.adjust("1100 millis");
+      const backoff = yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "backoff" && state.attempt === 1,
+      );
+      expect(backoff.lastFailure).toMatchObject({
+        _tag: "ConnectionTransientError",
+        reason: "transport",
+        message: "Temporary network failure.",
+      });
+      expect((yield* SubscriptionRef.get(supervisor.state)).phase).not.toBe("blocked");
+
+      yield* TestClock.adjust("2 seconds");
+      yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "connected" && state.generation === 2,
+      );
+      expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 });

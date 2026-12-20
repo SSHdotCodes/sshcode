@@ -174,7 +174,7 @@ describe("thread outbox", () => {
       ).toEqual(modelSelection);
     },
   );
-  it("keeps a new chat's Subagents Off choice through the persisted queue", () => {
+  it("keeps the original picker time and Subagents Off choice through the persisted queue", () => {
     const message = {
       ...queuedMessage({ messageId: "subagents-off", createdAt: "2026-11-07T19:00:00.000Z" }),
       creation: {
@@ -183,12 +183,14 @@ describe("thread outbox", () => {
         branch: null,
         worktreePath: null,
         subagentsOff: true,
+        modelPick: { model: "neon", effort: { id: "thought_level", value: "high", pickedAt: 150 } },
       },
     };
     const restored = decodeQueuedThreadMessage(
       JSON.parse(JSON.stringify(encodeQueuedThreadMessage(message))),
     );
     expect(restored.creation?.subagentsOff).toBe(true);
+    expect(restored.creation?.modelPick).toEqual(message.creation.modelPick);
   });
   it("retains structured context through a persisted offline queue round trip", () => {
     const message: QueuedThreadMessage = {

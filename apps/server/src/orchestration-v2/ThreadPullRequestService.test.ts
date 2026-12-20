@@ -172,7 +172,8 @@ describe("ThreadPullRequestServiceV2 reads", () => {
   it.effect("an event for one thread reads that thread's shell, not every thread's", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const thread = threadShell("updated-thread");
+        const thread = { ...threadShell("updated-thread"), branch: "feature" };
+        const projectReads: Array<readonly ProjectId[] | undefined> = [];
         const other = threadShell("other-thread");
         const activation = yield* Deferred.make<void>();
         const events = yield* PubSub.unbounded<OrchestrationV2DomainEvent>();
@@ -197,7 +198,11 @@ describe("ThreadPullRequestServiceV2 reads", () => {
               ),
           }),
           Layer.mock(ProjectStore.ProjectStoreV2)({
-            listShells: () => Effect.succeed([]),
+            listShells: (options) =>
+              Effect.sync(() => {
+                projectReads.push(options?.projectIds);
+                return [];
+              }),
           }),
           Layer.mock(GitManager.GitManager)({}),
           Layer.mock(PullRequestService.PullRequestService)({}),
@@ -255,6 +260,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
           expect(yield* Queue.take(reads)).toBe(thread.id);
           yield* service.drain;
           expect(yield* Queue.size(reads)).toBe(0);
+          expect(projectReads).toEqual([undefined, [thread.projectId]]);
         }).pipe(Effect.provide(layerDependencies));
       }),
     ),

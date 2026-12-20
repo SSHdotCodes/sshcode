@@ -21,6 +21,10 @@ export const writeHeapSnapshot = Effect.fn("server.heapSnapshot", { root: true }
     const timestamp = DateTime.formatIso(yield* DateTime.now).replaceAll(":", "-");
     const path = NodePath.join(logsDir, `server-${process.pid}-${timestamp}.heapsnapshot`);
     yield* Effect.annotateCurrentSpan({ path });
+    // Pre-create with 0o600 before V8 writes heap bytes so the file never has
+    // umask-default permissions while memory contents are being flushed to disk.
+    yield* Effect.scoped(fs.open(path, { flag: "wx", mode: 0o600 }));
+    yield* fs.chmod(path, 0o600).pipe(Effect.ignore);
     yield* Effect.try(() => NodeV8.writeHeapSnapshot(path)).pipe(
       Effect.tapError(() => fs.remove(path, { force: true }).pipe(Effect.ignore)),
     );

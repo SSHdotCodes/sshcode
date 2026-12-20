@@ -1,6 +1,9 @@
 import { describe, expect } from "vite-plus/test";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -118,4 +121,105 @@ describe("AutoModelFeedback", () => {
       expect((yield* fs.stat(file)).type).toBe("Directory");
     }).pipe(Effect.provide(testLayer), Effect.scoped),
   );
+});
+
+it.effect(
+  "returns only counts, uses local titles to backfill older choices and invalidates after a send",
+  () =>
+    Effect.gen(function* () {
+      const db = yield* SqlClient.SqlClient;
+      yield* db`CREATE TEMP TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT,deleted_at TEXT,payload_json TEXT)`;
+      const { service } = yield* fixture;
+      const at = DateTime.formatIso(yield* DateTime.now);
+      for (const [i, owner] of ["user", "user", "agent", "user"].entries()) {
+        const id = ThreadId.make("fixture-" + i);
+        yield* db`INSERT INTO orchestration_v2_projection_threads VALUES(${id},'design system private topic',${i === 3 ? "deleted" : null},json_object('createdBy',${owner}))`;
+        if (i === 1) continue;
+        yield* service.record(session, {
+          ...record,
+          threadId: id,
+          at,
+          shown: true,
+          manualPick: true,
+          accepted: false,
+          chosenModel: { instanceId: ProviderInstanceId.make("demo"), model: "selected" },
+        });
+      }
+      const counts = yield* service.preferences(session);
+      expect(counts).toHaveLength(2);
+      expect(counts).toContainEqual({
+        task: "design",
+        model: "selected",
+        instanceId: "demo",
+        starts: 1,
+        overrides: 1,
+        accepts: 0,
+        declined: 0,
+      });
+      expect(JSON.stringify(counts)).not.toMatch(/private|fixture-|effort/i);
+      expect(yield* service.preferences({ ...session, subject: "guest:test" })).toEqual([]);
+      yield* service.record(session, {
+        ...record,
+        threadId: ThreadId.make("fixture-1"),
+        at,
+        task: "writing",
+        shown: true,
+        accepted: true,
+      });
+      expect(yield* service.preferences(session)).toContainEqual(
+        expect.objectContaining({ task: "writing", accepts: 1 }),
+      );
+    }).pipe(
+      Effect.provide(
+        AutoModelFeedback.layer.pipe(
+          Layer.provideMerge(Sqlite.layerMemory),
+          Layer.provideMerge(configLayer),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it("ignores stale and duplicate first sends and survives a damaged log entry", () => {
+  const at = "2026-12-15T09:00:00.000Z";
+  const rows = AutoModelFeedback.recentStarts(
+    [
+      "bad-json",
+      JSON.stringify({ ...record, at }),
+      JSON.stringify({ ...record, at, accepted: false }),
+      JSON.stringify({ ...record, threadId: "old", at: "2025-01-01T00:00:00Z" }),
+      JSON.stringify({ ...record, threadId: "future", at: "2028-01-01T00:00:00Z" }),
+    ].join("\n"),
+    Date.parse(at),
+  );
+  expect(rows.size).toBe(1);
+  expect(rows.get(record.threadId)?.accepted).toBe(record.accepted);
+});
+it("does not treat an ignored suggestion or an old send as a manual override", () => {
+  const samples = new Map([
+    [
+      "one",
+      {
+        ...record,
+        accepted: false,
+        shown: true,
+        chosenModel: { instanceId: ProviderInstanceId.make("demo"), model: "chosen" },
+      },
+    ],
+  ]);
+  const counts = AutoModelFeedback.aggregateChoices(samples, [
+    { thread_id: "one", title: "Edit a video" },
+  ]);
+  expect(counts).toEqual([
+    {
+      instanceId: "demo",
+      model: "chosen",
+      starts: 1,
+      accepts: 0,
+      overrides: 0,
+      declined: 0,
+      task: "video",
+    },
+  ]);
 });

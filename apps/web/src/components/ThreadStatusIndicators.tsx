@@ -7,7 +7,6 @@ import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePull
 
 import { pullRequestDetailToVcsStatus } from "@t3tools/client-runtime/state/pull-requests";
 import {
-  AuthOrchestrationReadScope,
   resolveEnvironmentMachineKind,
   type EnvironmentId,
   type ScopedThreadRef,
@@ -16,7 +15,7 @@ import {
   type VcsStatusResult,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
-import { CpuIcon, FolderGit2Icon, TerminalIcon } from "lucide-react";
+import { FolderGit2Icon, TerminalIcon } from "lucide-react";
 import { useCallback, useMemo } from "react";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironment, usePrimaryEnvironmentId } from "../state/environments";
@@ -41,8 +40,6 @@ import { revealThreadTerminal } from "../lib/revealThreadTerminal";
 
 import { parseChangeRequestUrl } from "../lib/openPullRequestLink";
 import { useEnvironmentQuery } from "../state/query";
-import { serverEnvironment } from "../state/server";
-import { useEnvironmentScope } from "../state/session";
 import { linkedPullRequestDetailAtom, useSharedPullRequestSummary } from "../state/pullRequests";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { vcsEnvironment } from "../state/vcs";
@@ -834,52 +831,6 @@ export function ThreadTerminalStatusButton({
           className="size-3.5 motion-safe:animate-status-pulse"
           onAnimationStart={synchronizeTerminalPulse}
         />
-      </TooltipTrigger>
-      <TooltipPopup side="top">{label}</TooltipPopup>
-    </Tooltip>
-  );
-}
-
-/** "2.3 cores" for 230% CPU. */
-export function formatCpuCores(cpuPercent: number): string {
-  const cores = Math.round(cpuPercent / 10) / 10;
-  return cores === 1 ? "1 core" : `${cores} cores`;
-}
-
-/**
- * Marks a chat whose agents keep this Mac's CPU busy. The server reports
- * chats only while the Mac has little CPU to spare.
- */
-export function ThreadCpuIndicator({ threadRef }: { threadRef: ScopedThreadRef }) {
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const environmentId =
-    primaryEnvironmentId !== null && threadRef.environmentId === primaryEnvironmentId
-      ? primaryEnvironmentId
-      : null;
-  const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
-  const query = useEnvironmentQuery(
-    environmentId === null || !canRead
-      ? null
-      : serverEnvironment.busyChats({ environmentId, input: {} }),
-  );
-  const cpuPercent = query.data?.chats.find(
-    (chat) => chat.threadId === threadRef.threadId,
-  )?.cpuPercent;
-  if (cpuPercent === undefined) return null;
-  const label = `Using ${formatCpuCores(cpuPercent)} of this Mac's CPU`;
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={label}
-            data-testid={`sidebar-cpu-${threadRef.threadId}`}
-            className="inline-flex shrink-0 items-center text-warning"
-          />
-        }
-      >
-        <CpuIcon aria-hidden className="size-3.5" />
       </TooltipTrigger>
       <TooltipPopup side="top">{label}</TooltipPopup>
     </Tooltip>

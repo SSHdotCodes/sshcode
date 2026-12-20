@@ -9,6 +9,12 @@
  */
 import { officialAcpRegistryIconUrlForAgentId } from "@t3tools/contracts";
 import { modelRankingFamily } from "@t3tools/shared/modelRankings";
+import {
+  comparePickerReleases,
+  pickerNameFromId,
+  pickerRelease,
+  pickerReleaseId,
+} from "@t3tools/shared/modelPickerRelease";
 
 /** One model as one provider instance lists it. */
 export interface ModelRouteSource {
@@ -21,6 +27,10 @@ export interface ModelRouteSource {
   readonly subProvider?: string | undefined;
   readonly family?: string | undefined;
   readonly isLegacy?: boolean | undefined;
+  /** Catalog identity can differ from the id the harness accepts. */
+  readonly aliasFor?: string | undefined;
+  readonly isConfigured?: boolean | undefined;
+  readonly releasedAt?: string | undefined;
 }
 
 /** A maker's own one-colour mark, for a maker no harness icon stands for. */
@@ -88,6 +98,16 @@ export function isDevinRegistryIcon(iconUrl: string | null | undefined): boolean
   return iconUrl != null && iconUrl === DEVIN_REGISTRY_ICON_URL;
 }
 
+const GEMINI_REGISTRY_ICON_URL = officialAcpRegistryIconUrlForAgentId("gemini");
+
+/**
+ * Whether a registry icon URL is Gemini CLI's flat spark (Google's maker mark), which draws
+ * as `GEMINI_SPARK` in Google's colours, as the Antigravity harness already does.
+ */
+export function isGeminiRegistryIcon(iconUrl: string | null | undefined): boolean {
+  return iconUrl != null && iconUrl === GEMINI_REGISTRY_ICON_URL;
+}
+
 /** DeepSeek's whale (its logo, as LobeHub's icon set draws it in one colour). */
 const DEEPSEEK_LOGO: ModelMakerLogo = {
   viewBox: "0 0 24 24",
@@ -126,7 +146,22 @@ export interface MakerModel<T extends ModelRouteSource> {
   readonly family: string;
   readonly name: string;
   readonly isLegacy: boolean;
+  readonly isPreview?: boolean;
+  readonly releasedAt?: string;
   readonly routes: ReadonlyArray<ModelRoute<T>>;
+}
+
+/** Multiple-route chooser helper (false when no paired local Vibe route exists). */
+export function hasVibeRoutes<T extends ModelRouteSource>(_model: MakerModel<T>) {
+  return false;
+}
+
+/** Default route for a model picker row. */
+export function modelPickerRowRoute<T extends ModelRouteSource>(
+  model: MakerModel<T>,
+  input: Parameters<typeof defaultModelRoute<T>>[1],
+) {
+  return defaultModelRoute(model, input);
 }
 
 export interface MakerGroup<T extends ModelRouteSource> {
@@ -150,7 +185,7 @@ const MAKERS: ReadonlyArray<ModelMaker & { readonly families: ReadonlyArray<stri
   {
     id: "google",
     label: "Google",
-    families: ["gemini"],
+    families: ["gemini", "gemma"],
     icon: { driver: "acpRegistry", acpAgentId: "gemini" },
     monogram: "G",
   },
@@ -272,6 +307,7 @@ const MAKER_BY_FAMILY = new Map(
 
 /** Families `modelRankingFamily` doesn't know, by a word in the model's id or name. */
 const EXTRA_FAMILIES: ReadonlyArray<readonly [string, RegExp]> = [
+  ["gemma", /(?:^|[^a-z])gemma(?:[^a-z]|$)/],
   ["flint", /(?:^|[^a-z])(?:flint|recursive)(?:[^a-z]|$)/],
   ["inkling", /(?:^|[^a-z])(?:inkling|thinkingmachines|thinking-machines)(?:[^a-z]|$)/],
   // `hy4-flash`, `hy3-preview`, `hunyuan-a13b`; the Hy-MT translation models stay under Other.
@@ -345,25 +381,40 @@ const isHarnessDefault = (source: ModelRouteSource) => {
   return slug === "default" || (slug === "adaptive" && isDevinRoute(source));
 };
 
-/**
- * The model's vendor family (`claude`, `glm`, `flint`, …), or null. Read from
- * the model before the harness, so Kimi Code serving GLM files GLM under Z.ai.
- */
-export function modelVendorFamily(source: ModelRouteSource): string | null {
+type ModelIdentity = Pick<ModelRouteSource, "slug" | "family" | "aliasFor" | "subProvider"> & {
+  readonly name?: string | undefined;
+};
+
+function modelIdentityFamily(source: ModelIdentity): string | null {
   // Devin's Fusion pairs a lead model with a sidekick (`fusion-claude-…-sidekick-swe-2-…`):
   // Devin's own way of running, filed under Cognition, not under the lead's maker.
-  if (/^fusion\b/i.test(source.name.trim()) || /(?:^|[/:])fusion-/i.test(source.slug)) {
+  if (/^fusion\b/i.test((source.name ?? "").trim()) || /(?:^|[/:])fusion-/i.test(source.slug)) {
     return "swe";
   }
   if (source.family) {
     const family = vendorOf(source.family);
     if (!family.startsWith("provider")) return family;
   }
+  if (source.aliasFor) {
+    const target = textFamily(source.aliasFor.split("/").at(-1)!);
+    if (target !== null) return target;
+  }
+  // Hermes uses colon separators. ACP keys can be JSON.
+  const slug = unpackModelId(source.slug).replaceAll(":", "/");
   // The model wins over its publisher namespace (meta-llama/muse-spark is Muse).
-  const fromModel =
-    textFamily(source.slug.split("/").at(-1)!) ??
-    textFamily(`${source.subProvider ?? ""}/${source.slug}`) ??
-    textFamily(source.name);
+  return (
+    textFamily(slug.split("/").at(-1)!) ??
+    textFamily(`${source.subProvider ?? ""}/${slug}`) ??
+    (source.name ? textFamily(source.name) : null)
+  );
+}
+
+/**
+ * The model's vendor family (`claude`, `glm`, `flint`, …), or null. Read from
+ * the model before the harness, so Kimi Code serving GLM files GLM under Z.ai.
+ */
+export function modelVendorFamily(source: ModelRouteSource): string | null {
+  const fromModel = modelIdentityFamily(source);
   if (fromModel !== null) return fromModel;
   // A registry agent's name says whose models it runs ("Kimi (API key)" → Kimi), and a
   // harness default runs its own. Claude Code, OpenCode and Pi run anything.
@@ -377,18 +428,60 @@ export function modelMakerForFamily(family: string | null): ModelMaker {
   return (family === null ? undefined : MAKER_BY_FAMILY.get(family)) ?? OTHER_MAKER;
 }
 
+/** The same mark in the maker picker, chat list, composer and subagent avatars. */
+export function modelMakerMark(maker: ModelMaker) {
+  const { icon, logo } = maker;
+  return {
+    driver: icon?.driver,
+    iconUrl: officialAcpRegistryIconUrlForAgentId(icon?.acpAgentId) ?? undefined,
+    logo,
+    monogram: icon || logo ? undefined : maker.monogram,
+  };
+}
+
+export type ModelIconSource = string | ModelIdentity;
+
+/** Keep family and alias information when the catalog is available. */
+export function modelIconSource(
+  slug: string | null | undefined,
+  provider?: { readonly models: ReadonlyArray<ModelIdentity> } | undefined,
+) {
+  return slug ? (provider?.models.find((model) => model.slug === slug) ?? slug) : undefined;
+}
+
+/** Without a recognized maker, callers keep the account's own icon. */
+export function resolveModelIcon(model: ModelIconSource | null | undefined) {
+  if (!model) return undefined;
+  const source = typeof model === "string" ? { slug: model } : model;
+  const family = source.family && vendorOf(source.family);
+  const maker = modelMakerForFamily(
+    modelIdentityFamily(
+      family && !MAKER_BY_FAMILY.has(family) ? { ...source, family: undefined } : source,
+    ),
+  );
+  return maker.id === OTHER_MAKER_ID ? undefined : modelMakerMark(maker);
+}
+
 /** Every name a search may call the maker by ("Tencent Hunyuan"); empty for Other. */
 export function modelMakerSearchNames(maker: ModelMaker): string {
   return maker.id === OTHER_MAKER_ID ? "" : [maker.label, ...(maker.aliases ?? [])].join(" ");
 }
 
 /** Gateway tags OpenRouter appends to an id (`flint-v1.0:free`). */
-const VARIANT_TAGS = new Set(["free", "beta", "extended", "thinking", "online", "nitro", "floor"]);
+const VARIANT_TAGS = new Set([
+  "free",
+  "beta",
+  "extended",
+  "thinking",
+  "online",
+  "nitro",
+  "floor",
+  "tee",
+]);
 /** Suffixes that pick an effort or a helper of a model the same instance also lists. */
 const EFFORT_SUFFIX = /-(?:none|minimal|low|medium|high|xhigh|max|title|off)$/;
 
-/** The model part of a route-specific slug: no gateway, org, tags or punctuation. */
-function bareModelId(slug: string): string {
+function unpackModelId(slug: string): string {
   let id = slug.trim();
   if (id.startsWith("[")) {
     try {
@@ -398,7 +491,14 @@ function bareModelId(slug: string): string {
       // Not a JSON id; read it as written.
     }
   }
-  id = id.toLowerCase().replace(/\([^)]*\)\s*$/, "");
+  return id;
+}
+
+/** The model part of a route-specific slug: no gateway, org, tags or punctuation. */
+function bareModelId(slug: string): string {
+  const id = unpackModelId(slug)
+    .toLowerCase()
+    .replace(/\([^)]*\)\s*$/, "");
   const last = id.split("/").at(-1)!;
   const tags = last.split(":");
   while (tags.length > 1 && VARIANT_TAGS.has(tags.at(-1)!)) tags.pop();
@@ -422,9 +522,14 @@ function withoutOrgPrefix(id: string, family: string | null): string {
  * as "k3.1-pro") take the version their name gives.
  */
 export function canonicalModelId(source: ModelRouteSource, family: string | null): string {
-  const fromSlug = withoutOrgPrefix(bareModelId(source.slug), family);
+  const fromSlug = withoutOrgPrefix(bareModelId(source.aliasFor ?? source.slug), family);
   if (/\d/.test(fromSlug)) return fromSlug;
   const fromName = withoutOrgPrefix(bareModelId(source.name), family);
+  // A rolling route may include the version only in its human label, e.g.
+  // deepseek-flash → "DeepSeek V4.1 Flash 1214". Require the same product
+  // and tier before using that label to identify the release.
+  const versionedName = pickerReleaseId(fromName);
+  if (versionedName.replace(/-v?\d+(?:-\d+)*(?=-|$)/, "") === fromSlug) return versionedName;
   return /\d/.test(fromName) && !/\s/.test(source.name.trim()) ? fromName : fromSlug;
 }
 
@@ -483,6 +588,8 @@ const sameWords = (left: string, right: string) =>
  * name is dropped and a gateway the slug names wins over a vague one.
  */
 export function modelRouteLabel(source: ModelRouteSource, modelName: string): string {
+  if (source.driver === "acpRegistry" && source.slug === "mistral-5-0-nano")
+    return "Mistral Vibe · Mistral cloud";
   let parts = source.instanceName
     .split(/\s+·\s+/)
     .map((part) => part.trim())
@@ -511,13 +618,16 @@ const GATEWAY_NAMES = new Set(Object.values(GATEWAY_LABELS).map((label) => label
 
 /** A name a person would read: no ids, no route notes in parentheses. */
 function readableName(source: ModelRouteSource): { readonly text: string; readonly score: number } {
-  const full = source.name.trim();
+  const raw = source.name.trim();
+  const full = raw.replace(/\s+preview$/i, "") || raw;
   // Step Code reports ids as names. Keep version dots and the dated release suffix.
   const step = /^step-(\d+(?:\.\d+)?)(?:-(flash|preview))?(?:-(\d{4}))?$/i.exec(full);
   if (step) {
     const [, version, tier, date] = step;
     return {
-      text: ["Step", version, tier && titleCase(tier), date].filter(Boolean).join(" "),
+      text: ["Step", version, tier && tier !== "preview" && titleCase(tier), date]
+        .filter(Boolean)
+        .join(" "),
       score: 0,
     };
   }
@@ -555,7 +665,14 @@ function readableName(source: ModelRouteSource): { readonly text: string; readon
     : bare;
   const idLike = text.includes("/") || text.includes(":") || !/[A-Z\s]/.test(text);
   return {
-    text,
+    text: idLike
+      ? pickerNameFromId(
+          withoutOrgPrefix(bareModelId(source.aliasFor ?? text), modelVendorFamily(source)).replace(
+            /-preview$/,
+            "",
+          ),
+        ) || text
+      : text,
     score: (idLike ? 4 : 0) + (qualified ? 2 : 0) + (bare !== full ? 1 : 0),
   };
 }
@@ -599,7 +716,7 @@ function nameAccountsAsPlans<T extends ModelRouteSource>(routes: Array<ModelRout
 }
 
 /**
- * The catalog by maker, makers in a fixed order with Other last. A maker's models follow its own harness's order (Codex for GPT), then first
+ * The catalog by maker, with Other last. Release and tier precede native catalog order and first
  * appearance; legacy models go last.
  */
 export function groupModelsByMaker<T extends ModelRouteSource>(
@@ -615,7 +732,14 @@ export function groupModelsByMaker<T extends ModelRouteSource>(
   const baseSlug = (source: T) => {
     const slug = source.slug.toLowerCase();
     const base = slug.replace(EFFORT_SUFFIX, "");
-    if (base === slug || slugsByInstance.get(source.instanceId)!.has(base)) return base;
+    if (base === slug) return slug;
+    // An explicitly named product tier is distinct even beside a base model.
+    if (
+      /(?:^|[/:])(?:mistral|qwen)[^/]*-(?:medium|max)$/.test(slug) &&
+      /\s(?:medium|max)$/i.test(source.name)
+    )
+      return slug;
+    if (slugsByInstance.get(source.instanceId)!.has(base)) return base;
     // An effort the model's name never mentions is the route's reasoning setting, not part of
     // the model: Devin lists `claude-opus-5-5-medium` as "Claude Opus 5.5". "Qwen3 Max" keeps
     // its "-max".
@@ -638,7 +762,7 @@ export function groupModelsByMaker<T extends ModelRouteSource>(
     const maker = modelMakerForFamily(family);
     const key = isHarnessDefault(source)
       ? `${maker.id}:${source.instanceId}:default`
-      : `${maker.id}:${canonicalModelId({ ...source, slug: baseSlug(source) }, family)}`;
+      : `${maker.id}:${pickerReleaseId(canonicalModelId({ ...source, slug: baseSlug(source) }, family))}`;
     let draft = drafts.get(key);
     if (draft === undefined) {
       draft = {
@@ -699,25 +823,41 @@ export function groupModelsByMaker<T extends ModelRouteSource>(
         ? `${draft.sources[0]!.instanceName} default`
         : draft.sources[0]!.name
       : bestName(draft.sources);
-    const seenLabels = new Set<string>();
+    const byLabel = new Map<string, { key: string; label: string; sources: T[] }>();
     const routes: Array<ModelRoute<T>> = [];
     for (const [routeKey, routeSources] of draft.routes) {
       const source =
         routeSources.find((candidate) => candidate.slug.toLowerCase() === baseSlug(candidate)) ??
         routeSources[0]!;
-      const label = modelRouteLabel(source, name);
+      const label = modelRouteLabel(source, name) + (/:tee$/i.test(source.slug) ? " · TEE" : "");
       // Aliases of one model in one harness ("opus", "sonnet" → K3.1 Pro) are one route.
       const labelKey = `${source.instanceId}\u0000${label}`;
-      if (seenLabels.has(labelKey)) continue;
-      seenLabels.add(labelKey);
-      routes.push({
-        key: routeKey,
-        source,
-        sources: routeSources,
-        label,
-      });
+      const existing = byLabel.get(labelKey);
+      if (existing) existing.sources.push(...routeSources);
+      else byLabel.set(labelKey, { key: routeKey, sources: [...routeSources], label });
+    }
+    for (const route of byLabel.values()) {
+      // Retain all ids for an existing selection, searches and stars. Use
+      // the preferred runnable id for a new pick.
+      const candidates = route.sources.filter((s) => s.slug.toLowerCase() === baseSlug(s));
+      const choices = candidates.length ? candidates : route.sources;
+      const source =
+        choices.find((s) => s.isConfigured && s.aliasFor) ??
+        choices.find((s) => s.isConfigured) ??
+        choices.find((s) => bareModelId(s.slug) === draft.key.slice(draft.makerId.length + 1)) ??
+        choices[0]!;
+      routes.push({ ...route, source });
     }
     nameAccountsAsPlans(routes);
+    const releasedAt = draft.sources
+      .flatMap((s) => (s.releasedAt ? [s.releasedAt] : []))
+      .sort()
+      .at(-1);
+    const preview = draft.sources.some(
+      (s) =>
+        /\bpreview\b/i.test(s.name) ||
+        /(?:^|[-._])preview(?:[-._]|$)/i.test(s.slug.split("/").at(-1)!),
+    );
     // Best first: the family's harness ranking, then catalog order.
     const preference = PREFERRED_HARNESSES[draft.family] ?? [];
     const rank = (route: ModelRoute<T>) => {
@@ -730,6 +870,8 @@ export function groupModelsByMaker<T extends ModelRouteSource>(
       family: draft.family,
       name,
       isLegacy: draft.sources.every((source) => source.isLegacy === true),
+      ...(releasedAt ? { releasedAt } : {}),
+      ...(preview ? { isPreview: true } : {}),
       // One provider's accounts sit together, its main account (the instance named after the
       // driver) first: "Google Ultra" before an added "Google Pro" whatever order they came in.
       // ACP registry agents share a driver but are different products.
@@ -750,6 +892,9 @@ export function groupModelsByMaker<T extends ModelRouteSource>(
         .map(({ route }) => route),
     };
   });
+  const releaseOf = new Map(
+    models.map((m) => [m.key, pickerRelease(m.name, m.key.split(":").at(-1)!, m.releasedAt)]),
+  );
   const orderOf = new Map([...drafts.values()].map((draft) => [draft.key, draft] as const));
   const makerIds = new Set(models.map((model) => model.makerId));
   return [...MAKERS.map((maker) => maker.id), OTHER_MAKER_ID]
@@ -766,6 +911,11 @@ export function groupModelsByMaker<T extends ModelRouteSource>(
           const lineA = familyRank(makerId, a.family);
           const lineB = familyRank(makerId, b.family);
           if (lineA !== lineB) return lineA - lineB;
+          const byRelease = comparePickerReleases(
+            releaseOf.get(left.key)!,
+            releaseOf.get(right.key)!,
+          );
+          if (byRelease) return byRelease;
           const ownA = Number.isFinite(a.ownOrder);
           const ownB = Number.isFinite(b.ownOrder);
           if (ownA !== ownB) return ownA ? -1 : 1;
@@ -862,7 +1012,7 @@ export function orderMakersByUse<M extends ModelMaker>(
 }
 
 /**
- * Orders each maker's models by how often and recently the user starts chats
+ * Breaks ties within a release and tier by how often and recently the user starts chats
  * with them (same 21-day half-life over 120 days as `orderMakersByUse`).
  * Non-legacy models stay ahead of legacy ones; unused models keep catalog order.
  */
@@ -936,7 +1086,7 @@ export function orderMakerModelsByUse<T extends ModelRouteSource>(
         };
         const family = modelVendorFamily(source);
         const maker = modelMakerForFamily(family);
-        const candidate = `${maker.id}:${canonicalModelId(source, family)}`;
+        const candidate = `${maker.id}:${pickerReleaseId(canonicalModelId(source, family))}`;
         let resolved: string | null = null;
         if (keySet.has(candidate)) resolved = candidate;
         else {
@@ -962,10 +1112,18 @@ export function orderMakerModelsByUse<T extends ModelRouteSource>(
     }
     if (!hasScored) return group;
     const ordered = group.models
-      .map((model, index) => ({ model, index, score: scores.get(model.key) ?? 0 }))
+      .map((model, index) => ({
+        model,
+        index,
+        release: pickerRelease(model.name, model.key.split(":").at(-1)!, model.releasedAt),
+        score: scores.get(model.key) ?? 0,
+      }))
       .sort(
         (left, right) =>
           (left.model.isLegacy === right.model.isLegacy ? 0 : left.model.isLegacy ? 1 : -1) ||
+          familyRank(group.maker.id, left.model.family) -
+            familyRank(group.maker.id, right.model.family) ||
+          comparePickerReleases(left.release, right.release) ||
           right.score - left.score ||
           left.index - right.index,
       )

@@ -64,6 +64,7 @@ import * as Git from "../vcs/GitVcsDriver.ts";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as ServerConfig from "../config.ts";
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
+import { callerAttachmentAccess } from "../mcp/threadAccess.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Launch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -894,9 +895,8 @@ const make = Effect.gen(function* () {
     if (!details.attachments?.length && input.attachmentPaths?.length) {
       // Restore a reservation interrupted before intake, or copy a previous
       // delivery into a retried child's own store so either chat can be deleted.
-      const previous = agent.retryOf
-        ? threadAdmissions.get(agent.retryOf)?.command?.attachments
-        : undefined;
+      const retryAttempt = agent.retryOf ? threadAdmissions.get(agent.retryOf) : undefined;
+      const previous = retryAttempt?.command?.attachments;
       const project =
         !previous?.length && !parent.thread.worktreePath && Option.isSome(projects)
           ? yield* projects.value.getById(parent.thread.projectId)
@@ -914,6 +914,14 @@ const make = Effect.gen(function* () {
           paths: previous?.length ? previous : input.attachmentPaths,
           threadId: admission.threadId,
           workspaceRoot,
+          callerThreadId: parent.thread.id,
+          attachmentAccess: callerAttachmentAccess(
+            threads,
+            parent.thread,
+            retryAttempt?.parentThreadId === admission.parentThreadId
+              ? [retryAttempt.threadId]
+              : [],
+          ),
         })
         .pipe(Effect.mapError((e) => new WorkflowsError({ reason: "start", message: e.message })));
       details = { ...details, attachments: copies.attachments };

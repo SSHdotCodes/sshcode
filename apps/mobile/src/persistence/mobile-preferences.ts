@@ -98,6 +98,11 @@ export interface Preferences {
   /** What the Return key does in the composer on a hardware keyboard. iOS only. */
   readonly composerEnterBehavior?: ComposerEnterBehavior;
   /**
+   * Device-local mirror of the web `composerAutocorrectEnabled` client setting:
+   * fix typos as you type. Unset means on. iOS only.
+   */
+  readonly composerAutocorrectEnabled?: boolean;
+  /**
    * Device-local mirror of the web `followUpBehavior` client setting: whether a
    * message sent during a running turn queues behind it or steers it. Versioned
    * because the default moved from queue to steer: the old `followUpBehavior`
@@ -224,6 +229,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
     collapsedProjectGroups?: readonly string[];
     composerEnterBehavior?: ComposerEnterBehavior;
+    composerAutocorrectEnabled?: boolean;
     followUpBehaviorV2?: FollowUpBehavior;
     statusAccessoryItems?: ReadonlyArray<StatusAccessoryItem>;
     statusAccessoryRings?: LimitRingChoices;
@@ -350,6 +356,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (parsed.composerEnterBehavior === "send" || parsed.composerEnterBehavior === "newline") {
     preferences.composerEnterBehavior = parsed.composerEnterBehavior;
+  }
+  if (typeof parsed.composerAutocorrectEnabled === "boolean") {
+    preferences.composerAutocorrectEnabled = parsed.composerAutocorrectEnabled;
   }
   if (parsed.followUpBehaviorV2 === "queue" || parsed.followUpBehaviorV2 === "steer") {
     preferences.followUpBehaviorV2 = parsed.followUpBehaviorV2;

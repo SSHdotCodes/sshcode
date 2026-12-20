@@ -436,6 +436,14 @@ export const make = Effect.gen(function* () {
     if (subject === DESKTOP_BOOTSTRAP_SUBJECT) {
       return yield* new ReservedDesktopBootstrapSubjectError({});
     }
+    if (input?.proofKeyThumbprint !== undefined && input.proofKeyThumbprint.trim().length === 0) {
+      return yield* new PairingCredentialIssueError({
+        pairingLinkId: "",
+        subject,
+        cause: new Error("Proof key thumbprint must not be empty."),
+      });
+    }
+    // A relay mint (`cloud-connect`) is refused under require.
     if (E2eRequire.refusesSubject(policy(), subject)) {
       return yield* new PairingCredentialIssueError({
         pairingLinkId: "",
@@ -673,6 +681,17 @@ export const make = Effect.gen(function* () {
         ) {
           return yield* new UnknownBootstrapCredentialError({});
         }
+        if (DateTime.isGreaterThanOrEqualTo(now, consumed.value.expiresAt)) {
+          return yield* new ExpiredBootstrapCredentialError({});
+        }
+        if (
+          consumed.value.subject === "cloud-connect" &&
+          (consumed.value.proofKeyThumbprint === null ||
+            consumed.value.proofKeyThumbprint.trim().length === 0 ||
+            consumed.value.proofKeyThumbprint !== input?.proofKeyThumbprint)
+        ) {
+          return yield* new BootstrapCredentialProofKeyMismatchError({});
+        }
         return {
           method: consumed.value.method,
           scopes: consumed.value.scopes,
@@ -705,8 +724,13 @@ export const make = Effect.gen(function* () {
       }
 
       if (
-        matching.value.proofKeyThumbprint !== null &&
-        matching.value.proofKeyThumbprint !== input?.proofKeyThumbprint
+        (matching.value.subject === "cloud-connect" &&
+          (matching.value.proofKeyThumbprint === null ||
+            matching.value.proofKeyThumbprint.trim().length === 0 ||
+            matching.value.proofKeyThumbprint !== input?.proofKeyThumbprint)) ||
+        (matching.value.proofKeyThumbprint !== null &&
+          (matching.value.proofKeyThumbprint.trim().length === 0 ||
+            matching.value.proofKeyThumbprint !== input?.proofKeyThumbprint))
       ) {
         return yield* new BootstrapCredentialProofKeyMismatchError({});
       }

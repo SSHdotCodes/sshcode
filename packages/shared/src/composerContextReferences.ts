@@ -161,6 +161,36 @@ export function replaceComposerContextReferences(
   return result + text.slice(cursor);
 }
 
+/**
+ * Removes every inline context reference in `removedIds` along with one neighbouring
+ * space each so prose doesn't join and removing the last chip leaves an empty string.
+ */
+export function removeComposerContextReferences(
+  text: string,
+  removedIds: ReadonlySet<string>,
+): { readonly text: string; readonly cursor: number } {
+  if (removedIds.size === 0) return { text, cursor: text.length };
+  const occurrences = collectComposerContextReferences(text).filter((occurrence) =>
+    removedIds.has(occurrence.contextId),
+  );
+  if (occurrences.length === 0) return { text, cursor: text.length };
+  let result = text;
+  let cursor = text.length;
+  for (let index = occurrences.length - 1; index >= 0; index -= 1) {
+    const occurrence = occurrences[index]!;
+    let { start, end } = occurrence;
+    if (result[end] === " ") end += 1;
+    else if (result[start - 1] === " ") start -= 1;
+    result = `${result.slice(0, start)}${result.slice(end)}`;
+    cursor = start;
+  }
+  if (cursor >= result.length) {
+    result = result.trimEnd();
+    cursor = result.length;
+  }
+  return { text: result, cursor };
+}
+
 /** A context link, complete or cut off by a title's truncation ("[Label](t3-context://v1/thr…"). */
 const CONTEXT_LINK_PREFIX = /!?\[([^\]\n]*)\]\(t3-context:[^)\s]*(?:\)|\.{3}|…|$)/gu;
 

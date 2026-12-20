@@ -3,8 +3,13 @@ import type {
   OrchestrationV2LiveProgress,
   OrchestrationV2ProviderTurnGeneration,
 } from "@t3tools/contracts";
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import {
+  connectionRecovery,
+  type ConnectionRecoveryKind,
+  type EnvironmentConnectionPhase,
+} from "@t3tools/client-runtime/connection";
 import type { PendingBackgroundWorkItem } from "@t3tools/client-runtime/state/thread-execution";
+import { turnWait, type TurnWait } from "@t3tools/shared/chatControls";
 
 /**
  * What the floating pill says. Connection, syncing, and working share one
@@ -18,13 +23,20 @@ export type FloatingWorkingStatus =
       /** The running turn's output speed, once a reply was timed. */
       readonly generation?: OrchestrationV2ProviderTurnGeneration;
       /**
-       * Token use High: a bar along the pill's bottom edge and time left in place of the rate;
-       * a tap opens the full progress card.
+       * A tap opens the recorded work. High token use also supplies a
+       * progress bar and a time estimate.
        */
       readonly progress?: {
-        readonly value: OrchestrationV2LiveProgress;
+        readonly value: OrchestrationV2LiveProgress | undefined;
         readonly onPress: () => void;
       };
+    }
+  // The running turn only waits (a sleep, or other chats): calm, with the wait's own clock.
+  | {
+      readonly kind: "waiting";
+      readonly wait: TurnWait;
+      /** Opens the Agents sheet when it waits on subagents. */
+      readonly onPress?: () => void;
     }
   | { readonly kind: "syncing"; readonly label: string; readonly showSpinner: boolean }
   | { readonly kind: "compacting" }
@@ -60,10 +72,23 @@ export type FloatingWorkingStatus =
   | { readonly kind: "preparing"; readonly label: string }
   | {
       readonly kind: "connection";
-      readonly tone: "reconnecting" | "unavailable";
+      readonly tone: ConnectionRecoveryKind;
       readonly label: string;
       readonly onPress: () => void;
     };
+
+/**
+ * The pill for a running turn that only waits, or null while it works. Waiting on subagents,
+ * a tap opens the Agents sheet that lists them.
+ */
+export function turnWaitFloatingStatus(
+  shell: Parameters<typeof turnWait>[0],
+  openAgentsSheet: () => void,
+): FloatingWorkingStatus | null {
+  const wait = turnWait(shell);
+  if (wait === null) return null;
+  return { kind: "waiting", wait, ...(wait.subagents > 0 ? { onPress: openAgentsSheet } : {}) };
+}
 
 /**
  * Whether the Agents sheet has a row for at least one roster entry: it lists
@@ -78,7 +103,9 @@ export function backgroundWorkHasAgentsSheetRows(
 
 /**
  * The pill's connection variant, or null once the environment is connected and
- * the pill is free to report sync and working state instead.
+ * the pill is free to report sync and working state instead. It carries the same
+ * cause the web composer shows; a raw failure is too long for one line and stays
+ * in Connections.
  */
 export function connectionFloatingStatus(input: {
   readonly connectionError: string | null;
@@ -86,39 +113,16 @@ export function connectionFloatingStatus(input: {
   readonly environmentLabel: string | null;
   readonly onReconnect: () => void;
 }): FloatingWorkingStatus | null {
-  const environmentLabel = input.environmentLabel ?? "Environment";
-  const unavailable = (label: string): FloatingWorkingStatus => ({
-    kind: "connection",
-    tone: "unavailable",
-    label,
-    onPress: input.onReconnect,
-  });
-
-  switch (input.connectionState) {
-    case "connecting":
-    case "reconnecting":
-      return {
+  const recovery = connectionRecovery(
+    { phase: input.connectionState, error: input.connectionError },
+    input.environmentLabel ?? "Environment",
+  );
+  return recovery === null
+    ? null
+    : {
         kind: "connection",
-        tone: "reconnecting",
-        label:
-          input.connectionError === null
-            ? `Reconnecting to ${environmentLabel}…`
-            : `Failed to connect. Retrying ${environmentLabel}…`,
+        tone: recovery.kind,
+        label: recovery.title,
         onPress: input.onReconnect,
       };
-    case "offline":
-      return unavailable("You are offline");
-    case "unsupported":
-      return unavailable("Client not supported");
-    case "error":
-      return unavailable(
-        input.connectionError
-          ? `Failed to connect to ${environmentLabel}: ${input.connectionError}`
-          : `Failed to connect to ${environmentLabel}`,
-      );
-    case "available":
-      return unavailable(`${environmentLabel} is not connected`);
-    case "connected":
-      return null;
-  }
 }

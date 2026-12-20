@@ -175,12 +175,17 @@ export function buildSessionBoxListItems(input: {
   };
 }): HomeListItem[] {
   const titles: string[] = [];
-  for (const item of input.items)
-    if (item.type === "v2-thread") titles.push(item.item.thread.title);
+  const missingFaceThreads: EnvironmentThreadShell[] = [];
+  for (const item of input.items) {
+    if (item.type !== "v2-thread") continue;
+    titles.push(item.item.thread.title);
+    if (item.face === undefined) missingFaceThreads.push(item.item.thread);
+  }
   const siblingShare = sessionBoxSiblingShare(titles);
-  const faces = sessionBoxFacesFor(
-    input.items.flatMap((item) => (item.type === "v2-thread" ? [item.item.thread] : [])),
-  );
+  // Reuse faces already computed against the full chat set by threadListV2; only
+  // fall back when a caller built v2-thread items without stamping faces.
+  const fallbackFaces =
+    missingFaceThreads.length > 0 ? sessionBoxFacesFor(missingFaceThreads) : undefined;
   const { search } = input;
   const entryFor = (
     item: Extract<ThreadListV2ListItem, { type: "v2-thread" }>,
@@ -196,7 +201,7 @@ export function buildSessionBoxListItems(input: {
         presentSessionBoxCached(item.item.thread, {
           now: input.now,
           siblingShare,
-          face: faces.get(item.item.thread.id),
+          face: item.face ?? fallbackFaces?.get(item.item.thread.id),
           compact: true,
           unseen: threadHasUnseenCompletion(item.item.thread),
         }),

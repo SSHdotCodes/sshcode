@@ -311,6 +311,10 @@
       "types": "./src/state/runtime.ts",
       "default": "./src/state/runtime.ts"
     },
+    "./state/usage-contributors": {
+      "types": "./src/state/usageContributors.ts",
+      "default": "./src/state/usageContributors.ts"
+    },
     "./state/usage": {
       "types": "./src/state/usage.ts",
       "default": "./src/state/usage.ts"
@@ -395,6 +399,10 @@
       "types": "./src/state/subagentDisplay.ts",
       "default": "./src/state/subagentDisplay.ts"
     },
+    "./state/subagent-takeover": {
+      "types": "./src/state/subagentTakeover.ts",
+      "default": "./src/state/subagentTakeover.ts"
+    },
     "./state/subagentRuntime": {
       "types": "./src/state/subagentRuntime.ts",
       "default": "./src/state/subagentRuntime.ts"
@@ -438,6 +446,10 @@
     "./state/thread-settled": {
       "types": "./src/state/threadSettled.ts",
       "default": "./src/state/threadSettled.ts"
+    },
+    "./state/harness-comparison": {
+      "types": "./src/state/harnessComparison.ts",
+      "default": "./src/state/harnessComparison.ts"
     },
     "./state/thread-row-preview": {
       "types": "./src/state/threadRowPreview.ts",
@@ -622,6 +634,10 @@
     "./model-favorites": {
       "types": "./src/modelFavorites.ts",
       "default": "./src/modelFavorites.ts"
+    },
+    "./model-compaction": {
+      "types": "./src/modelCompaction.ts",
+      "default": "./src/modelCompaction.ts"
     },
     "./model-picker-catalog": {
       "types": "./src/modelPickerCatalog.ts",

@@ -659,6 +659,10 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           (yield* pull).map((stored) => stored.sequence),
           [history[2]!.sequence],
         );
+        // Closing a bounded viewer must leave the worker subscribed to this thread.
+        yield* sink
+          .stream({ threadId: thread.id, afterSequence: history[0]!.sequence, bounded: true })
+          .pipe(Stream.runHead);
         // The worker is occupied with the previous batch while the thread
         // publishes output. Its live queue must receive just run updates.
         yield* sink.write({
@@ -673,12 +677,18 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         const live = yield* sink.write({
           events: [
             runEvent("event:filtered-worker:live:1", { ...run, status: "interrupted" }),
+            runEvent("event:filtered-worker:other-live", {
+              ...run,
+              id: RunId.make("run:filtered-worker-other"),
+              threadId: other.id,
+              status: "interrupted",
+            }),
             runEvent("event:filtered-worker:live:2", { ...run, status: "failed" }),
           ],
         });
         assert.deepEqual(
           (yield* pull).map((stored) => stored.sequence),
-          live.map((stored) => stored.sequence),
+          [live[0]!.sequence, live[2]!.sequence],
         );
       }),
     ),

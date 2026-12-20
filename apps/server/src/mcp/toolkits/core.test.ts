@@ -6,6 +6,7 @@ import * as MonitorService from "../../monitors/MonitorService.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
 import {
@@ -650,7 +651,10 @@ it.effect(
             arguments: { threadId: "queue-thread", queuedRunId: "queued-run", ...args },
           })
           .pipe(
-            Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope(access)),
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              access === "auto" ? scope : clientScope(access),
+            ),
             Effect.provideService(McpSchema.McpServerClient, client),
           );
       expect(declaredFailure(yield* call({ action: "edit" }))).toMatchObject({
@@ -677,18 +681,41 @@ it.effect(
           Layer.provide(NodeCrypto.layer),
           Layer.provide(
             Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadRecords: () =>
+                Effect.succeed({
+                  runs: [
+                    {
+                      id: "queued-run",
+                      status: "queued",
+                      userMessageId: "message:mcp:local:thread-send:one",
+                      requestedAt: DateTime.makeUnsafe(1),
+                    },
+                  ],
+                  messages: [
+                    {
+                      id: "message:mcp:local:thread-send:one",
+                      text: "fixture",
+                      createdBy: "agent",
+                      creationSource: "mcp",
+                      senderThreadId: threadId,
+                    },
+                  ],
+                } as never),
               getThreadShell: (id) =>
                 Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "auto" })),
               getProjectThreadRecords: () =>
                 Effect.succeed({
                   thread: {
-                    id: ThreadId.make("queue-thread"),
+                    ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("queue-thread"), {
+                      runtimeMode: "auto",
+                    }),
                     projectId: "project",
                     runtimeMode: "auto",
                     interactionMode: "default",
                     deletedAt: null,
                   },
                 } as never),
+              withIntakeReceipt: (_command, run) => run(false, Effect.succeed(false)),
               dispatch: (command) =>
                 Effect.sync(() => {
                   commands.push(command);

@@ -88,6 +88,24 @@ type ServerNotificationHandler = (
   payload: unknown,
 ) => Effect.Effect<void, CodexError.CodexAppServerError>;
 
+// model/list can expose context ahead of the generated protocol. Keep only
+// these optional fields, then validate tokens in the provider adapter.
+const ReportedModels = CodexSchema.V2ModelListResponse.pipe(
+  Schema.fieldsAssign({
+    data: Schema.Array(
+      CodexSchema.V2ModelListResponse__Model.pipe(
+        Schema.fieldsAssign({
+          contextWindow: Schema.optionalKey(Schema.Json),
+          contextWindowTokens: Schema.optionalKey(Schema.Json),
+          context_window: Schema.optionalKey(Schema.Json),
+          contextLength: Schema.optionalKey(Schema.Json),
+          maxContextWindow: Schema.optionalKey(Schema.Json),
+        }),
+      ),
+    ),
+  }),
+);
+
 const V2TurnStartParamsWithCollaborationMode = CodexSchema.V2TurnStartParams.pipe(
   Schema.fieldsAssign({
     collaborationMode: Schema.optionalKey(CodexSchema.ClientRequest__CollaborationMode),
@@ -142,7 +160,8 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
         CodexRpc.ClientRequestResponsesByMethod[M],
         CodexRpc.ClientRequestResponsesByMethod[M]
       >
-    | undefined => CodexRpc.CLIENT_REQUEST_RESPONSES[method] as never;
+    | undefined =>
+    (method === "model/list" ? ReportedModels : CodexRpc.CLIENT_REQUEST_RESPONSES[method]) as never;
 
   const getClientNotificationParamSchema = <M extends CodexRpc.ClientNotificationMethod>(
     method: M,

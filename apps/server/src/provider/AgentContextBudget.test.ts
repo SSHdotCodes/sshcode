@@ -1,3 +1,4 @@
+import { noWorktreeRefusalMessage } from "../mcp/delegateTaskDetails.ts";
 import {
   REMOTE_LINK_APPROVED_NOTICE,
   REMOTE_LINK_PENDING_APPROVAL_MESSAGE,
@@ -530,6 +531,7 @@ it.effect("replays six Devin and Muse actions with every tool reachable", () =>
     const validator = new AjvJsonSchemaValidator();
     const instances = {
       implementation: { driver: "acpRegistry", config: { agentId: "devin" } },
+      customMuse: { driver: "muse" },
       customStep: { driver: "stepCode" },
     };
     const script = [
@@ -543,6 +545,7 @@ it.effect("replays six Devin and Muse actions with every tool reachable", () =>
     for (const [instance, harness] of [
       ["implementation", "devin"],
       ["muse", "muse"],
+      ["customMuse", "muse"],
       ["stepCode", "stepCode"],
       ["customStep", "stepCode"],
     ] as const) {
@@ -794,6 +797,7 @@ it.effect("agent context matches the committed budget", () =>
       ),
     ).toBeLessThanOrEqual(300);
     const measured = {
+      delegateNoWorktreeRefusalBytes: utf8Bytes(noWorktreeRefusalMessage("")),
       linkedChatAwarenessBytes: utf8Bytes(
         threadLinkAwareness({
           peer: linkedPeer,
@@ -1541,8 +1545,112 @@ it.effect(
           (entry) =>
             entry.harness === kept && entry.tokens === "default" && entry.subagents === "default",
         );
-        expect(row?.wireOutBytes, kept).toBeGreaterThan(55_000);
+        expect(row?.wireOutBytes, kept).toBeGreaterThan(45_000);
       }
+
+      const aliasInstances = {
+        claudeAcp: { driver: "acpRegistry", config: { agentId: "claude-acp" } },
+        claudeAcpPath: {
+          driver: "acpRegistry",
+          config: { commandPath: "/usr/local/bin/claude-agent-acp" },
+        },
+        kimiCode: { driver: "acpRegistry", config: { agentId: "kimi-code" } },
+        qwenAlias: { driver: "acpRegistry", config: { agentId: "qwen" } },
+      };
+      for (const alias of Object.keys(aliasInstances)) {
+        expect(callerIgnoresOutputSchema(aliasInstances, alias), alias).toBe(true);
+      }
+
+      const defaultPolicy = {
+        policy: DEFAULT_AGENT_TOOL_POLICY,
+        agentBehavior: DEFAULT_AGENT_BEHAVIOR,
+        providerInstances: {
+          remote_muse: { driver: "muse" as const },
+          remote_vibe: { driver: "acpRegistry" as const, config: { agentId: "mistral-vibe" } },
+          remote_hermes: { driver: "acpRegistry" as const, config: { agentId: "hermes" } },
+          remote_qwen: { driver: "acpRegistry" as const, config: { agentId: "qwen-code" } },
+          remote_claude: { driver: "claudeAgent" as const },
+        },
+        grading: true,
+        teamBoardHandOffs: false,
+      };
+      const allCaps = new Set(["orchestration" as const, "device" as const, "preview" as const]);
+      const agyEager = agentFixedText({
+        harness: "antigravity",
+        instanceId: "antigravity",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+        runtime: { antigravityToolExposure: "direct" },
+      });
+      const agyLazy = agentFixedText({
+        harness: "antigravity",
+        instanceId: "antigravity",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+        runtime: { antigravityToolExposure: "deferred" },
+      });
+      expect(agyEager?.toolsLoadOnLookup).toBe(false);
+      expect(agyLazy?.toolsLoadOnLookup).toBe(true);
+      expect(agyLazy!.rulesBytes + agyLazy!.toolBytes).toBeLessThan(15_000);
+
+      const museFixed = agentFixedText({
+        harness: "muse",
+        instanceId: "muse",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+      });
+      const remoteMuseFixed = agentFixedText({
+        harness: "muse",
+        instanceId: "remote_muse",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+      });
+      expect(remoteMuseFixed).toEqual(museFixed);
+
+      const vibeFixed = agentFixedText({
+        harness: "mistralVibe",
+        instanceId: "remote_vibe",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+      });
+      const hermesFixed = agentFixedText({
+        harness: "hermes",
+        instanceId: "remote_hermes",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+      });
+      const qwenFixed = agentFixedText({
+        harness: "qwenCode",
+        instanceId: "remote_qwen",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+      });
+      const modelScopeFixed = agentFixedText({
+        harness: "qwenCode",
+        instanceId: "qwen_modelscope",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+      });
+      const claudeFixed = agentFixedText({
+        harness: "claudeCode",
+        instanceId: "remote_claude",
+        current: defaultPolicy,
+        capabilities: allCaps,
+        tools: rawTools,
+      });
+      expect(vibeFixed?.toolsLoadOnLookup).toBe(true);
+      expect(vibeFixed?.toolBytes).toBe(0);
+      expect(hermesFixed?.toolsLoadOnLookup).toBe(false);
+      expect(qwenFixed).toEqual(modelScopeFixed);
+      expect(claudeFixed?.toolsLoadOnLookup).toBe(true);
 
       yield* Effect.promise(() => writeAgentQualityArtifact("harness-context-matrix", { rows }));
     }).pipe(

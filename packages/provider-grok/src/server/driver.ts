@@ -22,7 +22,11 @@ import {
   enrichGrokSnapshot,
 } from "./status.ts";
 import { grokUsageReader } from "./usage.ts";
-import { readGrokAccount } from "./usageLimits.ts";
+import {
+  type GrokIdentityCache,
+  readGrokEmail,
+  readGrokUsageLimits,
+} from "./usageLimits.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import { type ProviderDriver, type ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
@@ -217,8 +221,16 @@ export const GrokDriver: ProviderDriver<
         ),
       );
       const textGeneration = yield* makeGrokTextGeneration(effectiveConfig, processEnv);
-      const readAccount = readGrokAccount(effectiveConfig, processEnv).pipe(
+      const identityCache: GrokIdentityCache = {};
+      const readUsageLimits = readGrokUsageLimits(effectiveConfig, processEnv).pipe(
         Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      const readEmail = readGrokEmail(effectiveConfig, processEnv, {
+        cache: identityCache,
+      }).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -227,29 +239,36 @@ export const GrokDriver: ProviderDriver<
         grokSettings: effectiveConfig,
         environment: processEnv,
         cwd: path.join(host.paths.stateDir, "x-search"),
-        usageLimits: readAccount.pipe(Effect.map((account) => account.usageLimits)),
+        usageLimits: readUsageLimits,
         homeDirectory:
           processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory),
       });
 
+      let canReadUsageLimits = false;
       const checkProvider = checkGrokProviderStatus(effectiveConfig, processEnv, cwd).pipe(
-        Effect.flatMap((snapshot) =>
-          effectiveConfig.enabled && snapshot.installed && snapshot.auth.status === "authenticated"
-            ? readAccount.pipe(
-                Effect.map(({ email, usageLimits }) => ({
+        Effect.flatMap((snapshot) => {
+          canReadUsageLimits =
+            effectiveConfig.enabled && snapshot.installed && snapshot.auth.status === "authenticated";
+          return canReadUsageLimits
+            ? readEmail.pipe(
+                Effect.map((email) => ({
                   ...snapshot,
                   auth: email ? { ...snapshot.auth, email } : snapshot.auth,
-                  usageLimits,
                 })),
               )
-            : Effect.succeed(snapshot),
-        ),
+            : Effect.succeed(snapshot);
+        }),
         Effect.map(stampSnapshot),
         Effect.provideService(HttpClient.HttpClient, httpClient),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.provideService(Crypto.Crypto, crypto),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      const checkUsageLimits = Effect.suspend(() =>
+        effectiveConfig.enabled && canReadUsageLimits
+          ? readUsageLimits
+          : Effect.succeed(undefined),
       );
 
       const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
@@ -263,6 +282,7 @@ export const GrokDriver: ProviderDriver<
         // A healthy check launches four processes. Settings, login changes and manual refresh still probe.
         refreshOnInterval: (current) => current.status !== "ready",
         checkProvider,
+        checkUsageLimits,
         signInFiles: [path.join(processEnv.GROK_HOME, "auth.json")],
         enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
           resolveMaintenance().pipe(
@@ -340,6 +360,10 @@ export const GrokDriver: ProviderDriver<
         accentColor,
         enabled,
         snapshot,
+        // Forced refreshes (model picker, a sign-in failure) must ask who is signed in again.
+        invalidateCaches: Effect.sync(() => {
+          delete identityCache.current;
+        }),
         snapshotForCwd,
         orchestrationAdapter,
         auth,

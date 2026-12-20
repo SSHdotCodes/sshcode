@@ -59,6 +59,7 @@ const ManifestModelProfile = Schema.Struct({
 const ManifestProviderModel = Schema.Struct({
   slug: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
+  releasedAt: Schema.optional(TrimmedNonEmptyString),
   shortName: Schema.optional(TrimmedNonEmptyString),
   subProvider: Schema.optional(TrimmedNonEmptyString),
   aliases: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -157,6 +158,7 @@ export function resolveProviderCatalog(
     models.push({
       slug: entry.slug,
       name: entry.name,
+      ...(entry.releasedAt ? { releasedAt: entry.releasedAt } : {}),
       ...(entry.shortName ? { shortName: entry.shortName } : {}),
       ...(entry.subProvider ? { subProvider: entry.subProvider } : {}),
       ...(entry.aliases ? { aliases: entry.aliases } : {}),

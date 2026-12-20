@@ -3,6 +3,20 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { Platform } from "react-native";
 
+import {
+  AGENT_SENSITIVE_ACTION_CATEGORY_ID,
+  SENSITIVE_NOTIFICATION_ACTION_OPTIONS,
+  createSensitiveNotificationAction,
+  registerSensitiveNotificationCategories,
+} from "./notificationCategories";
+
+export {
+  AGENT_SENSITIVE_ACTION_CATEGORY_ID,
+  SENSITIVE_NOTIFICATION_ACTION_OPTIONS,
+  createSensitiveNotificationAction,
+  registerSensitiveNotificationCategories,
+};
+
 export type NotificationPermissionResult =
   | { readonly type: "unsupported" }
   | { readonly type: "granted" }
@@ -47,6 +61,8 @@ export const requestAgentNotificationPermission: Effect.Effect<
         }),
       catch: (cause) => new NotificationPermissionRequestError({ cause }),
     });
+  } else {
+    yield* Effect.promise(() => registerSensitiveNotificationCategories(Platform.OS));
   }
 
   const existing = yield* Effect.tryPromise({

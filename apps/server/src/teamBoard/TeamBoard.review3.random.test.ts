@@ -507,6 +507,7 @@ it.effect.each([771122, 882233, 993344])(
                   activeProviderThreadId: null,
                   lineage: {
                     parentThreadId: child ? leadId : null,
+                    ...(child ? { teamBoard: true } : {}),
                     relationshipToParent: child ? "subagent" : null,
                     rootThreadId: leadId,
                   },

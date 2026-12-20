@@ -13,6 +13,7 @@ export const AutoModelDraftSchema = Schema.Struct({
     Schema.Struct({
       ...difficulty,
       label: Schema.String,
+      reason: Schema.optionalKey(Schema.String),
       selection: Schema.Struct({
         instanceId: Schema.String,
         model: Schema.String,
@@ -21,6 +22,7 @@ export const AutoModelDraftSchema = Schema.Struct({
     }),
   ),
   shown: Schema.Boolean,
+  manualPick: Schema.optionalKey(Schema.Boolean),
   accepted: Schema.Boolean,
   dismissed: Schema.Boolean,
   sent: Schema.Boolean,

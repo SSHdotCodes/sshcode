@@ -12,6 +12,8 @@ export interface ThreadCacheWrite {
   readonly key: string;
   readonly snapshot: string;
   readonly preview: unknown;
+  /** A yielding save may be superseded while waiting for a lock or the database. */
+  readonly isCurrent?: () => boolean;
 }
 
 export interface ThreadCacheBackend {
@@ -80,7 +82,10 @@ export function makeThreadCacheRetention(options: {
     let total = Object.values(entries).reduce((sum, entry) => sum + entry.bytes, 0);
     const candidates = Object.keys(entries).sort((a, b) => entries[a]!.usedAt - entries[b]!.usedAt);
     const removed: string[] = [];
-    const commit = () => backend.commit(environmentId, { ...index, entries }, removed, write);
+    const commit = () =>
+      write?.isCurrent?.() === false
+        ? Promise.resolve()
+        : backend.commit(environmentId, { ...index, entries }, removed, write);
     const protectedKeys = options.protectedKeys ? options.protectedKeys() : new Set<string>();
     if (!locks || !evictionAvailable || protectedKeys === null) return commit();
     const prune = async (position: number): Promise<void> => {
@@ -110,6 +115,7 @@ export function makeThreadCacheRetention(options: {
     serialize(environmentId, async () => {
       const previous = await backend.readIndex(environmentId);
       const clock = Math.max(now(), previous.clock + 1);
+      if (write.isCurrent?.() === false) return;
       const bytes =
         byteSize(write.snapshot) +
         byteSize(JSON.stringify(write.preview)) +

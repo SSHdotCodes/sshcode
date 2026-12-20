@@ -106,6 +106,9 @@ public class T3ComposerEditorModule: Module {
       Prop("maxInputChars") { (view: T3ComposerEditorView, maxInputChars: Int) in
         view.setMaxInputChars(maxInputChars)
       }
+      Prop("autocorrectMarksJson") { (view: T3ComposerEditorView, json: String) in
+        view.setAutocorrectMarksJson(json)
+      }
 
       Events(
         "onComposerChange",
@@ -132,6 +135,48 @@ public class T3ComposerEditorModule: Module {
       AsyncFunction("setSelection") { (view: T3ComposerEditorView, start: Int, end: Int) in
         view.setSelection(start: start, end: end)
       }
+      AsyncFunction("applyAutocorrect") { (view: T3ComposerEditorView, edit: [String: Any]) -> Bool in
+        guard let edit = ComposerAutocorrectEdit(edit) else {
+          return false
+        }
+        return view.applyAutocorrect(
+          start: edit.start,
+          end: edit.end,
+          original: edit.original,
+          replacement: edit.replacement,
+          backspaceUndoes: edit.backspaceUndoes
+        )
+      }
     }
+  }
+}
+
+/// One fix from JS. A number in an untyped dictionary arrives as a Double, which `as? Int`
+/// turns away.
+struct ComposerAutocorrectEdit {
+  let start: Int
+  let end: Int
+  let original: String
+  let replacement: String
+  let backspaceUndoes: Bool
+
+  init?(_ edit: [String: Any]) {
+    guard let start = Self.offset(edit["start"]),
+          let end = Self.offset(edit["end"]),
+          let original = edit["original"] as? String,
+          let replacement = edit["replacement"] as? String else {
+      return nil
+    }
+    self.start = start
+    self.end = end
+    self.original = original
+    self.replacement = replacement
+    backspaceUndoes = edit["backspaceUndoes"] as? Bool ?? false
+  }
+
+  /// A whole-number offset, whether it arrives as a Double (expo's untyped values) or an Int.
+  private static func offset(_ value: Any?) -> Int? {
+    if let double = value as? Double { return Int(exactly: double) }
+    return value as? Int
   }
 }

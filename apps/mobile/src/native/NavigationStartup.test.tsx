@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, useLayoutEffect } from "react";
+import { act, useEffect, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -15,6 +15,7 @@ vi.mock("./native-glass", () => ({
 vi.mock("../state/shell", () => ({ shellCachesReadAtom: {} }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => true }));
 
+import { markLaunchHomeRoutePainted } from "../features/home/home-launch-splash";
 import { NavigationStartup } from "./NavigationStartup";
 
 beforeEach(() => {
@@ -25,6 +26,27 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals());
 
+// Launch facts are one-way for the process, so this runs before any test paints the route.
+it("keeps the splash until the landed route commits, even once navigation is ready", () => {
+  mocks.supportsGlass = false;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    act(() =>
+      root.render(
+        <NavigationStartup appearanceReady navigationReady>
+          <p>Chats</p>
+        </NavigationStartup>,
+      ),
+    );
+    expect(mocks.hideSplash).not.toHaveBeenCalled();
+    act(() => markLaunchHomeRoutePainted());
+    expect(mocks.hideSplash).toHaveBeenCalledTimes(1);
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
 it("finishes applying the saved appearance before it mounts navigation under the splash", () => {
   const events: string[] = [];
   mocks.hideSplash.mockImplementation(() => events.push("splash hidden"));
@@ -34,6 +56,7 @@ it("finishes applying the saved appearance before it mounts navigation under the
     useLayoutEffect(() => {
       events.push("native navigation mounted");
     }, []);
+    useEffect(markLaunchHomeRoutePainted, []);
     return <input defaultValue="draft" />;
   }
   function App({ ready }: { ready: boolean }) {

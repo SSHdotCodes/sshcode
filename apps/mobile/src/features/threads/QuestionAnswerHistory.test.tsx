@@ -10,6 +10,8 @@ vi.mock("react-native", () => ({
 }));
 vi.mock("expo-image", () => ({ Image: "img" }));
 vi.mock("../../components/AppText", () => ({ AppText: "span" }));
+// The picture viewer pulls in native modules; its thumbnails are not under test here.
+vi.mock("./QuestionImageTiles", () => ({ PickedImageThumbnails: () => null }));
 vi.mock("../../state/assets", () => ({
   useAssetUrl: () => null,
   useAssetUrlState: () => ({ _tag: "Loading" }),

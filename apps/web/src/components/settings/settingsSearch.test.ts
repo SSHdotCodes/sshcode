@@ -10,6 +10,8 @@ import {
   resolveMovedSettingsPath,
   searchableSetting,
   searchSettings,
+  searchSettingsAndSections,
+  searchSettingsSections,
   SETTINGS_NAV_GROUPS,
   SETTINGS_SEARCH_ITEMS,
   SETTINGS_SECTION_LABELS,
@@ -504,5 +506,55 @@ describe("settings regroup", () => {
     expect(resolveMovedSettingsPath("/settings/chats", "time-format")).toBeNull();
     expect(resolveMovedSettingsPath("/settings/projects", "project-defaults")).toBeNull();
     expect(resolveMovedSettingsPath("/settings/general", "")).toBeNull();
+  });
+});
+describe("page results", () => {
+  const allPaths = SETTINGS_NAV_GROUPS.flatMap((group) => group.paths);
+
+  it("offers a page by its label or the words people use for it", () => {
+    expect(searchSettingsSections("appearance", allPaths)).toEqual(["/settings/appearance"]);
+    expect(searchSettingsSections("dark mode", allPaths)).toEqual(["/settings/appearance"]);
+    expect(searchSettingsSections("pair phone", allPaths)).toEqual(["/settings/connections"]);
+    expect(searchSettingsSections("shortcuts", allPaths)).toEqual(["/settings/keybindings"]);
+    expect(searchSettingsSections("Browser & devices", allPaths)).toEqual([
+      "/settings/integrations",
+    ]);
+  });
+
+  it("offers only pages the sidebar shows, and nothing for one letter", () => {
+    expect(searchSettingsSections("appearance", allPaths)).toEqual(["/settings/appearance"]);
+    expect(
+      searchSettingsSections(
+        "appearance",
+        allPaths.filter((path) => path !== "/settings/appearance"),
+      ),
+    ).toEqual([]);
+    expect(searchSettingsSections("a", allPaths)).toEqual([]);
+    expect(searchSettingsSections("zzzz", allPaths)).toEqual([]);
+  });
+
+  it("lists pages before settings without repeating a page as a setting", () => {
+    const results = searchSettingsAndSections("keybindings", SETTINGS_SEARCH_ITEMS, allPaths);
+    expect(results[0]).toEqual({ kind: "page", to: "/settings/keybindings" });
+    expect(
+      results.some((result) => result.kind === "setting" && result.item.title === "Keybindings"),
+    ).toBe(false);
+    expect(results.filter((result) => result.kind === "setting").length).toBeGreaterThan(0);
+  });
+
+  it("leads common setup searches to the page and the row that does it", () => {
+    const ids = (query: string) =>
+      searchSettingsAndSections(query, SETTINGS_SEARCH_ITEMS, allPaths).map((result) =>
+        result.kind === "page" ? result.to : result.item.id,
+      );
+    expect(ids("pair phone").slice(0, 2)).toEqual([
+      "/settings/connections",
+      "connections-environment",
+    ]);
+    expect(ids("add computer").slice(0, 2)).toEqual([
+      "/settings/connections",
+      "remote-environments",
+    ]);
+    expect(ids("qwertyuiop")).toEqual([]);
   });
 });

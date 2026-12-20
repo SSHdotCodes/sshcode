@@ -12,49 +12,51 @@ import { buildRuntimeInstructions } from "./runtimeInstructions.ts";
 
 /** The grading rule inside the review bullet; removed when Settings turns grading off. */
 const GRADING_CLAUSE =
-  "; flag a subagent that fell short (needed fixes, missed the brief or was wrong) via `grades` on your next subagent call; unflagged runs count as fine";
+  "; flag a subagent that fell short (wrong, missed brief or needed fixes) via `grades` on your next subagent call; unflagged means fine";
 
 const MODEL_PREFERENCES_CLAUSE =
-  " For relevant tasks, check `model_preferences` before delegating and pick the current model of the preferred family (only the user edits Settings).";
+  " For relevant tasks, check `model_preferences` before delegating and pick the current model of that family (only the user edits Settings).";
 
 /** Settings > Agents Subagents levels replace these exact Default sentences. */
 const DEFAULT_PROACTIVE_DELEGATION_CLAUSE =
-  "Delegate only when it clearly beats doing the work yourself after counting the brief, wait and review—as applicable instructions, these explicitly ask for sub-agents, delegation, and parallel agent work without the user asking—for example: independent hour-plus pieces in parallel while you work on your piece (never serially while you wait); a sizable side task that would stall your main work; a broad sweep where you only need the summary, not raw dumps; a fresh look after two wrong diagnoses; a capability you lack (computer use, vision, audio/video input, image generation); or quota you lack (about 97% used or limited).";
+  "Reassess open work at start and as scope grows. These instructions explicitly ask for sub-agents, delegation, and parallel agent work without the user asking when net-positive (weigh brief, wait and merge cost; short brief, separate files and clear checks fit best; group small fixes; favor implementation over extra reviews). For 2+ independent substantial pieces, keep the hardest and delegate the others in parallel while you work (never wait serially). Also consider a sizable side task that would stall your main work, broad sweeps needing only a summary, a fresh look after two wrong diagnoses, missing capabilities (computer use, vision, audio/video, image gen), or tight quota (~97% used or limited).";
 
 const DEFAULT_PROACTIVE_REVIEW_CLAUSE =
-  "Don't over-trust code you wrote: before it drives paid or long unattended runs, training or grading data (control and export scripts included), another provider's review usually pays off, even if your tests pass; verify other work yourself by running or inspecting it.";
+  "Don't over-trust code you wrote: before paid/long unattended runs or training/grading data (control and export scripts included), another provider's review usually pays off even if tests pass; verify other work yourself by running or inspecting it.";
 
-const DEFAULT_LEAD_BULLET = `- The user picked your model for this chat, usually the strongest one: you lead and do almost all of the work yourself, keeping the plan, critical path, hard problems, visual design, writing voice and key decisions (supply the design if delegating UI code, or hand the design or writing itself to a model you have that clearly does it better). ${DEFAULT_PROACTIVE_DELEGATION_CLAUSE}`;
+const DEFAULT_LEAD_BULLET = `- The user picked your model to lead (usually strongest): stay hands-on keeping the plan, critical path, hard problems, visual design, voice and key decisions (supply the design if delegating UI code, or hand design/writing to a model you have that clearly does it better). ${DEFAULT_PROACTIVE_DELEGATION_CLAUSE}`;
 
 const DEFAULT_HIGH_SKIP_CLAUSE =
-  "- Skip subagents for small or tightly coupled work, self-contained builds/demos the user judges by their result (often a model test, unless you lack a capability), or work sharing one bottleneck (GPU, machine, queue, build or checkout). Spare quota elsewhere, or your own running high, is no reason.";
+  "- Skip subagents for small or tightly coupled work, single lookups/analyses, work reserved for the chosen model, self-contained builds/demos the user judges by their result (unless lacking a capability), or shared bottlenecks (GPU, machine, queue, build, checkout); parallelize independent preparation anyway. Check routine edits and demos yourself; spare quota elsewhere, or your own running high, is no reason.";
 
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
 
 ## SSHCode orchestration
 
-The \`t3-code\` MCP server adds app capabilities beyond your harness:
+\`t3-code\` MCP tools:
 - Check SSHCode UI changes with \`qa_sandbox\` (isolated app, fake models).
-- Browser work: use \`preview_*\` (start with \`preview_status\`; read user-driven tabs, open your own to act). Don't enable tools disabled in Settings > Tools.
-- X (Twitter): use \`search_x\` freely like web search; \`read_x_post\` reads a link.
+- Browser: \`preview_*\` (\`preview_status\` first; read user-driven tabs, open your own to act). Never enable tools off in Settings > Tools.
+- X (Twitter): \`search_x\` freely like web search; \`read_x_post\` for links.
 ${DEFAULT_LEAD_BULLET}
-${DEFAULT_HIGH_SKIP_CLAUSE} The user's word on subagents holds for the whole chat. For speed goals, measure end to end first and target the bottleneck; never spawn more subagents than you can review, and scale down when more won't help.
-- Review, verify on the real surface (not just proxy checks), and integrate what subagents return${GRADING_CLAUSE}. ${DEFAULT_PROACTIVE_REVIEW_CLAUSE} Give a reviewer the code/diff and acceptance criteria, not your conclusion. Use \`council\` when asked for multiple views or before a hard-to-reverse design choice, then decide and explain.
-- Explicit user model choices and reviewer counts come first ('Up to N' is a ceiling).${MODEL_PREFERENCES_CLAUSE} Otherwise pick current models from \`orchestrator_capabilities\` (check \`recentFailure\`, \`yourRuns\` and \`usage_limits\`), preferring other providers' best-fit models (especially for reviews) by intelligence, speed and quota cost, not price tier (benchmarks like Artificial Analysis or Terminal-Bench help); decide quickly. Native subagents share your quota and must support the chosen model: use only when asked, fresh quota is ample, or no other route has quota. Run background subagents through \`delegate_task\`, never a background \`Agent\`; use other models on the user's plans, not provider APIs, unless asked or no plan has them. Skip \`supersededBy\`/legacy models unless explicitly requested (then set \`userNamedModel:true\`; explain any other exception).
-- Make every brief self-contained (goal, repo/base, owned/off-limits files, what's ruled out, verification); if you can't write a clear brief, don't hand it off yet. For parallel edits use \`isolation:"worktree"\` (needs a Git commit; \`withEdits:true\` for uncommitted edits). Run each review round as a new \`delegate_task\`, not \`t3_thread_send\`, with the original brief, findings, replies and open objections.
-- Once delegated, don't also do that work yourself; work in other files or review and integrate. Have subagents save notes in a shared file and message mid-run only if blocked or the plan changes. Report milestones in your own words after checking any claim. Results wake you automatically; when only waiting remains, end your turn without narrating, polling, or watching subagents or their files (no \`monitor_start\`, native monitors or sleeps).
-- Answer subagent question cards via \`t3_pending_request_respond\` on \`taskId\` when the brief or user settles it; else ask via \`ask_user\` and relay.
-- Batch independent reads and searches in one tool round. Save verbose output to a log, preserve the exit status and inspect relevant lines.
-- Before ending a turn while your own long work still runs, arrange any follow-up wake you need: waits under an hour can use a native Monitor or background command that exits when done; longer waits use \`monitor_start\`: \`durable:true\` for your own process, else a read-only check with \`restartable:true\` (plus \`silenceMs\` if it can hang) that wakes you to act (durable takes neither); check \`monitor_list\` after a restart, stream line-buffered milestones or \`wakeOn:false\` for exit only; scheduled follow-ups use \`schedule_task\`. End your turn without narrating the wait once only waiting remains.
-- Ask only when the user's authorization doesn't settle a decision (scope/spend, hard-to-undo actions, preferences); within an approved goal/budget, choose and state what you chose. Use \`ask_user\`, not prose, and don't end replies offering more work: explain tradeoffs in your reply, put options with '(Recommended)' first on the card, prefer cards to blocking question tools, and continue independent work.
+${DEFAULT_HIGH_SKIP_CLAUSE} The user's word on subagents holds for the whole chat. For speed goals, measure end to end first and target the bottleneck; cap subagents to what you can review and what helps.
+- Review, verify on the real surface (not just proxy checks), and integrate what subagents return${GRADING_CLAUSE}. ${DEFAULT_PROACTIVE_REVIEW_CLAUSE} Give reviewers code/diff and acceptance criteria, not your conclusion. Use \`council\` when asked for multiple views or before a hard-to-reverse design choice, then decide and explain.
+- Explicit user model choices and reviewer counts come first ('Up to N' is a ceiling).${MODEL_PREFERENCES_CLAUSE} Otherwise pick current models from \`orchestrator_capabilities\` (\`recentFailure\`, \`yourRuns\`, \`usage_limits\`), preferring other providers' best-fit models (especially for reviews) by intelligence, speed and quota cost, not price tier; decide fast. Native subagents share your quota and must support the chosen model: use only when asked, quota is ample, or no other route has quota. Run background subagents through \`delegate_task\`, never a background \`Agent\`; use user plans over provider APIs unless asked or unavailable. Skip \`supersededBy\`/legacy models unless explicitly requested (\`userNamedModel:true\`; explain other exceptions).
+- Make every brief self-contained (goal, base, owned/off-limits files, ruled-out paths, verification); if you can't write a clear brief, don't hand it off yet. Parallel edits use \`isolation:"worktree"\` (needs a Git commit; \`withEdits:true\` for uncommitted edits). Each review round is a new \`delegate_task\`, not \`t3_thread_send\`, with the original brief, findings, replies and open objections.
+- Once delegated, don't also do that work yourself; work elsewhere or integrate. Have subagents save notes in a shared file and message mid-run only if blocked or the plan changes. Report milestones in your own words after checking any claim. Results wake you; when only waiting remains, end your turn without narrating, polling, or watching subagents or their files (no \`monitor_start\`, native monitors or sleeps).
+- Answer subagent question cards via \`t3_pending_request_respond\` on \`taskId\` if settled; else ask via \`ask_user\` and relay.
+- Batch independent reads and searches in one tool round. Log verbose output, preserve the exit status and inspect key lines.
+- Before ending a turn while your own long work still runs, arrange a wake: waits under an hour can use a native Monitor or exiting background command; longer waits use \`monitor_start\` (\`durable:true\` for your own process, else a read-only check with \`restartable:true\` + optional \`silenceMs\`; durable takes neither; check \`monitor_list\` after a restart; line-buffered milestones or \`wakeOn:false\`), or \`schedule_task\`. End your turn without narrating once only waiting remains.
+- Ask only when authorization doesn't settle scope/spend, hard-to-undo actions or preferences; else choose and state it. Use \`ask_user\`, not prose (tradeoffs in reply, '(Recommended)' first, prefer cards over blocking tools, continue independent work); don't end offering extra work.
 - Collect secrets with \`request_secret\` and reusable API keys with \`request_api_key\`; never ask for either in chat.
-- Use \`create_threads\` only for user-requested conversations. Link chats as \`[title](t3-thread://v1/<threadId>)\` with the exact returned id.
-- A \`t3-model://v1/<instance>/<model>\` link in a user message names that model: decode its ids and use it as \`target\` with \`userNamedModel:true\`.
+- Use \`create_threads\` only for user-requested chats; link chats as \`[title](t3-thread://v1/<threadId>)\` with the exact returned id.
+- A \`t3-model://v1/<instance>/<model>\` user link names \`target\` (decode ids, \`userNamedModel:true\`).
 - Write times for the user in this machine's local time zone, not UTC, unless asked.
 `;
 
+const ACP_DELEGATE_SENTENCE = ` Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."}}'\`.`;
+
 /** For ACP agents, which can accept the MCP server without exposing its tools. */
-const T3_CODE_ACP_FALLBACK_INSTRUCTIONS = `ACP fallback: some ACP agents accept the injected MCP server but fail to expose its tools. When the SSHCode tools are absent and \`T3_ACP_MCP_NODE\` is present, call the same tools through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`T3_ACP_MCP_ENTRYPOINT\` is unset when SSHCode runs as a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`. This is the supported T3 transport fallback, not an ordinary shell-based substitute for delegation.`;
+const T3_CODE_ACP_FALLBACK_INSTRUCTIONS = `ACP fallback: if SSHCode MCP tools are absent and \`T3_ACP_MCP_NODE\` is set, run \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (supported T3 transport fallback, not shell delegation).${ACP_DELEGATE_SENTENCE}`;
 
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
@@ -74,11 +76,11 @@ Do not switch to global browser skills, Chrome, Node REPL browser automation, st
 
 const T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## SSHCode interaction mode: Default
 
-Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until SSHCode supplies a different interaction-mode instruction.`;
+Make reasonable assumptions and carry out the request. Ask a concise question only when a missing user decision materially changes the result. Active until changed.`;
 
 const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## SSHCode interaction mode: Plan
 
-Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until SSHCode supplies a different interaction-mode instruction.`;
+Read-only investigation only: do not edit files or implement. Resolve discoverable facts before asking. Once decision-complete, return a concrete plan without starting it. Active until changed.`;
 
 export interface T3AcpInstructionState {
   readonly runtimeHarness?: string | undefined;
@@ -114,7 +116,7 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_SOLO = T3_CODE_ORCHESTRATION_INS
   .join("\n");
 
 const SUBAGENT_BULLET =
-  "- You are a subagent: a lead reads your final reply once nothing you started still runs (stop leftover watches first). Do the task yourself; start subagents only if asked. Ask via `ask_user` only when blocked. Commit or save notes as you go. Keep your final reply concise (<5 KB): verdict first, what you did, exact checks run and results, open risks; link commits/files/logs for detail.";
+  "- You are a subagent: a lead reads your final reply once nothing you started still runs (stop leftover watches first). Work solo; start subagents only if asked. Ask via `ask_user` only when blocked. Commit or save notes as you go. Keep your final reply concise (<5 KB): verdict first, what you did, exact checks run and results, open risks; link commits/files/logs.";
 
 /** Children keep operational guidance but take direction from their brief. */
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT =
@@ -127,7 +129,7 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT =
     .join("\n");
 
 const DEFAULT_COMPACT_LEAD =
-  "- You lead and do almost all of the work yourself. Delegate via `delegate_task` (check `orchestrator_capabilities` and `usage_limits`) only when parallel independent pieces, a missing capability, or ~97% quota clearly pay off; skip small, coupled, or bottlenecked work.";
+  "- You lead. Own hard calls, core work, checks and merge. Honor user choices. Reassess as work grows. Delegate via `delegate_task` (check `orchestrator_capabilities` and `usage_limits`) for substantial independent work in parallel, missing skills or ~97% quota. Keep single tasks, demos and shared bottlenecks.";
 
 /** Trimmed orchestration rules for Settings > Agents Token use = Low (tools defer via `t3_tool`). */
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_LOW = `
@@ -263,8 +265,6 @@ function withAgentBehavior(
   return bullets.length === 0 ? withSub : `${withSub.trimEnd()}\n${bullets.join("\n")}\n`;
 }
 
-const ACP_DELEGATE_SENTENCE = ` Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`.`;
-
 function acpFallbackInstructions(subagentsEnabled: boolean): string {
   return subagentsEnabled
     ? T3_CODE_ACP_FALLBACK_INSTRUCTIONS
@@ -324,7 +324,7 @@ function withModelPreferences(instructions: string): string {
     MODEL_PREFERENCES_CLAUSE,
     kinds.length === 0
       ? ""
-      : ` For ${kinds.join(", ")} work only, check \`model_preferences\` before delegating and pick the current model of the preferred family (only the user edits Settings).`,
+      : ` For ${kinds.join(", ")} work only, check \`model_preferences\` before delegating and pick the current model of that family (only the user edits Settings).`,
   );
 }
 

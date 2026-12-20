@@ -1225,6 +1225,26 @@ describe("shared generation rules on the agents' side", () => {
     );
   };
 
+  it("retires a cloud model by a newer local release of it", async () => {
+    expect(
+      await retired([
+        opencode([
+          { slug: "openrouter/meta/muse-glimmer-30b", name: "Muse Glimmer 30B", family: "muse" },
+        ]),
+        opencode(
+          [
+            {
+              slug: "muse-glimmer-1.5-30b-nvfp4",
+              name: "Muse Glimmer 1.5 30B",
+              family: "muse",
+            },
+          ],
+          "local_vibe",
+        ),
+      ]),
+    ).toEqual({ "openrouter/meta/muse-glimmer-30b": "muse-glimmer-1.5-30b-nvfp4" });
+  });
+
   it("retires Gemini 3.1 Pro by the newest flagship although Gemini 4 renamed its lines", async () => {
     expect(
       await retired([
@@ -1239,11 +1259,23 @@ describe("shared generation rules on the agents' side", () => {
       ]),
     ).toEqual({
       // Hydrogen is the Flash line's new name: it retires 3.8 Flash, and 3.7 Flash points
-      // straight at it rather than at a model that is itself retired.
+      // straight at it rather than at a model that is itself retired. Carbon follows Argon
+      // as the flagship, so it retires Argon and 3.1 Pro.
       "opencode/gemini-3.7-flash": "opencode/gemini-4-hydrogen",
       "opencode/gemini-3.8-flash": "opencode/gemini-4-hydrogen",
-      "opencode/gemini-3.1-pro": "opencode/gemini-4-argon",
+      "opencode/gemini-3.1-pro": "opencode/gemini-4-carbon",
+      "opencode/gemini-4-argon": "opencode/gemini-4-carbon",
     });
+    // Helium follows Hydrogen as the fast model; Neon is its own line.
+    expect(
+      await retired([
+        opencode([
+          { slug: "opencode/gemini-4-hydrogen", family: "gemini:hydrogen" },
+          { slug: "opencode/gemini-helium", name: "Gemini Helium" },
+          { slug: "opencode/gemini-4-neon", name: "Gemini Neon" },
+        ]),
+      ]),
+    ).toEqual({ "opencode/gemini-4-hydrogen": "opencode/gemini-helium" });
     // With no Hydrogen on any route, the newest Flash stays current.
     expect(
       await retired([
@@ -1311,6 +1343,211 @@ describe("shared generation rules on the agents' side", () => {
         opencode([{ slug: "qwen4-max" }, { slug: "qwen3.8-max" }, { slug: "qwen3.8-flash" }]),
       ]),
     ).toEqual({ "qwen3.8-max": "qwen4-max" });
+  });
+});
+
+describe("release variants on the agents' side", () => {
+  type Model = { readonly slug: string; readonly name: string; readonly isDefault?: true };
+  const provider = (
+    instanceId: string,
+    displayName: string,
+    models: ReadonlyArray<Model>,
+    driver = "opencode",
+  ): ServerProvider => ({
+    instanceId: ProviderInstanceId.make(instanceId),
+    driver: ProviderDriverKind.make(driver),
+    displayName,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-11-09T00:00:00.000Z",
+    models: models.map(({ slug, name, isDefault }) => ({
+      slug,
+      name,
+      isCustom: false,
+      ...(isDefault ? { isDefault } : {}),
+      capabilities: null,
+    })),
+    slashCommands: [],
+    skills: [],
+  });
+  /** The locally installed checkpoint and the route's rolling id for the same release. */
+  const local = (models: ReadonlyArray<Model>) => provider("local_opencode", "Local", models);
+  const go = (models: ReadonlyArray<Model>) => provider("pi_open_models", "Pi", models);
+  const FLASH_1017 = {
+    slug: "blackwell-ds41/deepseek-v4.1-flash-1017",
+    name: "DeepSeek V4.1 Flash 1017 (high reasoning · default)",
+    isDefault: true as const,
+  };
+  const FLASH_1214 = { slug: "opencode-go/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash 1214" };
+  const retiredBothWays = async (a: ServerProvider, b: ServerProvider) => {
+    const { modelFamilySupersessions } = await import("./modelRankings.ts");
+    const retired = (providers: ReadonlyArray<ServerProvider>) =>
+      Object.fromEntries(
+        [...modelFamilySupersessions(providers)].map(([key, newer]) => [
+          (JSON.parse(key) as [string, string])[1],
+          newer.model,
+        ]),
+      );
+    return [retired([a, b]), retired([b, a])];
+  };
+
+  it("keeps the real compact-v41 catalog id beside both V4.1 routes, in either direction", async () => {
+    const compact = provider(
+      "grok_grok_build",
+      "Grok",
+      [{ slug: "deepseek-v41-flash-1017", name: "DeepSeek V4.1 Flash 1017" }],
+      "grok",
+    );
+    const routes = provider("opencode", "OpenCode", [
+      FLASH_1214,
+      {
+        slug: "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        name: "DeepSeek V4.1 Flash 1214",
+      },
+    ]);
+    expect(await retiredBothWays(compact, routes)).toEqual([{}, {}]);
+
+    // The compact spelling still names V4.1, so it retires an actual older generation.
+    const withOlder = provider("opencode", "OpenCode", [
+      FLASH_1214,
+      { slug: "opencode-go/deepseek-v4-pro-0813", name: "DeepSeek V4 Pro" },
+    ]);
+    expect(await retiredBothWays(compact, withOlder)).toEqual([
+      { "opencode-go/deepseek-v4-pro-0813": FLASH_1214.slug },
+      { "opencode-go/deepseek-v4-pro-0813": FLASH_1214.slug },
+    ]);
+  });
+
+  it("keeps the local 1017 checkpoint beside the route's 1214 release, in either direction", async () => {
+    const threeBit = {
+      slug: "blackwell-ds41/deepseek-v4.1-flash-1017-k3",
+      name: "DeepSeek V4.1 Flash 1017 3-bit (faster)",
+    };
+    for (const route of [
+      FLASH_1214,
+      { ...FLASH_1214, slug: "opencode-go/deepseek-v4.1-flash-1214" },
+    ]) {
+      expect(await retiredBothWays(local([FLASH_1017, threeBit]), go([route]))).toEqual([{}, {}]);
+    }
+    // An older tier still gives way to that release.
+    expect(
+      await retiredBothWays(
+        local([FLASH_1017, threeBit]),
+        go([FLASH_1214, { slug: "opencode-go/deepseek-v4-pro-0813", name: "DeepSeek V4 Pro" }]),
+      ),
+    ).toEqual([
+      // The replacement stays on the retired model's own route when it has that release.
+      { "opencode-go/deepseek-v4-pro-0813": FLASH_1214.slug },
+      { "opencode-go/deepseek-v4-pro-0813": FLASH_1214.slug },
+    ]);
+  });
+
+  it("never ranks a quantization or speed variant as a newer release", async () => {
+    const quant = (slug: string, name: string, isDefault?: true): Model => ({
+      slug,
+      name,
+      ...(isDefault ? { isDefault } : {}),
+    });
+    expect(
+      await retiredBothWays(
+        local([FLASH_1017, quant("blackwell-ds41/deepseek-v4.1-flash-1017-k3", "3-bit (faster)")]),
+        go([quant("opencode-go/deepseek-v4.1-flash-1214-k4", "4-bit")]),
+      ),
+    ).toEqual([{}, {}]);
+    expect(
+      await retiredBothWays(
+        local([
+          quant("blackwell-ds41/deepseek-v4.1-flash-1017-q4", "4-bit"),
+          quant("blackwell-ds41/deepseek-v4.1-flash-1017-q8", "8-bit"),
+        ]),
+        go([FLASH_1214]),
+      ),
+    ).toEqual([{}, {}]);
+    expect(
+      await retiredBothWays(
+        local([quant("blackwell-ds41/deepseek-v4.1-flash-k3", "3-bit")]),
+        go([quant("opencode-go/deepseek-v4.1-flash-q4", "4-bit")]),
+      ),
+    ).toEqual([{}, {}]);
+    // A trailing version remains a version rather than reading as a quantization.
+    expect(
+      await retiredBothWays(
+        provider("opencode", "OpenCode", [
+          { slug: "minimax-m4-r1-pi-v1", name: "MiniMax M4 R1 Pi v1" },
+          { slug: "minimax-m4-r1-pi-v2", name: "MiniMax M4 R1 Pi v2" },
+        ]),
+        go([]),
+      ),
+    ).toEqual([
+      { "minimax-m4-r1-pi-v1": "minimax-m4-r1-pi-v2" },
+      { "minimax-m4-r1-pi-v1": "minimax-m4-r1-pi-v2" },
+    ]);
+    // An older release's quant is still that older release.
+    expect(
+      await retiredBothWays(
+        local([
+          quant("blackwell-ds41/deepseek-v4-flash-k3", "DeepSeek V4 Flash 3-bit"),
+          quant("blackwell-ds41/deepseek-v4.1-flash-1017-k3", "3-bit (faster)"),
+        ]),
+        go([]),
+      ),
+    ).toEqual([
+      { "blackwell-ds41/deepseek-v4-flash-k3": "blackwell-ds41/deepseek-v4.1-flash-1017-k3" },
+      { "blackwell-ds41/deepseek-v4-flash-k3": "blackwell-ds41/deepseek-v4.1-flash-1017-k3" },
+    ]);
+    // A letter-prefixed number that names the release itself stays a version.
+    const { modelFamilySupersessions } = await import("./modelRankings.ts");
+    const kimi = go([
+      { slug: "kimi-k2", name: "Kimi K2" },
+      { slug: "kimi-k2.1", name: "Kimi K2.1" },
+    ]);
+    expect([...modelFamilySupersessions([kimi]).values()]).toEqual([
+      { instanceId: kimi.instanceId, model: "kimi-k2.1" },
+    ]);
+  });
+
+  it("files dated copies and release modes with their release in every dated form", async () => {
+    const dated = (slug: string) => ({ slug, name: "DeepSeek V4.1 Flash" });
+    expect(
+      await retiredBothWays(
+        local([dated("deepseek-v4.1-flash-20261017"), dated("deepseek-v4.1-flash-2026-12-14")]),
+        go([dated("deepseek-v4.1-flash-1017-k3-high"), FLASH_1214]),
+      ),
+    ).toEqual([{}, {}]);
+    expect(
+      await retiredBothWays(
+        local([{ slug: "grok-4.20-0309-reasoning", name: "Grok 4.20" }]),
+        go([{ slug: "grok-4.7", name: "Grok 4.7" }]),
+      ),
+    ).toEqual([
+      { "grok-4.20-0309-reasoning": "grok-4.7" },
+      { "grok-4.20-0309-reasoning": "grok-4.7" },
+    ]);
+  });
+
+  it("takes a release the id omits from the label, never from another provider's label alone", async () => {
+    // The route's id names no release; its label does, and that release retires V4.
+    expect(
+      await retiredBothWays(
+        provider("opencode", "OpenCode", [
+          { slug: "deepseek-v4-flash", name: "DeepSeek V4 Flash" },
+        ]),
+        go([{ slug: "opencode-go/deepseek-flash", name: "DeepSeek V4.1 Flash 1214" }]),
+      ),
+    ).toEqual([
+      { "deepseek-v4-flash": "opencode-go/deepseek-flash" },
+      { "deepseek-v4-flash": "opencode-go/deepseek-flash" },
+    ]);
+    // Labels that agree on the release leave both current.
+    expect(
+      await retiredBothWays(
+        local([FLASH_1017]),
+        go([{ slug: "opencode-go/deepseek-flash", name: "DeepSeek V4.1 Flash 1214" }]),
+      ),
+    ).toEqual([{}, {}]);
   });
 });
 

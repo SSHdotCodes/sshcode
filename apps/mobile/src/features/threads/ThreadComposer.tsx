@@ -1,4 +1,11 @@
+import { isPersonalPickerThread } from "@t3tools/shared/harnessDefaults";
+import type { ModelPickerChoice } from "@t3tools/contracts";
+import {
+  sessionConfiguration,
+  type ReportedContext,
+} from "@t3tools/client-runtime/state/harness-comparison";
 import { DraftConflict } from "../../components/DraftConflict";
+import { retainedModelDisplay } from "@t3tools/client-runtime/composer-model-display";
 import { useModelMentionCatalog } from "./use-model-mention-catalog";
 import { useChatBackdropEnabled } from "./useNewChatDashboard";
 import { isWorkflowThread } from "../workflows/workflowVisibility";
@@ -24,6 +31,10 @@ import { composerAcpInstanceName } from "../../lib/providerInstanceName";
 import { ImageMarkupDraftKey } from "../../components/ImageMarkupContext";
 import { pendingSends, pendingSendMetadata } from "../../state/pending-sends";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
+import {
+  estimatedComposerCardHeight,
+  EXPANDED_COMPOSER_EDITOR_STYLE,
+} from "../../native/composerEditorLayout";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useAtomValue } from "@effect/atom-react";
@@ -114,12 +125,16 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 
 import { AppText as Text } from "../../components/AppText";
 import { ComposerAttachmentButton } from "../../components/ComposerAttachmentButton";
-import { ComposerAttachmentStrip } from "../../components/ComposerAttachmentStrip";
+import {
+  ComposerAttachmentStrip,
+  ComposerAudioInput,
+} from "../../components/ComposerAttachmentStrip";
 import {
   isCompressingComposerVideo,
   useCompressingComposerVideo,
 } from "../../state/composer-video-preparation";
 import { VideoPreviewModal, type VideoPreviewSource } from "../../components/VideoPreviewModal";
+import { useNativeLayoutMetrics } from "../../native/native-layout-metrics";
 import { GlassSurface } from "../../components/GlassSurface";
 import { ComposerEditor, type ComposerEditorHandle } from "../../components/ComposerEditor";
 import { fileRoutePathSegments } from "../files/filePath";
@@ -133,6 +148,7 @@ import {
 import {
   buildModelOptions,
   groupByProvider,
+  modelOptionIconSource,
   isModelSelectionUnavailable,
   resolveProvidersEnabledForProject,
   useModelListSelection,
@@ -180,11 +196,9 @@ import {
  */
 export const COMPOSER_COLLAPSED_CHROME = 60;
 
-/**
- * Height of the expanded composer (card + toolbar + vertical padding, excluding safe-area inset).
- * Used by the parent to compute the larger feed bottom inset when the composer is focused.
- */
-export const COMPOSER_EXPANDED_CHROME = 156;
+// The measured overlay takes over as text wraps or attachments arrive.
+const EXPANDED_CARD_TOP = 14;
+export const COMPOSER_EXPANDED_CHROME = 2 * 8 + estimatedComposerCardHeight(EXPANDED_CARD_TOP);
 
 const WorkflowPicker = lazy(() =>
   import("../workflows/WorkflowPicker").then((module) => ({ default: module.WorkflowPicker })),
@@ -207,6 +221,7 @@ export interface ThreadComposerProps {
   readonly threadSyncPhase?: "loading" | "syncing" | null;
   readonly selectedThread: EnvironmentThreadShell;
   readonly reportedModelSelection?: ModelSelection | null;
+  readonly reportedContext?: ReportedContext | null | undefined;
   readonly hasCompactableConversation: boolean;
   readonly serverConfig: T3ServerConfig | null;
   readonly queueCount: number;
@@ -260,7 +275,7 @@ export interface ThreadComposerProps {
   readonly canSwitchProvider: boolean;
   readonly onUpdateModelSelection: (
     modelSelection: ModelSelection,
-    options?: { remember?: boolean },
+    options?: { remember?: boolean; modelPick?: ModelPickerChoice },
   ) => void;
   readonly onUpdateRuntimeMode: (runtimeMode: RuntimeMode) => void;
   readonly onUpdateInteractionMode: (interactionMode: ProviderInteractionMode) => void;
@@ -387,6 +402,8 @@ export function ComposerSurface(props: {
   const [chatBackdropEnabled] = useChatBackdropEnabled();
   const [uiMode] = useUiMode();
   const discord = uiMode === "discord";
+  const metrics = useNativeLayoutMetrics();
+  const sideRail = metrics && metrics.verticalBarEdge !== "none";
   const targetBorderRadius =
     typeof props.style.borderRadius === "number" ? props.style.borderRadius : 0;
   const animatedBorderRadius = useSharedValue(targetBorderRadius);
@@ -420,13 +437,22 @@ export function ComposerSurface(props: {
         },
       ]}
     >
-      {discord || props.opaque || chatBackdropEnabled ? (
+      {discord || props.opaque || chatBackdropEnabled || sideRail ? (
         <View
           pointerEvents="none"
           style={{
             position: "absolute",
             inset: 0,
-            backgroundColor: colors["--color-card"],
+            backgroundColor: sideRail
+              ? themeColorWithAlpha(colors["--color-composer-surface"], 1)
+              : colors["--color-card"],
+            ...(sideRail
+              ? {
+                  borderWidth: 1,
+                  borderColor: themeColorWithAlpha(colors["--color-foreground"], 0.13),
+                  borderRadius: targetBorderRadius,
+                }
+              : {}),
           }}
         />
       ) : (
@@ -977,7 +1003,10 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
         option.selection.instanceId === currentModelSelection.instanceId &&
         option.selection.model === currentModelSelection.model,
     ) ?? null;
-  const modelLabel = currentModelOption?.label ?? currentModelSelection.model;
+  const modelLabel =
+    currentModelOption?.label ??
+    retainedModelDisplay(currentModelSelection.instanceId, currentModelSelection.model)?.name ??
+    currentModelSelection.model;
   const acpInstanceName = composerAcpInstanceName({
     providerDriver: currentModelOption?.providerDriver,
     providerIconUrl: currentModelOption?.providerIconUrl,
@@ -993,11 +1022,13 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       }),
     [currentModelOption?.capabilities, currentModelSelection.options],
   );
+  const rememberModelPicks = isPersonalPickerThread(props.selectedThread.source);
   const settingsOwnerId = composerOwnerKey;
   const activeSettingsPrompt = settingsSheetPresentation.isActive ? draftMessage : "";
   const settingsRouteSession = useMemo<ExistingThreadSettingsRouteSession>(
     () => ({
       ownerId: settingsOwnerId,
+      rememberModelPicks,
       turnRunning: props.activeThreadBusy,
       environmentId: props.environmentId,
       projectId: props.selectedThread.projectId,
@@ -1006,9 +1037,15 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       providerGroups: threadProviderGroups,
       selectedModel: currentModelSelection,
       reportedModelSelection: props.reportedModelSelection,
+      sessionDetails: sessionConfiguration(
+        props.serverConfig,
+        currentModelSelection,
+        props.reportedModelSelection,
+        props.reportedContext,
+      ),
       prompt: activeSettingsPrompt,
       onPromptChange: props.onChangeDraftMessage,
-      onSelectModel: (option) => {
+      onSelectModel: (option, _pinned, modelPick) => {
         // The same model on another account keeps the chat's effort and speed.
         const kept = optionsKeptOnAccountSwitch({
           current: currentModelSelection,
@@ -1018,17 +1055,24 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           nextModel: option.selection.model,
         });
         props.onUpdateModelSelection(
-          kept === undefined ? option.selection : { ...option.selection, options: kept },
+          kept === undefined || modelPick?.effort
+            ? option.selection
+            : { ...option.selection, options: kept },
+          modelPick ? { modelPick } : undefined,
         );
       },
       optionDescriptors: providerOptionDescriptors,
-      onUpdateOptionSelections: (options) => {
-        rememberModelOptions(
-          currentModelSelection.instanceId,
-          currentModelSelection.model,
-          options ?? [],
+      onUpdateOptionSelections: (options, modelPick) => {
+        if (rememberModelPicks)
+          rememberModelOptions(
+            currentModelSelection.instanceId,
+            currentModelSelection.model,
+            options ?? [],
+          );
+        props.onUpdateModelSelection(
+          { ...currentModelSelection, options },
+          modelPick ? { modelPick } : undefined,
         );
-        props.onUpdateModelSelection({ ...currentModelSelection, options });
       },
       runtimeMode: currentRuntimeMode,
       onUpdateRuntimeMode: props.onUpdateRuntimeMode,
@@ -1040,6 +1084,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       currentModelSelection,
       currentModelOption?.providerDriver,
       props.reportedModelSelection,
+      props.reportedContext,
+      props.serverConfig,
       props.activeThreadBusy,
       props.onChangeDraftMessage,
       currentRuntimeMode,
@@ -1048,6 +1094,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       props.onUpdateInteractionMode,
       props.selectedThread.interactionMode,
       providerOptionDescriptors,
+      rememberModelPicks,
       settingsOwnerId,
       lockedProviderInstanceId,
       threadProviderGroups,
@@ -1081,9 +1128,14 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const currentModelDriver = currentModelOption?.providerDriver;
   const renderModelIcon = useCallback(
     (size: number) => (
-      <ProviderIcon iconUrl={currentModelIconUrl} provider={currentModelDriver} size={size} />
+      <ProviderIcon
+        model={modelOptionIconSource(currentModelOption, currentModelId)}
+        iconUrl={currentModelIconUrl}
+        provider={currentModelDriver}
+        size={size}
+      />
     ),
-    [currentModelDriver, currentModelIconUrl],
+    [currentModelDriver, currentModelIconUrl, currentModelId, currentModelOption],
   );
   const handlePlanTipSelect = useCallback(
     (instanceId: ProviderInstanceId, model: string) => {
@@ -1099,7 +1151,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           withRememberedModelOptions(
             option.selection,
             model === currentModelId ? (currentModelOptions ?? []) : undefined,
+            option.capabilities?.optionDescriptors,
           ),
+          { modelPick: { model, modelPickedAt: Date.now() } },
         );
       }
     },
@@ -1152,6 +1206,14 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   );
 
   // The door to the Agents view, which also holds New subagent and the Subagents switch.
+  // The Mac's "Scheduled messages…": the scheduled tasks list in Settings.
+  const onManageScheduledMessages = () => {
+    Keyboard.dismiss();
+    navigation.navigate("SettingsSheet", {
+      screen: "SettingsContent",
+      params: { screen: "SettingsScheduledTasks", initial: false },
+    });
+  };
   const onOpenAgents = () => {
     void Promise.resolve(Haptics.selectionAsync()).catch(() => undefined);
     Keyboard.dismiss();
@@ -1290,10 +1352,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             isExpanded
               ? {
                   borderRadius: 26,
-                  minHeight: discord ? 92 : 140,
                   overflow: "hidden" as const,
                   paddingBottom: 6,
-                  paddingTop: 14,
+                  paddingTop: EXPANDED_CARD_TOP,
                 }
               : {
                   // Keep the numeric radius close to the expanded card so the
@@ -1314,6 +1375,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 disabled={isSubmissionLocked}
                 onScheduleMessage={handleOpenSchedule}
                 scheduleUnavailableReason={scheduledMessageUnavailableReason(props.serverConfig)}
+                onManageScheduledMessages={onManageScheduledMessages}
                 supportsFiles={Boolean(
                   props.serverConfig?.environment.capabilities.fileAttachments,
                 )}
@@ -1336,6 +1398,12 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   onRemove={queuedEdit.onRemoveExistingAttachment}
                 />
               </Animated.View>
+            ) : null}
+            {isExpanded ? (
+              <ComposerAudioInput
+                attachments={draftAttachments}
+                listens={currentModelOption?.capabilities?.audioInput}
+              />
             ) : null}
             {isExpanded && (stripAttachments.length > 0 || compressingVideo) ? (
               <Animated.View
@@ -1502,17 +1570,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 // a pill-height box matching the send button; iOS keeps insets.
                 singleLineCentered={!isExpanded}
                 contentInsetVertical={isExpanded || Platform.OS === "android" ? 0 : 6}
-                style={
-                  isExpanded
-                    ? {
-                        minHeight: discord ? 36 : 72,
-                        maxHeight: 160,
-                        paddingVertical: 4,
-                      }
-                    : {
-                        height: 36,
-                      }
-                }
+                style={isExpanded ? EXPANDED_COMPOSER_EDITOR_STYLE : { height: 36 }}
                 textStyle={{
                   ...bodyText,
                   color: foregroundColor,
@@ -1596,6 +1654,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                       scheduleUnavailableReason={scheduledMessageUnavailableReason(
                         props.serverConfig,
                       )}
+                      onManageScheduledMessages={onManageScheduledMessages}
                       supportsFiles={Boolean(
                         props.serverConfig?.environment.capabilities.fileAttachments,
                       )}

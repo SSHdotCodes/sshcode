@@ -2,15 +2,18 @@ import {
   type CommandId,
   type RuntimeRequestId,
   ThreadId,
-  type OrchestrationV2ThreadProjection,
-  type RunId,
   OrchestratorMcpFailure,
   type OrchestratorMcpThreadReference,
   type OrchestrationV2Command,
+  userInputQuestionsForAgent,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { normalizeAnswerKeys, pendingUserQuestion } from "../../pendingQuestions.ts";
+import {
+  normalizeAnswerKeys,
+  pendingUserQuestion,
+  pendingUserQuestionIds,
+} from "../../pendingQuestions.ts";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -35,34 +38,8 @@ import {
 import { LINK_PEER_WRITE_DENIED } from "../../../orchestration-v2/ThreadLinks.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
-import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
+import { requestAgentQueue } from "../../requestAgentQueue.ts";
 import { PendingRequestToolkit, ThreadToolkit } from "./tools.ts";
-
-function queueEntry(
-  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
-  runId: RunId,
-  limit: number,
-) {
-  const run = projection.runs.find((run) => run.id === runId && run.status === "queued");
-  const message = projection.messages.find((message) => message.id === run?.userMessageId);
-  if (run === undefined || message === undefined) return undefined;
-  const characters = Array.from(message.text);
-  return {
-    queuedRunId: run.id,
-    text: characters.slice(0, limit).join(""),
-    truncated: characters.length > limit,
-  };
-}
-const dispatch = Effect.fn("mcp.dispatchThreadCommand")(function* (
-  threadId: OrchestratorMcpThreadReference | undefined,
-  command: (common: { commandId: CommandId; threadId: ThreadId }) => OrchestrationV2Command,
-) {
-  const { threads, projection } = yield* readThread(threadId);
-  const result = yield* threads
-    .dispatch(command({ commandId: yield* newCommandId(), threadId: projection.thread.id }))
-    .pipe(Effect.mapError(dispatchFailure));
-  return { sequence: result.sequence };
-});
 
 const MAX_OWNED_SUBAGENT_QUESTION_CHECKS = 20;
 const AMBIGUOUS_PENDING_REQUEST_MESSAGE =
@@ -230,7 +207,7 @@ const pendingRequestHandlers: McpToolAccess.Handlers<(typeof PendingRequestToolk
   t3_pending_request_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const { item } = yield* readQuestion(input);
-      return { questions: item.questions };
+      return { questions: userInputQuestionsForAgent(item.questions) };
     }),
   ),
   t3_pending_request_respond: writesThread((input) =>
@@ -409,80 +386,21 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           projection: { thread },
         } = yield* readThread(input.threadId);
         const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
-        const result = yield* threads
-          .dispatch({ type, threadId: thread.id, commandId: yield* newCommandId(), modelSelection })
-          .pipe(Effect.mapError(dispatchFailure));
+        const command: OrchestrationV2Command = {
+          type,
+          threadId: thread.id,
+          commandId: yield* newCommandId(),
+          modelSelection,
+        };
+        const result = yield* threads.dispatch(command).pipe(Effect.mapError(dispatchFailure));
         return { sequence: result.sequence };
       }),
     ),
   ),
   t3_queue: McpToolAccess.either(
     (input) => input.action === "list" || input.action === "read",
-    McpToolAccess.reads((input) =>
-      Effect.gen(function* () {
-        const { projection } = yield* readThread(input.threadId, ["runs", "messages"]);
-        if (input.action === "list") {
-          const runs = queuedRunsInDeliveryOrder(projection);
-          const cursor = input.cursor ?? 0;
-          const end = cursor + (input.limit ?? 20);
-          return {
-            items: runs.slice(cursor, end).flatMap((run) => {
-              const entry = queueEntry(projection, run.id, 1000);
-              return entry === undefined ? [] : [entry];
-            }),
-            nextCursor: end < runs.length ? end : null,
-          };
-        }
-        const queuedRunId = yield* required(input.queuedRunId, "queuedRunId");
-        return (
-          queueEntry(projection, queuedRunId, 16000) ??
-          (yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "The queued message was not found.",
-          }))
-        );
-      }),
-    ),
-    writesThread((input) =>
-      Effect.gen(function* () {
-        const runId = yield* required(input.queuedRunId, "queuedRunId");
-        switch (input.action) {
-          case "edit": {
-            const text = yield* required(input.text, "text");
-            return yield* dispatch(input.threadId, (common) => ({
-              ...common,
-              type: "queued-run.edit",
-              runId,
-              text,
-            }));
-          }
-          case "reorder": {
-            const beforeRunId = yield* required(input.beforeRunId, "beforeRunId");
-            return yield* dispatch(input.threadId, (common) => ({
-              ...common,
-              type: "queued-run.reorder",
-              runId,
-              beforeRunId,
-            }));
-          }
-          case "promote_to_steer": {
-            const targetRunId = yield* required(input.targetRunId, "targetRunId");
-            return yield* dispatch(input.threadId, (common) => ({
-              ...common,
-              type: "queued-message.promote-to-steer",
-              queuedRunId: runId,
-              targetRunId,
-            }));
-          }
-          default:
-            return yield* dispatch(input.threadId, (common) => ({
-              ...common,
-              type: "queued-run.cancel",
-              runId,
-            }));
-        }
-      }),
-    ),
+    McpToolAccess.reads(requestAgentQueue),
+    writesThread(requestAgentQueue),
   ),
   t3_thread_organize: writesThread((input) =>
     Effect.gen(function* () {

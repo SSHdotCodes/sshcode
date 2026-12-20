@@ -1,4 +1,13 @@
 import {
+  installRelease,
+  lastUpdate,
+  recoverUpdate,
+  skipRelease,
+  undoUpdate,
+  sourceCheckLabel,
+  type RecordOfUpdate,
+} from "./HarnessRollout.ts";
+import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   ServerProviderUpdateError,
@@ -10,6 +19,7 @@ import {
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
@@ -25,6 +35,10 @@ import { HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeUtil from "node:util";
 
+import { parseSemver, compareSemverVersions } from "@t3tools/shared/semver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ServerConfig from "../config.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import { resolveProviderCompatibility } from "./providerCompatibility.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
@@ -66,6 +80,10 @@ export interface ProviderMaintenanceRunnerShape {
           readonly provider: ProviderDriverKind;
           readonly instanceId?: ProviderInstanceId | undefined;
           readonly targetVersion?: string | undefined;
+          readonly undoId?: string | undefined;
+          /** Background-only preconditions, never forwarded from WebSocket input. */
+          readonly recoverId?: string;
+          readonly automatic?: { readonly version: string; readonly current: string };
         },
   ) => Effect.Effect<ServerProviderUpdatedPayload, ServerProviderUpdateError>;
 }
@@ -274,6 +292,37 @@ function isStillInstalled(provider: ServerProvider): boolean {
   return provider.installed;
 }
 
+export function checkedState(record: RecordOfUpdate, name: string): ServerProviderUpdateState {
+  const { phase, at, from, to } = record;
+  const ok = phase === "updated" || phase === "undone";
+  const proof = sourceCheckLabel(record);
+  // The recorded cause beats a generic guess: a refused stage is not always a bad signature.
+  const because = record.reason ? `: ${record.reason.replace(/\.$/, "")}.` : ".";
+  const message =
+    phase === "updated"
+      ? `Updated ${name} to ${to}${proof ? " · " + proof : ""}`
+      : phase === "undone"
+        ? `Restored ${name} ${from}`
+        : phase === "restored"
+          ? `${name} ${to} failed verification${because} Restored ${from}.`
+          : phase === "failed" && record.reason
+            ? `Couldn't install ${name} ${to}${because} Kept ${from}.`
+            : record.sourceRefused
+              ? `Couldn’t verify the source or signing identity for ${name} ${to}. Kept ${from}.`
+              : phase === "failed"
+                ? `Couldn't install ${name} ${to}. Kept ${from}.`
+                : `Could not verify ${name} after the update${because} Check the installation.`;
+  return {
+    status: ok ? "succeeded" : "failed",
+    startedAt: null,
+    finishedAt: at,
+    message,
+    output: null,
+    previousVersion: from,
+    ...(phase === "updated" ? { undoId: record.id } : {}),
+  };
+}
+
 function makeUpdateState(input: {
   readonly status: ServerProviderUpdateState["status"];
   readonly startedAt: string | null;
@@ -303,7 +352,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
   ) =>
     update.run
       ? update.run.pipe(
-          Effect.timeout(Duration.millis(UPDATE_TIMEOUT_MS)),
+          Effect.timeout(Duration.millis(update.timeoutMs ?? UPDATE_TIMEOUT_MS)),
           Effect.as({
             stdout: "",
             stderr: "",
@@ -410,13 +459,16 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         ? defaultInstanceIdForDriver(provider)
         : (target.instanceId ?? defaultInstanceIdForDriver(provider));
     const targetVersion = typeof target === "string" ? undefined : target.targetVersion;
+    const automatic = typeof target === "string" ? undefined : target.automatic;
+    const undoId = typeof target === "string" ? undefined : target.undoId;
+    const recoverId = typeof target === "string" ? undefined : target.recoverId;
     const targetKey = `instance:${instanceId}`;
     const capabilities = yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
       instanceId,
       provider,
     );
     const update = capabilities.update;
-    if (!update) {
+    if (!update || (undoId && (!update.installation || targetVersion || automatic))) {
       return yield* new ServerProviderUpdateError({
         provider,
         reason: "This provider does not support one-click updates.",
@@ -478,6 +530,110 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               );
             }
 
+            const installation = fresh.update.installation;
+            if (
+              update.installation &&
+              (!installation ||
+                installation.entry !== update.installation.entry ||
+                installation.root !== update.installation.root ||
+                installation.key !== update.installation.key)
+            ) {
+              // Accounts that share one install (e.g. two accounts on one CLI) are updated one after
+              // the other: the first one's update replaced it. Current now means done.
+              const { verifiedProviders } = yield* verifyRefreshedProvider(
+                provider,
+                fresh,
+                instanceId,
+              );
+              const current =
+                installation !== undefined &&
+                verifiedProviders.length > 0 &&
+                !verifiedProviders.some((verified) => isOutdatedProvider(verified));
+              return yield* finish(
+                makeUpdateState({
+                  status: current ? "succeeded" : "unchanged",
+                  startedAt,
+                  finishedAt: yield* nowIso,
+                  message: current ? "Provider updated." : "Provider installation changed.",
+                }),
+              );
+            }
+            const name =
+              (yield* providerRegistry.getProviders).find((p) => p.instanceId === instanceId)
+                ?.displayName ?? provider;
+            const publish = (record: RecordOfUpdate) =>
+              Effect.gen(function* () {
+                const checked = yield* providerRegistry
+                  .getProviderMaintenanceCapabilitiesForInstance(instanceId, provider, {
+                    fresh: true,
+                  })
+                  .pipe(Effect.option);
+                if (Option.isSome(checked) && providerRegistry.noteRelease)
+                  yield* providerRegistry.noteRelease(
+                    instanceId,
+                    checked.value,
+                    checked.value.latestVersion ?? null,
+                  );
+                if (providerRegistry.refreshHarnessModels)
+                  yield* providerRegistry.refreshHarnessModels(instanceId);
+                else yield* providerRegistry.refreshInstance(instanceId).pipe(Effect.ignore);
+                return yield* finish({ ...checkedState(record, name), startedAt });
+              });
+            if (recoverId) {
+              if (!installation)
+                return yield* finish(
+                  makeUpdateState({
+                    status: "failed",
+                    startedAt,
+                    finishedAt: yield* nowIso,
+                    message: "The installation changed during recovery.",
+                  }),
+                );
+              const record = yield* Effect.tryPromise({
+                try: async () => {
+                  const prior = await lastUpdate(installation);
+                  return prior?.id === recoverId ? recoverUpdate(installation) : prior;
+                },
+                catch: () =>
+                  new ProviderMaintenanceCommandError({
+                    message: "Interrupted update. Could not verify the previous release.",
+                    cause: undefined,
+                  }),
+              }).pipe(Effect.uninterruptible);
+              return record
+                ? yield* publish(record)
+                : yield* finish(
+                    makeUpdateState({
+                      status: "unchanged",
+                      startedAt,
+                      finishedAt: yield* nowIso,
+                      message: "No interrupted update.",
+                    }),
+                  );
+            }
+            if (undoId) {
+              if (!installation)
+                return yield* finish(
+                  makeUpdateState({
+                    status: "failed",
+                    startedAt,
+                    finishedAt: yield* nowIso,
+                    message: "No previous installation is available.",
+                  }),
+                );
+              yield* setRunningMessage("Checking the previous release");
+              return yield* publish(
+                yield* Effect.tryPromise({
+                  try: () => undoUpdate(installation, undoId),
+                  catch: () =>
+                    new ProviderMaintenanceCommandError({
+                      message:
+                        "Could not restore the previous release. Check the selected installation.",
+                      cause: undefined,
+                    }),
+                }).pipe(Effect.uninterruptible),
+              );
+            }
             const manifest = yield* manifestService.current;
             const candidateVersion =
               targetVersion ??
@@ -525,6 +681,102 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               /^v/,
               "",
             );
+            if (automatic) {
+              // Compare again under the same lock as Settings, after any manual
+              // update or change of the launcher. Never target an old release.
+              const changed =
+                !previousProvider?.enabled ||
+                !previousProvider.installed ||
+                previousVersion !== automatic.current ||
+                candidateVersion !== automatic.version ||
+                !isNewRelease(fresh, previousVersion, candidateVersion);
+              const active = command.allowDuringUse
+                ? []
+                : yield* providerRegistry.activeHarnesses ?? Effect.succeed(null);
+              if (
+                changed ||
+                isHarnessBusy(provider, yield* providerRegistry.getProviders, active)
+              ) {
+                return yield* finish(
+                  makeUpdateState({
+                    status: "unchanged",
+                    startedAt,
+                    finishedAt: yield* nowIso,
+                    message: changed
+                      ? "Installation or release changed."
+                      : "Waiting for active chats to finish.",
+                  }),
+                );
+              }
+            }
+            if (installation) {
+              if (
+                !previousVersion ||
+                !candidateVersion ||
+                targetVersion ||
+                !isNewRelease(fresh, previousVersion, candidateVersion)
+              ) {
+                return yield* finish(
+                  makeUpdateState({
+                    status: "unchanged",
+                    startedAt,
+                    finishedAt: yield* nowIso,
+                    message: "No newer checked release.",
+                  }),
+                );
+              }
+              yield* setRunningMessage(`Checking ${name} ${candidateVersion}`);
+              let attempted = false;
+              const record = yield* Effect.tryPromise({
+                try: async () => {
+                  const signal = AbortSignal.timeout(command.timeoutMs ?? 21 * 60_000);
+                  const pending = await recoverUpdate(installation);
+                  if (automatic && pending && skipRelease(pending, candidateVersion))
+                    return pending;
+                  attempted = true;
+                  return installRelease(
+                    installation,
+                    previousVersion,
+                    candidateVersion,
+                    async () => {
+                      if (!command.run)
+                        throw new ProviderMaintenanceCommandError({
+                          message: "Missing release selector.",
+                          cause: undefined,
+                        });
+                      await Effect.runPromise(command.run, { signal });
+                    },
+                    signal,
+                  );
+                },
+                catch: (cause) =>
+                  new ProviderMaintenanceCommandError({
+                    message: "Could not verify the selected provider installation.",
+                    cause,
+                  }),
+              }).pipe(Effect.uninterruptible);
+              // Only this attempt's outcome: a skipped release was logged when it failed.
+              if (attempted && record.phase !== "updated")
+                yield* Effect.logWarning("Provider update did not install", {
+                  instanceId,
+                  from: record.from,
+                  to: record.to,
+                  phase: record.phase,
+                  reason: record.reason ?? null,
+                });
+              return yield* publish(record);
+            }
+            // A third-party or explicitly pinned command is never an
+            // unattended installer, even if it has a manual Update button.
+            if (automatic)
+              return yield* finish(
+                makeUpdateState({
+                  status: "unchanged",
+                  startedAt,
+                  finishedAt: yield* nowIso,
+                  message: "Separate installation.",
+                }),
+              );
             // Keep the pre-update installer: a broken update may remove the
             // executable used to resolve ownership, prefix, and environment.
             const restore = previousVersion
@@ -552,6 +804,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               provider,
               { fresh: true },
             );
+            if (providerRegistry.noteRelease && verified.latestVersion) {
+              yield* providerRegistry.noteRelease(instanceId, verified, verified.latestVersion);
+            }
             const { verifiedProviders } = yield* verifyRefreshedProvider(
               provider,
               verified,
@@ -662,6 +917,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         const recordFailedUpdate = Effect.fn("ProviderMaintenanceRunner.recordFailedUpdate")(
           function* (cause: Cause.Cause<unknown>) {
             const failure = Cause.squash(cause);
+            yield* Effect.logWarning("Provider update failed", {
+              instanceId,
+              cause: Cause.pretty(cause),
+            });
             const startedAt = yield* Ref.get(startedAtRef);
             return yield* finish(
               makeUpdateState({
@@ -682,7 +941,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     return yield* commandCoordinator
       .withCommandLock({
         targetKey,
-        lockKey: update.lockKey,
+        // Settings, Undo and the unattended pass share one machine lock.
+        lockKey: update.installation ? "checked-harness-release" : update.lockKey,
         onQueued: setQueuedState,
         run: runProviderUpdate(),
       })
@@ -704,3 +964,200 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
 });
 
 export const layer = Layer.effect(ProviderMaintenanceRunner, make());
+
+export function isNewRelease(
+  capabilities: ProviderMaintenanceCapabilities,
+  current: string | null | undefined,
+  latest: string | null | undefined,
+) {
+  if (!current || !latest || !parseSemver(current) || !parseSemver(latest)) return false;
+  if (!/^\d+\.\d+\.\d+(?:-R\d+(?:\.\d+)?)?$/.test(latest)) return false;
+  return (capabilities.compareVersions ?? compareSemverVersions)(current, latest) < 0;
+}
+
+/** A second account may still be using the same executable. If a run has
+ * lost its instance mapping, wait rather than trying to guess the path. */
+export function isHarnessBusy(
+  driver: ProviderDriverKind,
+  all: readonly ServerProvider[],
+  active: readonly ProviderInstanceId[] | null,
+) {
+  return (
+    active === null ||
+    active.some((id) => {
+      const owner = all.find((p) => p.instanceId === id);
+      return !owner || owner.driver === driver;
+    })
+  );
+}
+
+export const checkInstalledHarnesses = (
+  registry: ProviderRegistry.ProviderRegistry["Service"],
+  runner: ProviderMaintenanceRunnerShape,
+  options: {
+    enabled: Effect.Effect<boolean>;
+    automatic: Effect.Effect<boolean>;
+    retryOnly?: ReadonlySet<ProviderInstanceId>;
+    observeRelease?: (id: ProviderInstanceId, version: string) => void;
+    refreshed?: Set<ProviderInstanceId>;
+  },
+) =>
+  Effect.gen(function* () {
+    const deferred = new Set<ProviderInstanceId>();
+    if (!(yield* options.enabled)) return deferred;
+    const automatic = yield* options.automatic;
+    const seen = new Set<string>();
+    const providers = yield* registry.getProviders;
+    for (const provider of providers) {
+      const id = provider.instanceId;
+      if (!provider.enabled || (options.retryOnly && !options.retryOnly.has(id))) continue;
+      yield* Effect.gen(function* () {
+        const capabilities = yield* registry.getProviderMaintenanceCapabilitiesForInstance(
+          id,
+          provider.driver,
+          { fresh: true },
+        );
+        // An interrupted activation may itself be why this provider is offline.
+        // Recover its previous launcher before considering a publisher update.
+        const update = capabilities.update;
+        const record = update?.installation
+          ? yield* Effect.tryPromise(() => lastUpdate(update.installation!))
+          : undefined;
+        if (record?.phase === "checking") {
+          yield* runner.updateProvider({
+            provider: provider.driver,
+            instanceId: id,
+            recoverId: record.id,
+          });
+          return;
+        }
+        if (!provider.installed || provider.availability === "unavailable") return;
+        const latest = yield* resolveLatestProviderVersion(capabilities);
+        if (latest) options.observeRelease?.(id, latest);
+        const current = (capabilities.installedVersion ?? provider.version)?.replace(/^v/, "");
+        if (registry.noteRelease && latest) yield* registry.noteRelease(id, capabilities, latest);
+        if (!update?.installation) return;
+        if (
+          record &&
+          provider.updateState?.status !== "running" &&
+          provider.updateState?.status !== "queued" &&
+          provider.updateState?.finishedAt !== record.at &&
+          (record.phase !== "updated" || current === record.to)
+        ) {
+          yield* registry.setProviderMaintenanceActionState({
+            instanceId: id,
+            action: "update",
+            state: checkedState(record, provider.displayName ?? provider.driver),
+          });
+        }
+        if (
+          !automatic ||
+          !current ||
+          !latest ||
+          skipRelease(record, latest) ||
+          !isNewRelease(capabilities, current, latest)
+        )
+          return;
+        const key = update.lockKey + "\0" + (capabilities.packageName ?? provider.driver);
+        if (seen.has(key)) return;
+        seen.add(key);
+        if (!update.allowDuringUse) {
+          const active = yield* registry.activeHarnesses ?? Effect.succeed(null);
+          if (isHarnessBusy(provider.driver, providers, active)) {
+            deferred.add(id);
+            return;
+          }
+        }
+        if (!(yield* options.enabled) || !(yield* options.automatic)) return;
+        const result = yield* runner.updateProvider({
+          provider: provider.driver,
+          instanceId: id,
+          automatic: { version: latest, current },
+        });
+        const updated = result.providers.find((p) => p.instanceId === id);
+        if (updated?.updateState?.status === "unchanged") deferred.add(id);
+        if (updated?.updateState?.status === "succeeded") {
+          options.refreshed?.add(id);
+          // Refresh the other account cards for this same binary, once.
+          for (const sibling of providers) {
+            if (sibling.instanceId === id || !sibling.enabled || sibling.driver !== provider.driver)
+              continue;
+            const other = yield* registry.getProviderMaintenanceCapabilitiesForInstance(
+              sibling.instanceId,
+              sibling.driver,
+            );
+            if (
+              other.update?.lockKey !== update.lockKey ||
+              other.packageName !== capabilities.packageName
+            )
+              continue;
+            if (registry.refreshHarnessModels)
+              yield* registry.refreshHarnessModels(sibling.instanceId);
+            else yield* registry.refreshInstance(sibling.instanceId);
+            options.refreshed?.add(sibling.instanceId);
+            if (registry.noteRelease)
+              yield* registry.noteRelease(sibling.instanceId, other, latest);
+          }
+        }
+      }).pipe(Effect.catchCause(() => Effect.logDebug("Couldn't check one installed harness.")));
+    }
+    return deferred;
+  });
+
+export const harnessCheckInterval = 30 * 60_000;
+
+export function observeHarnessReleases() {
+  const latest = new Map<ProviderInstanceId, string>();
+  let changed = false;
+  return {
+    note: (id: ProviderInstanceId, version: string) => {
+      const previous = latest.get(id);
+      if (previous && previous !== version) changed = true;
+      latest.set(id, version);
+    },
+    changed: () => {
+      const result = changed;
+      changed = false;
+      return result;
+    },
+  };
+}
+export const refreshHarnessCatalogs = (
+  registry: Pick<
+    ProviderRegistry.ProviderRegistry["Service"],
+    "getProviders" | "refreshHarnessModels"
+  >,
+  refreshed: ReadonlySet<ProviderInstanceId>,
+) =>
+  Effect.gen(function* () {
+    const refresh = registry.refreshHarnessModels;
+    if (!refresh) return;
+    const candidates = (yield* registry.getProviders).filter(
+      (p) =>
+        p.enabled &&
+        p.installed &&
+        p.availability !== "unavailable" &&
+        !refreshed.has(p.instanceId),
+    );
+    // Finish the plan accounts before polling gateways. Keep memory bounded
+    // even with several authenticated accounts for the same CLI.
+    for (const first of [true, false]) {
+      const group = candidates.filter(
+        (p) =>
+          (p.driver === "claudeAgent" ||
+            p.driver === "codex" ||
+            p.driver === "grok" ||
+            p.driver === "antigravity" ||
+            !!p.usageLimits?.windows.length) === first,
+      );
+      yield* Effect.forEach(group, (p) => refresh(p.instanceId).pipe(Effect.ignoreCause), {
+        concurrency: 2,
+        discard: true,
+      });
+    }
+  });
+
+/** One server lifetime. The caller also gives this exact runner to every
+ * Settings session, so manual and unattended requests share the install lock. */
+export const startAutoUpdates = (runner: ProviderMaintenanceRunnerShape) =>
+  Effect.void;

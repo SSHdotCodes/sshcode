@@ -865,6 +865,7 @@ it.effect.each([
       const stopped = yield* orchestrator.getThreadProjection(threadId);
       assert.equal(stopped.runs[0]?.automaticProviderRetry?.status, "cancelled");
       assert.equal(stopped.runs[0]?.delegatedCompletion?.disposition, "stopped");
+      assert.equal(stopped.runs[1]?.status, "queued");
       if (holdQueue) assert.equal(stopped.runs[1]?.queueHeld, true);
       const error = stopped.turnItems.find((item) => item.type === "error");
       assert.equal(

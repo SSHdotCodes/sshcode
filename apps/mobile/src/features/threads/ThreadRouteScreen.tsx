@@ -25,6 +25,8 @@ import { PendingAccountMoveNotice } from "./PendingAccountMoveNotice";
 import { PendingSendNotice } from "../connection/PendingSendNotice";
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import { generationsByRun } from "@t3tools/shared/generationRate";
+import { environmentPresentations } from "../../state/presentation";
+import { useEnvironmentDisplayLabel } from "../../state/environment-labels";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { buildProjectThreadStartTurnInput } from "../../lib/projectThreadStartTurn";
@@ -139,7 +141,10 @@ import {
   ThreadInspectorContentStack,
   type ThreadInspectorMode,
 } from "./thread-inspector-content-stack";
-import { threadRouteIsHydrating } from "./thread-route-hydration";
+import {
+  threadRouteIsHydrating,
+  threadUnavailablePresentation,
+} from "./thread-route-hydration";
 import { useThreadPromptLink } from "../prompt-links/useThreadPromptLink";
 import { ThreadHeader } from "./ThreadHeader";
 import { useThreadListActions } from "../home/useThreadListActions";
@@ -220,7 +225,9 @@ interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
 
 /** Shows recovery only after the target route has reached a terminal unavailable state. */
 function ThreadUnavailableScreen(props: {
-  readonly actionLabel: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly actionLabel: string | null;
   readonly onAction: () => void;
 }) {
   return (
@@ -236,10 +243,11 @@ function ThreadUnavailableScreen(props: {
         className="bg-screen flex-1 android:bg-transparent"
       >
         <EmptyState
-          title="Chat unavailable"
-          detail="This chat isn't on this phone yet. Pull down on Home to refresh."
-          actionLabel={props.actionLabel}
-          onAction={props.onAction}
+          title={props.title}
+          detail={props.detail}
+          {...(props.actionLabel === null
+            ? {}
+            : { actionLabel: props.actionLabel, onAction: props.onAction })}
         />
       </ScrollView>
     </ThreadRouteFallbackLayout>
@@ -278,6 +286,7 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
       : null,
   );
   const routeEnvironmentRuntime = useRemoteEnvironmentRuntime(environmentId);
+  const routeEnvironmentLabel = useEnvironmentDisplayLabel(environmentId);
   const routeEnvironmentShellState = useEnvironmentShellReadiness(environmentId);
   const { onReconnectEnvironment } = useRemoteConnections();
   const navigation = useNavigation();
@@ -322,9 +331,10 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
 
   return (
     <ThreadUnavailableScreen
-      actionLabel={
-        routeEnvironmentRuntime === null ? "Manage environments" : "Reconnect environment"
-      }
+      {...threadUnavailablePresentation({
+        environmentLabel: routeEnvironmentLabel,
+        runtime: routeEnvironmentRuntime,
+      })}
       onAction={() => {
         if (routeEnvironmentRuntime !== null) {
           onReconnectEnvironment(environmentId);
@@ -598,7 +608,9 @@ function ThreadRouteContent(
       return undefined;
     }
     return {
+      connected: selectedThreadDetailState.status === "live",
       hasMoreHistory: history.hasMoreHistory,
+      historyCursor: history.historyCursor,
       loading: history.loading,
       error: history.error,
       onLoadEarlier: () => {
@@ -608,7 +620,12 @@ function ThreadRouteContent(
         });
       },
     };
-  }, [loadEarlierHistory, selectedThread, selectedThreadDetailState.history]);
+  }, [
+    loadEarlierHistory,
+    selectedThread,
+    selectedThreadDetailState.history,
+    selectedThreadDetailState.status,
+  ]);
   const navigation = useNavigation();
   const openPullRequest = useOpenPullRequest();
   const mergeBack = useAtomCommand(threadEnvironment.mergeBack, "merge thread back");

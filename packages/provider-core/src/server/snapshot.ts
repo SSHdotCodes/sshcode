@@ -14,6 +14,18 @@ export interface ManagedServerProvider {
   }) => Effect.Effect<ProviderMaintenanceCapabilities>;
   readonly getSnapshot: Effect.Effect<ServerProvider>;
   readonly refresh: Effect.Effect<ServerProvider>;
+  /**
+   * Background refresh that preserves periodic unchanged-check backoff.
+   * Falls back to `refresh` when a provider does not implement it.
+   */
+  readonly refreshBackground?: Effect.Effect<ServerProvider>;
+  /**
+   * Refresh only usage limits when the provider reads them separately from its
+   * main health probe, awaiting the reading without restarting enrichment.
+   */
+  readonly refreshUsageLimits?: Effect.Effect<ServerProvider>;
+  /** Mark any in-flight refresh stale so the next refresh does not coalesce with it. */
+  readonly invalidate?: Effect.Effect<void>;
   /** Recheck rate-limited usage on an explicit refresh of the limits view. */
   readonly refreshUsage?: Effect.Effect<void>;
   readonly streamChanges: Stream.Stream<ServerProvider>;

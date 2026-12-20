@@ -14,7 +14,7 @@ function threadItem(
   id: string,
   overrides: Parameters<typeof makeThreadShellFixture>[0] = {},
   pinned = false,
-): ThreadListV2ListItem {
+): Extract<ThreadListV2ListItem, { readonly type: "v2-thread" }> {
   const thread = makeThreadShellFixture({
     id: ThreadId.make(id),
     title: `Chat ${id}`,
@@ -241,6 +241,31 @@ describe("matchExcerpt", () => {
     expect(matchExcerpt("short boxes", "boxes")).toBe("short boxes");
     expect(matchExcerpt("a long run of words before the painted   boxes here", "BOXES")).toBe(
       "…painted boxes here",
+    );
+  });
+});
+
+describe("session box face stability", () => {
+  it("preserves the face already assigned against the full chat list", () => {
+    const first = {
+      ...threadItem("first", { title: "qa:long first", createdAt: "2026-06-01T10:01:00.000Z" }),
+      face: "topic-test-2" as const,
+    };
+    const second = {
+      ...threadItem("second", { title: "qa:long second", createdAt: "2026-06-01T10:02:00.000Z" }),
+      face: "topic-test-3" as const,
+    };
+    const items = buildSessionBoxListItems({
+      items: [first, second],
+      columns: 3,
+      now: Date.parse("2026-06-02T10:00:00.000Z"),
+    });
+    const entries = items.flatMap((item) => (item.type === "box-row" ? item.entries : []));
+    expect(entries.find((entry) => entry.thread.id === first.item.thread.id)?.box.face).toBe(
+      "topic-test-2",
+    );
+    expect(entries.find((entry) => entry.thread.id === second.item.thread.id)?.box.face).toBe(
+      "topic-test-3",
     );
   });
 });

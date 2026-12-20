@@ -229,6 +229,7 @@ describe("desktop app control server", () => {
       });
       const webContents = Object.assign(new NodeEvents.EventEmitter(), {
         isDestroyed: () => false,
+        getURL: () => "t3code://app/",
         send: (channel: string) => {
           if (channel === DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL) resolveDispatched();
         },
@@ -239,6 +240,7 @@ describe("desktop app control server", () => {
           Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
             stateDir,
             platform,
+            isDevelopment: false,
           } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
         ),
         Layer.provide(
@@ -279,5 +281,198 @@ describe("desktop app control server", () => {
         expect(webContents.listenerCount("render-process-gone")).toBe(0);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses to register or dispatch to an untrusted origin or missing getURL", () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const userId = yield* HostProcess.UserId;
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-app-untrusted-origin-" });
+      const stateDir = NodePath.join(root, "userdata");
+      const target = makeTarget(stateDir, platform, userId);
+
+      let currentUrl: string | undefined = "https://evil.example/";
+      let includeGetUrl = true;
+      const sent: DesktopAppActivationRequest[] = [];
+      const webContents = Object.assign(new NodeEvents.EventEmitter(), {
+        isDestroyed: () => false,
+        get getURL() {
+          return includeGetUrl ? () => currentUrl : undefined;
+        },
+        send: (channel: string, payload: DesktopAppActivationRequest) => {
+          if (channel === DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL) sent.push(payload);
+        },
+      });
+
+      const layer = DesktopAppActivation.layer.pipe(
+        Layer.provide(
+          Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+            stateDir,
+            platform,
+            isDevelopment: false,
+          } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+        ),
+        Layer.provide(
+          Layer.succeed(DesktopWindow.DesktopWindow, {
+            activate: Effect.void,
+          } as unknown as DesktopWindow.DesktopWindow["Service"]),
+        ),
+        Layer.provide(
+          Layer.succeed(ElectronWindow.ElectronWindow, {
+            main: Effect.succeedSome({ webContents } as unknown as Electron.BrowserWindow),
+          } as unknown as ElectronWindow.ElectronWindow["Service"]),
+        ),
+        Layer.provide(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const activation = yield* DesktopAppActivation.DesktopAppActivation;
+        yield* activation.start;
+
+        for (const untrustedUrl of [
+          "https://evil.example/",
+          "file:///etc/passwd",
+          "data:text/html,hi",
+          "about:blank",
+          "t3code://evil/",
+          "t3code-dev://app/",
+        ]) {
+          currentUrl = untrustedUrl;
+          yield* activation.setRendererReady(true);
+          expect(webContents.listenerCount("did-start-navigation")).toBe(0);
+        }
+
+        // Missing getURL fails closed rather than bypassing the origin check.
+        includeGetUrl = false;
+        yield* activation.setRendererReady(true);
+        expect(webContents.listenerCount("did-start-navigation")).toBe(0);
+
+        // Start a request while unregistered, verify nothing was sent, then cancel via disconnect.
+        const socket = NodeNet.createConnection(target.address);
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              socket.once("error", reject);
+              socket.once("connect", () => {
+                socket.write(`${JSON.stringify(request("denied-origin", platform))}\n`, () => {
+                  socket.destroy();
+                  resolve();
+                });
+              });
+            }),
+        );
+        expect(sent).toEqual([]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "delivers requests for a trusted origin and immediately fails in-flight requests on navigation or origin drift",
+    () =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const userId = yield* HostProcess.UserId;
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-app-trusted-nav-" });
+        const stateDir = NodePath.join(root, "userdata");
+        const target = makeTarget(stateDir, platform, userId);
+
+        let currentUrl = "t3code://app/chat";
+        const sent: DesktopAppActivationRequest[] = [];
+        let onDispatched: ((payload: DesktopAppActivationRequest) => void) | undefined;
+        const webContents = Object.assign(new NodeEvents.EventEmitter(), {
+          isDestroyed: () => false,
+          getURL: () => currentUrl,
+          send: (channel: string, payload: DesktopAppActivationRequest) => {
+            if (channel === DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL) {
+              sent.push(payload);
+              onDispatched?.(payload);
+            }
+          },
+        });
+
+        const layer = DesktopAppActivation.layer.pipe(
+          Layer.provide(
+            Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+              stateDir,
+              platform,
+              isDevelopment: false,
+            } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+          ),
+          Layer.provide(
+            Layer.succeed(DesktopWindow.DesktopWindow, {
+              activate: Effect.void,
+            } as unknown as DesktopWindow.DesktopWindow["Service"]),
+          ),
+          Layer.provide(
+            Layer.succeed(ElectronWindow.ElectronWindow, {
+              main: Effect.succeedSome({ webContents } as unknown as Electron.BrowserWindow),
+            } as unknown as ElectronWindow.ElectronWindow["Service"]),
+          ),
+          Layer.provide(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const activation = yield* DesktopAppActivation.DesktopAppActivation;
+          yield* activation.start;
+          yield* activation.setRendererReady(true);
+
+          // 1. Trusted origin: request is delivered and completes normally.
+          const delivered = new Promise<DesktopAppActivationRequest>((resolve) => {
+            onDispatched = resolve;
+          });
+          const okResponse = exchange(target.address, request("trusted-ok", platform));
+          const received = yield* Effect.promise(() => delivered);
+          expect(received.requestId).toBe("trusted-ok");
+          yield* activation.complete({
+            version: 1,
+            requestId: "trusted-ok",
+            ok: true,
+            projectId: ProjectId.make("project-1"),
+            threadId: ThreadId.make("thread-1"),
+          });
+          expect(yield* Effect.promise(() => okResponse)).toMatchObject({
+            ok: true,
+            requestId: "trusted-ok",
+          });
+
+          // 2. Navigating away mid-request immediately fails in-flight request with renderer-unavailable.
+          const midFlightDispatched = new Promise<DesktopAppActivationRequest>((resolve) => {
+            onDispatched = resolve;
+          });
+          const navResponse = exchange(target.address, request("mid-flight-nav", platform));
+          yield* Effect.promise(() => midFlightDispatched);
+          currentUrl = "https://evil.example/";
+          webContents.emit("did-start-navigation", {
+            isMainFrame: true,
+            isSameDocument: false,
+            url: currentUrl,
+          });
+          expect(yield* Effect.promise(() => navResponse)).toMatchObject({
+            ok: false,
+            requestId: "mid-flight-nav",
+            code: "renderer-unavailable",
+          });
+          expect(webContents.listenerCount("did-start-navigation")).toBe(0);
+
+          // 3. Origin drift before dispatch (without a navigation event) fails closed before send.
+          currentUrl = "t3code://app/chat";
+          yield* activation.setRendererReady(true);
+          const sentCountBeforeDrift = sent.length;
+          currentUrl = "file:///etc/passwd";
+          const driftedResponse = exchange(
+            target.address,
+            request("drifted-before-send", platform),
+          );
+          expect(yield* Effect.promise(() => driftedResponse)).toMatchObject({
+            ok: false,
+            requestId: "drifted-before-send",
+            code: "renderer-unavailable",
+          });
+          expect(sent.length).toBe(sentCountBeforeDrift);
+          expect(webContents.listenerCount("did-start-navigation")).toBe(0);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

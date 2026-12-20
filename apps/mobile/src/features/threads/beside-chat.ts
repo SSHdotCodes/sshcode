@@ -1,11 +1,18 @@
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
+import * as DateTime from "effect/DateTime";
 
 /** Follow the chat's visible timeline, never the raw event log or reasoning. */
 export function besideMessages(
   data: Pick<OrchestrationV2ThreadProjection, "visibleTurnItems" | "messages">,
 ) {
-  const rows: { id: string; mine: boolean; text: string; streaming: boolean }[] = [];
+  const rows: {
+    id: string;
+    mine: boolean;
+    text: string;
+    streaming: boolean;
+    startedAt: number | null;
+  }[] = [];
   const bodies = new Map(data.messages.map((m) => [m.id, m.text]));
   for (let i = data.visibleTurnItems.length - 1; i >= 0 && rows.length < 24; i--) {
     const item = data.visibleTurnItems[i]!.item;
@@ -19,11 +26,13 @@ export function besideMessages(
       continue;
     const text = (item.text || bodies.get(item.messageId) || "").trim();
     if (!text) continue;
+    const streaming = item.type === "assistant_message" && item.streaming;
     rows.push({
       id: item.messageId,
       mine: item.type === "user_message",
       text,
-      streaming: item.type === "assistant_message" && item.streaming,
+      streaming,
+      startedAt: streaming && item.startedAt ? DateTime.toEpochMillis(item.startedAt) : null,
     });
   }
   return rows;

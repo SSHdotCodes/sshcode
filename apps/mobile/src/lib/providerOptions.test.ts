@@ -3,7 +3,12 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { ProviderInstanceId, type ModelCapabilities } from "@t3tools/contracts";
 
-import { fastModeControl, modelTraits, resolveProviderOptionDescriptors } from "./providerOptions";
+import {
+  composerModelTraits,
+  fastModeControl,
+  modelTraits,
+  resolveProviderOptionDescriptors,
+} from "./providerOptions";
 
 const CODEX_CAPABILITIES: ModelCapabilities = {
   optionDescriptors: [
@@ -31,6 +36,40 @@ const CODEX_CAPABILITIES: ModelCapabilities = {
 };
 
 describe("mobile provider options", () => {
+  it.each(["low", undefined])(
+    "draws the Default gauge from this account's effort after a low turn (native %s)",
+    (nativeValue) => {
+      const selection = {
+        instanceId: ProviderInstanceId.make("claudeAgent_work"),
+        model: "claude-opus-5-5",
+      };
+      const low = { ...selection, options: [{ id: "effort", value: "low" }] };
+      const capabilities: ModelCapabilities = {
+        optionDescriptors: [
+          {
+            id: "effort",
+            type: "select",
+            label: "Effort",
+            nativeValue,
+            currentValue: "xhigh",
+            options: [
+              { id: "low", label: "Low" },
+              { id: "xhigh", label: "Extra High", isDefault: true },
+            ],
+          },
+        ],
+      };
+      expect(
+        composerModelTraits({ capabilities, selection, reportedSelection: low }).effort,
+      ).toMatchObject({ label: "XHigh", filledBars: 2, barCount: 2 });
+      expect(composerModelTraits({ capabilities, selection: low }).effort).toMatchObject({
+        label: "Low",
+        filledBars: 1,
+        barCount: 2,
+      });
+    },
+  );
+
   it("shows an ACP Speed (Devin's Lightning) as the fast switch under its own name", () => {
     const control = fastModeControl({
       id: "speed",

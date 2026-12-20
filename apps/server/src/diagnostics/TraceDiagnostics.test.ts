@@ -396,4 +396,42 @@ describe("TraceDiagnostics", () => {
       );
     }),
   );
+
+  it.effect("redacts secret-looking argv, headers, and URL tokens in causes and warning logs", () =>
+    Effect.sync(() => {
+      const marker = "synthetic-trace-secret-776655";
+      const diagnostics = aggregateLines([
+        record({
+          name: "ProcessRunner.exec",
+          traceId: "trace-redacted",
+          spanId: "span-redacted",
+          startMs: 1_000,
+          durationMs: 25,
+          exit: {
+            _tag: "Failure",
+            cause: `curl --api-key ${marker} https://user:${marker}@example.com/api/webhooks/${marker}?token=${marker}`,
+          },
+          events: [
+            {
+              name: `retry failed with Authorization: Bearer ${marker} and OPENAI_API_KEY=${marker}`,
+              timeUnixNano: ns(1_010),
+              attributes: { "effect.logLevel": "Error" },
+            },
+          ],
+        }),
+      ]);
+
+      const cause = diagnostics.latestFailures[0]?.cause ?? "";
+      const logMessage = diagnostics.latestWarningAndErrorLogs[0]?.message ?? "";
+      assert.isFalse(cause.includes(marker));
+      assert.isFalse(logMessage.includes(marker));
+      assert.include(cause, "--api-key [REDACTED]");
+      assert.include(
+        cause,
+        "https://[REDACTED]@example.com/api/webhooks/[REDACTED]?token=[REDACTED]",
+      );
+      assert.include(logMessage, "Authorization: Bearer [REDACTED]");
+      assert.include(logMessage, "OPENAI_API_KEY=[REDACTED]");
+    }),
+  );
 });

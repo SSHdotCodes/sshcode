@@ -5,11 +5,14 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { unavailableGoogleLimits } from "@t3tools/shared/usageLimits";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { formatOutOfCredit } from "@t3tools/client-runtime/providerHealth";
 import { accountUnavailable } from "../provider/accountAvailability.ts";
-import { collectUsageLimits } from "./OrchestratorUsageLimits.ts";
+import { collectUsageLimits, UsageLimitsResult } from "./OrchestratorUsageLimits.ts";
+
+const decodeUsageLimits = Schema.decodeUnknownSync(UsageLimitsResult);
 
 describe("usage limits report", () => {
   const checkedAt = "2026-11-10T12:00:00.000Z";
@@ -50,6 +53,8 @@ describe("usage limits report", () => {
     );
     expect(result.providers[0]?.windows[0]).toMatchObject({ runOutInMinutes: minutes });
     expect(result.providers[0]?.windows[0]?.recentPercentPerHour).toBe(recentPercentPerHour);
+    expect(result.providers[0]?.pace?.pointsPerHour).toBe(recentPercentPerHour);
+    expect(result.providers[0]?.pace?.note).toContain(`runs out in ${minutes} min`);
   });
 
   it.each([
@@ -69,10 +74,30 @@ describe("usage limits report", () => {
     ).toBeUndefined();
   });
 
+  it("keeps forecast inputs out of the tool result after a flat interval", () => {
+    const paused = { ...window, recentPercentPerHour: undefined, recentUsageFlat: true as const };
+    const result = collectUsageLimits(
+      [{ ...provider, usageLimits: { checkedAt, windows: [paused] } }],
+      [],
+      now,
+      {},
+    );
+    expect(result.providers[0]?.windows[0]).not.toHaveProperty("recentUsageFlat");
+    expect(result.providers[0]?.windows[0]).not.toHaveProperty("recentPaceComparison");
+    expect(result.providers[0]?.windows[0]).not.toHaveProperty("dailyRise");
+    expect(result.providers[0]?.windows[0]?.runOutInMinutes).toBeUndefined();
+    expect(result.providers[0]?.pace).toEqual({
+      note: "Weekly Fable: no rise in at least 30 min.",
+      label: "Weekly Fable",
+    });
+  });
+
   it("does not present a stale estimate as current pace", () => {
     const row = collectUsageLimits([provider], [], now + 11 * 60_000, {}).providers[0];
     expect(row?.stale).toBe(true);
     expect(row?.windows[0]?.runOutInMinutes).toBeUndefined();
+    expect(row?.windows[0]?.recentPercentPerHour).toBe(13);
+    expect(row?.pace).toEqual({ note: "Stale reading; pace is not current." });
   });
 
   it("reports why native and hub Google plans have no windows, even after a day", () => {
@@ -101,6 +126,7 @@ describe("usage limits report", () => {
           message: "Google doesn't share limits with apps yet",
         },
       });
+      expect(plan).not.toHaveProperty("pace");
     }
   });
 
@@ -122,6 +148,11 @@ describe("usage limits report", () => {
       {},
     );
     expect(result.sources[0]?.accounts[0]?.windows[0]?.runOutInMinutes).toBe(60);
+    expect(result.sources[0]?.accounts[0]?.pace).toMatchObject({
+      label: "Weekly Fable",
+      pointsPerHour: 13,
+      runsOutAt: "2026-11-10T13:00:00.000Z",
+    });
   });
 
   it("reports account failure even without a quota reading", () => {
@@ -264,6 +295,12 @@ describe("usage limits report", () => {
                 runOutInMinutes: 60,
               },
             ],
+            pace: {
+              note: "Weekly Fable: 13 percentage points/h, runs out in 60 min, before its reset.",
+              label: "Weekly Fable",
+              pointsPerHour: 13,
+              runsOutAt: "2026-11-10T13:00:00.000Z",
+            },
           },
         ],
         sources: [],
@@ -298,5 +335,387 @@ describe("usage limits report", () => {
         new TextEncoder().encode(JSON.stringify(note)).length,
     );
     expect(addedBytes).toBe(54);
+  });
+
+  it("keeps pace on the usage_limits contract", () => {
+    const result = collectUsageLimits([provider], [], now, {});
+    expect(decodeUsageLimits(result).providers[0]?.pace).toEqual(result.providers[0]?.pace);
+  });
+
+  it("projects exhaustion past three hours without a minute count", () => {
+    const row = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: { checkedAt, windows: [{ ...window, recentPercentPerHour: 4 }] },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0];
+    expect(row?.windows[0]?.runOutInMinutes).toBeUndefined();
+    expect(row?.pace).toEqual({
+      note: "Weekly Fable: 4 percentage points/h, runs out before its reset.",
+      label: "Weekly Fable",
+      pointsPerHour: 4,
+      runsOutAt: "2026-11-10T15:15:00.000Z",
+    });
+  });
+
+  it.each([
+    {
+      name: "lands on the reset",
+      resetsAt: "2026-11-10T13:00:00.000Z",
+      runsOut: false,
+    },
+    {
+      name: "lands one millisecond after the projected empty time",
+      resetsAt: "2026-11-10T13:00:00.001Z",
+      runsOut: true,
+    },
+  ])("treats a reset boundary as $name", ({ resetsAt, runsOut }) => {
+    const pace = collectUsageLimits(
+      [{ ...provider, usageLimits: { checkedAt, windows: [{ ...window, resetsAt }] } }],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(pace?.runsOutAt).toBe(runsOut ? "2026-11-10T13:00:00.000Z" : undefined);
+    expect(pace?.note).toContain(runsOut ? "runs out in 60 min" : "unused allowance expires");
+    expect(pace?.note).not.toContain(runsOut ? "unused allowance" : "runs out");
+  });
+
+  it("calls a passed reset stale and drops its pace figures", () => {
+    const row = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [{ ...window, resetsAt: "2026-11-10T11:59:00.000Z" }],
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0];
+    expect(row?.stale).toBe(true);
+    expect(row?.windows[0]?.runOutInMinutes).toBeUndefined();
+    expect(row?.pace).toEqual({ note: "Stale reading; pace is not current." });
+  });
+
+  it("names session and weekly pace separately", () => {
+    const pace = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session" as const,
+                label: "Session",
+                usedPercent: 90,
+                recentPercentPerHour: 20,
+                resetsAt: "2026-11-10T18:00:00.000Z",
+              },
+              window,
+            ],
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(pace).toMatchObject({
+      label: "Session",
+      pointsPerHour: 20,
+      runsOutAt: "2026-11-10T12:30:00.000Z",
+    });
+    expect(pace?.note).toBe(
+      "Session: 20 percentage points/h, runs out in 30 min, before its reset. Weekly Fable: 13 percentage points/h, runs out in 60 min, before its reset.",
+    );
+    expect(pace?.note).not.toContain("33");
+    const capped = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [1, 2, 3].map((index) => ({
+              id: `extra-${index}`,
+              kind: "weekly" as const,
+              label: `Plan ${index}`,
+              usedPercent: 80,
+              recentPercentPerHour: index,
+              resetsAt: "2026-11-12T12:00:00.000Z",
+            })),
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(capped?.label).toBe("Plan 3");
+    expect(capped?.pointsPerHour).toBe(3);
+    expect(capped?.note).toContain("Plan 3:");
+    expect(capped?.note).toContain("Plan 2:");
+    expect(capped?.note).toContain("1 more window has measured pace.");
+    expect(capped?.note).not.toContain("Plan 1:");
+  });
+
+  it("reports each plan and each matching account on its own", () => {
+    const codex: ServerProvider = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Codex",
+      usageLimits: {
+        checkedAt,
+        windows: [{ ...window, label: "Weekly Codex", recentPercentPerHour: 5, usedPercent: 50 }],
+      },
+    };
+    const report = collectUsageLimits(
+      [provider, codex],
+      [
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy",
+          label: "Hub",
+          checkedAt,
+          accounts: [
+            {
+              id: "person@example.com",
+              driver: provider.driver,
+              email: "person@example.com",
+              usageLimits: {
+                checkedAt,
+                credentialFingerprint: "fingerprint-secret",
+                windows: [window],
+                resetCredits: {
+                  availableCount: 1,
+                  nextExpiresAt: "2026-11-10T14:00:00.000Z",
+                  nextCreditId: "credit-secret",
+                },
+              },
+            },
+            {
+              id: "same-numbers",
+              driver: provider.driver,
+              usageLimits: {
+                checkedAt,
+                credentialFingerprint: "other-fingerprint",
+                windows: [window],
+              },
+            },
+          ],
+        },
+      ],
+      now,
+      {},
+    );
+    expect(report.providers.map((row) => row.pace?.label)).toEqual([
+      "Weekly Fable",
+      "Weekly Codex",
+    ]);
+    expect(report.providers[1]?.pace?.pointsPerHour).toBe(5);
+    expect(report.sources[0]?.accounts).toHaveLength(2);
+    expect(report.sources[0]?.accounts.map((account) => account.pace?.pointsPerHour)).toEqual([
+      13, 13,
+    ]);
+    const leaked = JSON.stringify(report.sources[0]?.accounts.map((account) => account.pace));
+    expect(leaked).not.toContain("person@example.com");
+    expect(leaked).not.toContain("fingerprint-secret");
+    expect(leaked).not.toContain("credit-secret");
+    expect(leaked).not.toContain("switch");
+  });
+
+  it("says when a reading has no usable samples", () => {
+    const limits = (windows: ServerProvider["usageLimits"]) =>
+      collectUsageLimits([{ ...provider, usageLimits: windows }], [], now, {}).providers[0]?.pace;
+    expect(
+      limits({ checkedAt, windows: [{ ...window, recentPercentPerHour: undefined }] }),
+    ).toEqual({ note: "No measured pace history." });
+    expect(
+      limits({
+        checkedAt,
+        windows: [
+          {
+            ...window,
+            recentPercentPerHour: undefined,
+            recentPaceComparison: { previous: 0, latest: 0 },
+          },
+        ],
+      }),
+    ).toEqual({ note: "No measured pace history." });
+    expect(
+      limits({
+        checkedAt,
+        windows: [{ ...window, id: "spent", usedPercent: 100, limited: true }],
+      }),
+    ).toBeUndefined();
+  });
+
+  it("quotes a half-hour comparison when an hour rate was not measured", () => {
+    const pace = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                ...window,
+                recentPercentPerHour: undefined,
+                recentPaceComparison: { previous: 4, latest: 16 },
+                modelIds: ["claude-opus-secret"],
+              },
+            ],
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(pace).toEqual({
+      note: "Weekly Fable: Picking up, 4 → 16 percentage points/h.",
+      label: "Weekly Fable",
+    });
+    expect(JSON.stringify(pace)).not.toContain("claude-opus-secret");
+    const similar = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                ...window,
+                recentPercentPerHour: undefined,
+                recentPaceComparison: { previous: 4, latest: 6 },
+              },
+            ],
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(similar?.note).toBe("Weekly Fable: Similar pace, 4 → 6 percentage points/h.");
+    expect(similar).not.toHaveProperty("pointsPerHour");
+  });
+
+  it("names a flat allowance that expires at a near reset", () => {
+    const soon = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                ...window,
+                recentPercentPerHour: undefined,
+                recentUsageFlat: true,
+                resetsAt: "2026-11-10T14:00:00.000Z",
+              },
+            ],
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(soon).toEqual({
+      note: "Weekly Fable: no rise in at least 30 min, unused allowance expires at the reset.",
+      label: "Weekly Fable",
+      unusedExpiresAt: "2026-11-10T14:00:00.000Z",
+    });
+  });
+
+  it("withholds pace figures while a probe is in progress or failed", () => {
+    const refreshing = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: { checkedAt, refreshing: true, windows: [window] },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0];
+    expect(refreshing?.windows[0]?.recentPercentPerHour).toBe(13);
+    expect(refreshing?.pace).toEqual({ note: "Stale reading; pace is not current." });
+    const failed = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [window],
+            unavailable: { reason: "probeFailed" },
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(failed).toEqual({ note: "Limits unavailable; pace is not current." });
+  });
+
+  it("mentions a banked reset only when it expires within 12 hours", () => {
+    const soon = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [{ ...window, recentPercentPerHour: undefined }],
+            resetCredits: {
+              availableCount: 2,
+              nextExpiresAt: "2026-11-10T18:00:00.000Z",
+              nextCreditId: "credit-secret",
+            },
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(soon).toEqual({
+      note: "2 unused banked resets expire soon.",
+      unusedExpiresAt: "2026-11-10T18:00:00.000Z",
+    });
+    expect(JSON.stringify(soon)).not.toContain("credit-secret");
+    const later = collectUsageLimits(
+      [
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [{ ...window, recentPercentPerHour: undefined }],
+            resetCredits: {
+              availableCount: 1,
+              nextExpiresAt: "2026-11-12T12:00:00.000Z",
+            },
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    ).providers[0]?.pace;
+    expect(later).toEqual({ note: "No measured pace history." });
   });
 });

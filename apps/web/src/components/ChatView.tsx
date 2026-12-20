@@ -1,3 +1,5 @@
+import { isPersonalPickerThread, rememberedOptionsForModel } from "@t3tools/shared/harnessDefaults";
+import { autoTaskKind } from "@t3tools/shared/autoModel/taskKind";
 import type { AccountTipThread } from "@t3tools/client-runtime/plan-tip";
 import { downloadEnvironmentFile } from "../lib/environmentDownload";
 import { isEncryptedEnvironmentUrl } from "../lib/environmentFetch";
@@ -53,6 +55,7 @@ import { useTimelineMessageArrivals } from "./chat/useTimelineMessageArrivals";
 import type { TimelinePromptNavigation } from "./chat/useTimelinePromptNavigation";
 import { PendingAccountMoveNotice } from "./chat/PendingAccountMoveNotice";
 import { usageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
+import { environmentRecoveryBannerItem } from "./chat/EnvironmentRecovery";
 import {
   reconcileHeldWorktreeSetup,
   resolveBackgroundDraftWorkspaceOptions,
@@ -105,7 +108,7 @@ import {
 } from "./ChatView.logic";
 import { useLoadBalancedEnvironment } from "../hooks/useLoadBalancedEnvironment";
 import { useScratchProject } from "../hooks/useScratchProject";
-import { pickedScratchFolder } from "../lib/scratchFolder";
+import { isAppMadeFolder, pickedScratchFolder } from "../lib/scratchFolder";
 import { SideChatControl, useSideChat } from "./chat/SideChatPanel";
 import { useThreadVisitWatermark } from "../hooks/useThreadVisitWatermark";
 import { useCommittedRef } from "../hooks/useCommittedRef";
@@ -151,6 +154,7 @@ import {
   type EnvironmentId,
   type MessageId,
   type ModelSelection,
+  type ModelPickerChoice,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type ProjectScript,
   type ProjectId,
@@ -393,7 +397,7 @@ import {
   setActivePreviewTab,
   useThreadPreviewState,
 } from "../previewStateStore";
-import { BrowserSettingsReadError, openUrlInPreview } from "../browser/openFileInPreview";
+import { openUrlInPreview } from "../browser/openFileInPreview";
 import { resolveDiscoveredServerUrl } from "../browser/browserTargetResolver";
 import { previewRuntimeTabId } from "../browser/previewRuntimeTabId";
 import { addBrowserSurface } from "./preview/addBrowserSurface";
@@ -441,7 +445,6 @@ import {
   SquareIcon,
   TargetIcon,
   TriangleAlertIcon,
-  WifiOffIcon,
 } from "lucide-react";
 import { cn, randomUUID } from "~/lib/utils";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
@@ -580,7 +583,12 @@ import {
 import { environmentShell } from "../state/shell";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { createPageScrollController, type PageScrollKey } from "./chat/pageScrollController";
-import { createUpwardScrollDetector, isTimelineScrollTarget } from "./chat/timelineScrollTarget";
+import {
+  createUpwardScrollDetector,
+  createUpwardWheelIntent,
+  isTimelineScrollTarget,
+  timelineFrameHasInput,
+} from "./chat/timelineScrollTarget";
 import newChatStyles from "./chat/NewChatDashboard.module.css";
 import { ChatDitherBackdrop, NewChatBackdrop, NewChatDashboard } from "./chat/NewChatDashboard";
 import { chatBackdropMood } from "@t3tools/client-runtime/new-chat-dashboard";
@@ -620,6 +628,7 @@ import {
   resolveScrollToEndClearance,
 } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+import { sessionConfiguration } from "@t3tools/client-runtime/state/harness-comparison";
 import {
   threadHasMedia,
   threadMediaIndex,
@@ -729,7 +738,7 @@ import {
   shouldOpenProactivePullRequest,
   shouldRetargetThreadPullRequestPanel,
   shouldOpenProactiveTurnDiff,
-  shouldReleaseTimelineAnchorForToolActivity,
+  shouldReleaseTimelineAnchor,
   shouldRenderPreviewMiniPlayer,
   getStartedThreadModelChangeBlockReason,
   LAST_INVOKED_SCRIPT_BY_PROJECT_KEY,
@@ -1980,7 +1989,7 @@ export default function ChatView(props: ChatViewProps) {
     [environmentId, threadId],
   );
   const routeThreadKey = useMemo(() => scopedThreadKey(routeThreadRef), [routeThreadRef]);
-  const sideChat = useSideChat(routeThreadRef);
+  const sideChat = useSideChat(routeThreadRef, canOperateThread && routeKind !== "draft");
   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
   useLayoutEffect(() => {
     currentRouteThreadKeyRef.current = routeThreadKey;
@@ -2204,6 +2213,7 @@ export default function ChatView(props: ChatViewProps) {
     }
     return {
       hasMoreHistory: serverThreadHistory.hasMoreHistory,
+      historyCursor: serverThreadHistory.historyCursor,
       loading: serverThreadHistory.loading,
       error: serverThreadHistory.error,
       onLoadEarlier: (throughEntryId) => {
@@ -3437,17 +3447,21 @@ export default function ChatView(props: ChatViewProps) {
   };
   const handlePreparedPullRequestThreadStable = useStableCallback(handlePreparedPullRequestThread);
 
-  const { visitWatermark, lastDispatchedVisitRef, lastVisitDispatchAtRef } =
-    useThreadVisitWatermark(
-      routeThreadKey,
-      serverThread
-        ? (resolveThreadLastVisitedAt(serverThread.lastVisitedAt, activeThreadLocalLastVisitedAt) ??
-            null)
-        : undefined,
-    );
+  const {
+    visitWatermark,
+    visible: visitVisible,
+    lastDispatchedVisitRef,
+    lastVisitDispatchAtRef,
+  } = useThreadVisitWatermark(
+    routeThreadKey,
+    serverThread
+      ? (resolveThreadLastVisitedAt(serverThread.lastVisitedAt, activeThreadLocalLastVisitedAt) ??
+          null)
+      : undefined,
+  );
 
   useEffect(() => {
-    if (!serverThread?.id) return;
+    if (!serverThread?.id || !visitVisible) return;
     const threadUpdatedAt = Date.parse(serverThread.updatedAt);
     if (Number.isNaN(threadUpdatedAt)) return;
     const effectiveLastVisitedAt = resolveThreadLastVisitedAt(
@@ -3467,6 +3481,7 @@ export default function ChatView(props: ChatViewProps) {
       const dispatchKey = `${routeThreadKey}:${serverThread.updatedAt}`;
       if (lastDispatchedVisitRef.current === dispatchKey) return;
       const dispatch = () => {
+        if (document.visibilityState === "hidden") return;
         lastDispatchedVisitRef.current = dispatchKey;
         lastVisitDispatchAtRef.current = Date.now();
         void visitThreadMutation({
@@ -3507,6 +3522,7 @@ export default function ChatView(props: ChatViewProps) {
     serverThread?.lastVisitedAt,
     serverThread?.latestRun?.completedAt,
     serverThread?.updatedAt,
+    visitVisible,
     visitThreadMutation,
   ]);
 
@@ -3515,6 +3531,7 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+
   // A bot's home chat reads as a conversation with the bot. Derived from settings this view
   // already reads, so other chats gain no subscription and no render.
   const serverBots = serverBotsView(serverConfig);
@@ -3618,6 +3635,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const autoBalanceUpdateBanner = useAutoBalanceUpdateBanner(autoUpdateEnvironments);
   const versionMismatch = resolveServerConfigVersionMismatch(serverConfig);
+  const serverUpdateEnvironmentId = activeThread?.environmentId ?? null;
   const versionMismatchDismissKey =
     versionMismatch && activeThread
       ? buildVersionMismatchDismissalKey(activeThread.environmentId, versionMismatch)
@@ -3635,7 +3653,6 @@ export default function ChatView(props: ChatViewProps) {
     hasMultipleRegisteredEnvironments && activeThread
       ? `${environmentById.get(activeThread.environmentId)?.label ?? serverConfig?.environment.label ?? activeThread.environmentId} server`
       : "server";
-  const serverUpdateEnvironmentId = activeThread?.environmentId ?? null;
   const versionMismatchSelfUpdate = resolveServerSelfUpdateCapability(serverConfig);
   const versionMismatchInstallation = serverConfig?.environment.capabilities.serverInstallation;
   const versionMismatchDesktopAppUpdate = supportsDesktopAppUpdate(serverConfig);
@@ -3679,30 +3696,17 @@ export default function ChatView(props: ChatViewProps) {
     const suppressUnavailableBanner =
       environmentReconnecting && (updateRunning || !reconnectWarningGraceElapsed);
     if (activeEnvironmentUnavailableState && unavailableConnection && !suppressUnavailableBanner) {
-      items.push({
-        id: `environment-unavailable:${activeEnvironmentUnavailableState.environmentId}`,
-        variant: unavailableConnection.phase === "error" ? "error" : "warning",
-        icon: <WifiOffIcon />,
-        title: `${activeEnvironmentUnavailableState.label} is ${environmentReconnecting ? "reconnecting" : "offline"}`,
-        actions: (
-          <>
-            {!environmentReconnecting ? (
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() =>
-                  void handleReconnectActiveEnvironmentStable(
-                    activeEnvironmentUnavailableState.environmentId,
-                  )
-                }
-              >
-                Reconnect
-              </Button>
-            ) : null}
-            {disconnectAction}
-          </>
-        ),
+      const recoveryItem = environmentRecoveryBannerItem({
+        environmentId: activeEnvironmentUnavailableState.environmentId,
+        label: activeEnvironmentUnavailableState.label,
+        connection: unavailableConnection,
+        onRetry: () =>
+          void handleReconnectActiveEnvironmentStable(
+            activeEnvironmentUnavailableState.environmentId,
+          ),
+        extraActions: disconnectAction,
       });
+      if (recoveryItem) items.push(recoveryItem);
     }
     if (
       !automaticEnvironment &&
@@ -4334,6 +4338,27 @@ export default function ChatView(props: ChatViewProps) {
         ? null
         : (JSON.parse(activeContextWindowKey) as typeof rawActiveContextWindow),
     [activeContextWindowKey],
+  );
+  const chatSelection = activeThreadShell?.modelSelection;
+  const sessionDetails = useMemo(
+    () =>
+      chatSelection
+        ? sessionConfiguration(
+            serverConfig,
+            chatSelection,
+            reportedModelSelection,
+            activeContextProviderThread
+              ? (activeThreadLiveTokenUsage ?? activeContextProviderThread.contextUsage)
+              : null,
+          )
+        : null,
+    [
+      serverConfig,
+      chatSelection,
+      reportedModelSelection,
+      activeContextProviderThread,
+      activeThreadLiveTokenUsage,
+    ],
   );
   const pendingBackgroundTasks = useMemo(() => {
     if (serverProjection === null || serverProjection === undefined) {
@@ -6544,16 +6569,16 @@ export default function ChatView(props: ChatViewProps) {
       ...(profileId === undefined ? {} : { profileId }),
     }).then((result) => {
       if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
+      // Every refusal needs a visible answer: a non-owner connection, a host
+      // whose browser cannot start, or unreadable settings all end here.
       const error = squashAtomCommandFailure(result);
-      if (error instanceof BrowserSettingsReadError) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Unable to open browser",
-            description: error.message,
-          }),
-        );
-      }
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Unable to open browser",
+          description: error instanceof Error ? error.message : "The browser could not be opened.",
+        }),
+      );
     });
   };
   const createBrowserSurfaceStable = useStableCallback(createBrowserSurface);
@@ -7594,7 +7619,12 @@ export default function ChatView(props: ChatViewProps) {
     // The anchored end space must be gone before the scroll measures, or the
     // list lands short of the real end (#6519).
     requestAnimationFrame(() => {
-      void legendListRef.current?.scrollToEnd?.({ animated });
+      if (
+        currentRouteThreadKeyRef.current === routeThreadKey &&
+        timelineScrollModeRef.current === "following-end"
+      ) {
+        void legendListRef.current?.scrollToEnd?.({ animated });
+      }
     });
   };
   const scrollToEndStable = useStableCallback(scrollToEnd);
@@ -7631,6 +7661,7 @@ export default function ChatView(props: ChatViewProps) {
           resolveTimelineIsAtEnd(legendListRef.current?.getState()) === false;
         // Only an upward wheel is a navigation intent; wheeling down while
         // following either does nothing (at the end) or moves toward it.
+        const upwardWheelIntent = createUpwardWheelIntent();
         const handleWheel = (event: WheelEvent) => {
           if (event.ctrlKey || !isTimelineScrollTarget(event.target, scrollNode, event.deltaY))
             return;
@@ -7642,7 +7673,7 @@ export default function ChatView(props: ChatViewProps) {
           } else if (event.deltaY < 0) {
             timelineScrollIntentRef.current = "away-from-end";
           }
-          if (event.deltaY < 0 && contentScrollsUp()) {
+          if (upwardWheelIntent(event) && contentScrollsUp()) {
             handleManualNavigation();
           }
         };
@@ -7655,12 +7686,19 @@ export default function ChatView(props: ChatViewProps) {
             handleManualNavigation();
           }
         };
+        // A held button can also scroll the timeline with no event here:
+        // drag-selecting past its edge, or middle-click autoscroll.
+        let pointerHeld = false;
+        const releasePointer = () => {
+          pointerHeld = false;
+        };
         // Scrollbar drags produce no wheel/touch events; they are the only
         // pointerdowns whose target is the scroll node itself rather than a
         // message row. Content clicks break follow only away from the end
         // (reading or selecting up there must hold position); clicking near
         // the live edge keeps following.
         const handlePointerDown = (event: PointerEvent) => {
+          pointerHeld = true;
           if (event.target === scrollNode) {
             if (contentScrollsUp()) {
               handleManualNavigation();
@@ -7728,7 +7766,9 @@ export default function ChatView(props: ChatViewProps) {
           }
         };
         // Input inside an embedded frame reaches none of the listeners above,
-        // but its scroll still chains out to the timeline (#17056).
+        // but its scroll still chains out to the timeline (#17056). Upward
+        // moves with no such input are the browser re-clamping the scroll as
+        // rows re-measure, and must not drop follow at send or turn end.
         const scrolledUp = createUpwardScrollDetector({
           top: scrollNode.scrollTop,
           height: scrollNode.scrollHeight,
@@ -7741,6 +7781,7 @@ export default function ChatView(props: ChatViewProps) {
               programmatic:
                 positionedTimelineAnchorRef.current !== null &&
                 positionedTimelineAnchorRef.current !== settledTimelineAnchorRef.current,
+              readerInput: () => pointerHeld || timelineFrameHasInput(scrollNode),
             }) &&
             timelineScrollModeRef.current !== "free-scrolling" &&
             // LegendList updates its scroll state on the next animation frame.
@@ -7763,12 +7804,16 @@ export default function ChatView(props: ChatViewProps) {
         scrollNode.addEventListener("pointerdown", handlePointerDown, {
           passive: true,
         });
+        document.addEventListener("pointerup", releasePointer, { passive: true });
+        document.addEventListener("pointercancel", releasePointer, { passive: true });
         document.addEventListener("keydown", handleKeyDown);
         removeListeners = () => {
           scrollNode.removeEventListener("scroll", handleScroll);
           scrollNode.removeEventListener("wheel", handleWheel);
           scrollNode.removeEventListener("touchmove", handleTouchMove);
           scrollNode.removeEventListener("pointerdown", handlePointerDown);
+          document.removeEventListener("pointerup", releasePointer);
+          document.removeEventListener("pointercancel", releasePointer);
           document.removeEventListener("keydown", handleKeyDown);
         };
       });
@@ -7915,7 +7960,7 @@ export default function ChatView(props: ChatViewProps) {
   useLayoutEffect(() => {
     if (timelineScrollModeRef.current !== "anchoring-new-turn") return;
     if (
-      shouldReleaseTimelineAnchorForToolActivity({
+      shouldReleaseTimelineAnchor({
         anchorMessageId: timelineAnchorMessageId,
         liveFollowEnabled: timelineLiveFollowEnabled,
         runningTurnId: activeRunningTurnId,
@@ -11110,6 +11155,9 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
 
+    const modelPick = isLocalDraftThread
+      ? useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.modelPick
+      : undefined;
     const composerImagesSnapshot = [...composerImages];
     const composerFilesSnapshot = [...composerFiles];
     const composerAttachmentsSnapshot = [...composerImagesSnapshot, ...composerFilesSnapshot];
@@ -11918,6 +11966,7 @@ export default function ChatView(props: ChatViewProps) {
                         projectId: activeProject.id,
                         title,
                         modelSelection: threadCreateModelSelection,
+                        ...(modelPick?.model === threadCreateModelSelection.model && { modelPick }),
                         runtimeMode,
                         interactionMode: sendInteractionMode,
                         branch: activeThreadBranch,
@@ -12047,6 +12096,7 @@ export default function ChatView(props: ChatViewProps) {
                 input: {
                   threadId: threadIdForSend,
                   at: messageCreatedAt,
+                  task: autoTaskKind(messageTextForSend),
                   ...sendCtx.autoModelFeedback,
                   chosenModel: ctxSelectedModelSelection,
                 },
@@ -12895,6 +12945,7 @@ export default function ChatView(props: ChatViewProps) {
     options?: {
       focusComposer?: boolean;
       options?: ReadonlyArray<ProviderOptionSelection>;
+      modelPick?: ModelPickerChoice;
       /** False keeps the pick to this chat: it does not become the model new chats start on. */
       remember?: boolean;
       /** The pick named the account (Runs in, the Usage card), so a new chat stays on it. */
@@ -12967,7 +13018,13 @@ export default function ChatView(props: ChatViewProps) {
         nextDriver: resolvedDriverKind,
         nextModel: resolvedModel,
       }) ??
-      useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[resolvedModel];
+      rememberedOptionsForModel(
+        entry?.models.find((candidate) => candidate.slug === resolvedModel)?.capabilities
+          ?.optionDescriptors,
+        useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[
+          resolvedModel
+        ],
+      );
     // Save the displayed defaults with the pick, including implicit Fast off.
     // Sends now use the server selection instead of filling these in locally.
     const modelOptions =
@@ -12998,10 +13055,17 @@ export default function ChatView(props: ChatViewProps) {
       if (options?.focusComposer !== false) scheduleComposerFocus();
       return;
     }
+    const remember =
+      options?.remember !== false &&
+      (!isServerThread || isPersonalPickerThread(serverThread.source));
     if (isServerThread) {
       void pickThreadModel({
         environmentId,
-        input: { threadId: activeThread.id, modelSelection: nextModelSelection },
+        input: {
+          threadId: activeThread.id,
+          modelSelection: nextModelSelection,
+          ...(remember && options?.modelPick && { modelPick: options.modelPick }),
+        },
       });
       if (
         entry?.showInteractionModeToggle === false &&
@@ -13028,6 +13092,7 @@ export default function ChatView(props: ChatViewProps) {
       const draftBefore = useComposerDraftStore.getState().getComposerDraft(draftRef);
       setComposerDraftModelSelection(draftRef, nextModelSelection, {
         explicit: true,
+        ...(options?.modelPick && { modelPick: options.modelPick }),
         replaceOptions: true,
         accountPinned: accountPinAfterPick({
           pinned: draftBefore?.modelAccountPinned === true,
@@ -13037,7 +13102,7 @@ export default function ChatView(props: ChatViewProps) {
         }),
       });
     }
-    if (options?.remember !== false) setStickyComposerModelSelection(nextModelSelection);
+    if (remember) setStickyComposerModelSelection(nextModelSelection);
     if (options?.focusComposer !== false) scheduleComposerFocus();
   };
   const onProviderModelSelectStable = useStableCallback(onProviderModelSelect);
@@ -13195,9 +13260,9 @@ export default function ChatView(props: ChatViewProps) {
       ) : null,
     [activeThreadRef, isServerThread, parentSubagentThreadRef],
   );
-  // Side chats need a started thread, and only some harnesses have one.
+  // Side chats need operate scope on a started thread, and only some harnesses have one.
   const sideChatKind =
-    isServerThread && activeThread
+    canOperateThread && isServerThread && activeThread
       ? sideChatKindForDriver(lockedProvider ?? selectedProvider)
       : null;
   const startSideChat = useStableCallback((prompt: string) => {
@@ -13522,6 +13587,7 @@ export default function ChatView(props: ChatViewProps) {
   const threadDetailsPanelProps: ThreadDetailsPanelProps = {
     // A bot chat keeps its info panel closed until asked, like a contact card.
     defaultInlineOpen: !isDraftHeroState && chatBot === undefined,
+    sessionDetails,
     chatTitle: splitPane?.splitShown ? activeThread.title : undefined,
     usage: {
       providerInstanceId: activeProviderInstanceId,
@@ -14184,6 +14250,7 @@ export default function ChatView(props: ChatViewProps) {
                                   providerInstanceEntries,
                                 )
                               }
+                              model={activeThread?.modelSelection.model}
                               modelLabel={providerSubagentModelLabel}
                               effortLabel={providerSubagentEffortLabel}
                               status={providerSubagentStatus}

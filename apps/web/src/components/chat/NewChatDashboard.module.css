@@ -405,7 +405,9 @@
   font-variant-numeric: tabular-nums;
   opacity: 0.8;
 }
+/* A badge keeps its word; the title gives way first (it is still capped at 55%). */
 .now-row[data-tone="asking"] .now-status {
+  flex-shrink: 0;
   padding: 2px 7px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--warning) 14%, transparent);

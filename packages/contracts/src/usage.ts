@@ -12,7 +12,8 @@
 import * as Schema from "effect/Schema";
 
 import { ForwardCompatibleArray, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { IsoDateTime, ThreadId } from "./baseSchemas.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
 
 /**
  * Bumped whenever the shape of {@link UsageSummary} changes incompatibly. The
@@ -280,6 +281,85 @@ export const UsageSummary = Schema.Struct({
   scanDurationMs: NonNegativeInt,
 });
 export type UsageSummary = typeof UsageSummary.Type;
+
+/** One plan may have several sign-ins on a computer. Null means the trailing week. */
+export const UsageContributorsInput = Schema.Struct({
+  instanceIds: Schema.Array(ProviderInstanceId).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(32),
+  ),
+  since: Schema.NullOr(IsoDateTime),
+});
+export type UsageContributorsInput = typeof UsageContributorsInput.Type;
+
+/** The token mix of an amount whose `tokens` include its cached input and output. */
+export interface UsageTokenMix {
+  readonly tokens: number;
+  readonly cachedTokens: number;
+  readonly outputTokens: number;
+}
+
+/**
+ * Relative plan cost of observed tokens, used only to split a measured plan
+ * reading between chats. Claude and GPT list prices put cached input near a
+ * tenth of fresh input and output at five to eight times it; this takes the
+ * low end. It ignores the model, so cheap subagent models read high.
+ */
+export function usagePlanWeight({ tokens, cachedTokens, outputTokens }: UsageTokenMix): number {
+  const fresh = Math.max(0, tokens - cachedTokens - outputTokens);
+  return fresh + cachedTokens / 10 + outputTokens * 5;
+}
+
+/** Turn totals include cached input. These are observed counts, not a provider's billing units. */
+export const UsageContributors = Schema.Struct({
+  readAt: IsoDateTime,
+  /** Newest saved response used for a turn without an in-window final count. */
+  lastSampleAt: Schema.optional(IsoDateTime),
+  totalTokens: NonNegativeInt,
+  cachedTokens: NonNegativeInt,
+  /** Output within `totalTokens`. Absent from servers that predate plan points. */
+  outputTokens: Schema.optional(NonNegativeInt),
+  subagentTokens: NonNegativeInt,
+  incompleteTurns: NonNegativeInt,
+  /** Top chats by tokens, plus the top three by {@link usagePlanWeight}. */
+  chats: Schema.Array(
+    Schema.Struct({
+      threadId: ThreadId,
+      title: Schema.String,
+      tokens: NonNegativeInt,
+      /** Mix within `tokens`; both are absent from servers that predate plan points. */
+      cachedTokens: Schema.optional(NonNegativeInt),
+      outputTokens: Schema.optional(NonNegativeInt),
+      subagent: Schema.Boolean,
+      lastAt: IsoDateTime,
+    }),
+  ),
+  /**
+   * Saved responses from `since`, the later of an hour before `readAt` and the
+   * period start, finished turns included, so a measured plan pace can be split
+   * between running chats. Saved responses trail the transcripts until the next
+   * usage scan; `lastSampleAt` says how far. Absent from older servers.
+   */
+  recent: Schema.optional(
+    Schema.Struct({
+      since: IsoDateTime,
+      lastSampleAt: Schema.optional(IsoDateTime),
+      tokens: NonNegativeInt,
+      cachedTokens: NonNegativeInt,
+      outputTokens: NonNegativeInt,
+      /** Chats with a running turn and saved responses in the span, heaviest 16. */
+      chats: Schema.Array(
+        Schema.Struct({
+          threadId: ThreadId,
+          tokens: NonNegativeInt,
+          cachedTokens: NonNegativeInt,
+          outputTokens: NonNegativeInt,
+        }),
+      ),
+    }),
+  ),
+});
+export type UsageContributors = typeof UsageContributors.Type;
 
 const ThreadUsageAmount = Schema.Struct({
   tokens: UsageTokenTotals,

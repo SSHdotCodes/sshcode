@@ -214,8 +214,8 @@ export function SettingsStatusAccessoryRouteScreen() {
           </SettingsSection>
         ) : null}
         <Text className="px-2 text-sm text-foreground-muted">
-          Your status row sits above the tabs on iPhone. Tap it to open usage; long-press it to come
-          back here. Swipe sideways to see more items when space is tight.
+          Tap a ring for plan activity or the plus count for all limits. Long-press the row to come
+          back here. Swipe sideways to see other items when space is tight.
         </Text>
       </ScrollView>
     </View>

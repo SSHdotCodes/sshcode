@@ -96,6 +96,19 @@ export interface ChatEnvironmentInput {
   readonly model?: string | undefined;
 }
 
+/**
+ * Where a host names, in a chat environment it prepares, the route the process will talk
+ * to (e.g., a physical model and its endpoint). It isn't for the process: adapters take
+ * it out with `takeRouteBinding` and report it as their session's `routeBinding`.
+ */
+export const ROUTE_BINDING_ENV = "T3CODE_ROUTE_BINDING";
+
+/** A prepared chat environment without the host's route binding, and that binding. */
+export const takeRouteBinding = (prepared: NodeJS.ProcessEnv) => {
+  const { [ROUTE_BINDING_ENV]: routeBinding, ...environment } = prepared;
+  return { environment, routeBinding };
+};
+
 /** Capture the host policy while constructing an adapter; runtimes need no host context. */
 export const chatEnvironment = Effect.gen(function* () {
   const host = yield* Effect.serviceOption(ProviderHost);

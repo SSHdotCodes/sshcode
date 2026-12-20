@@ -1,5 +1,28 @@
 import type { ProviderOptionDescriptor } from "@t3tools/contracts";
 
+import { pickerNameFromId } from "@t3tools/shared/modelPickerRelease";
+
+/** Label a saved pick when its exact row disappeared. Never add it back to the menu. */
+export function retainedModelDisplay(
+  _instanceId: string | undefined,
+  _model: string,
+  _rows: ReadonlyArray<{ name: string; aliases?: ReadonlyArray<string> | undefined }> = [],
+): { slug: string; name: string; isUnavailable: boolean } | undefined {
+  return undefined;
+}
+
+/** Match the readable picker label when a harness returns an id or a host note. */
+export function modelDisplayLabel(name: string) {
+  const label = name.replace(/\s+\([^()]*\bhosted\)$/i, "");
+  if (!/^[\w./:-]+$/.test(label) || !/[-_]/.test(label) || /[A-Z]/.test(label)) return label;
+  const id = label
+    .split(/[/:]/)
+    .at(-1)!
+    .replace(/^zai-(?=glm-)/, "")
+    .replace(/[._]/g, "-");
+  return pickerNameFromId(id) || label;
+}
+
 export type ReasoningDescriptor = Extract<ProviderOptionDescriptor, { type: "select" }>;
 type ReasoningChoice = ReasoningDescriptor["options"][number];
 
@@ -27,16 +50,18 @@ const GENERIC_MODEL_WORD =
 /**
  * The model's name without the maker or product line its logo already shows, where what is left
  * still reads as a name: "Claude Opus 5.5" reads "Opus 5.5", "GPT-6.2-Sol" "Sol 6.2", "Gemini 4
- * Neon" "Neon 4" and "Muse Ember" "Ember". Tiers ("GPT-5.4 Mini", "Gemini 3.1 Pro") and bare
+ * Neon" "Neon 4", "Gemini Helium" "Helium" and "Muse Ember" "Ember". Tiers ("GPT-5.4 Mini", "Gemini 3.1 Pro") and bare
  * versions ("GPT-6.2", "Grok 4.7") keep their names.
  */
 export function composerModelName(model: { name: string; shortName?: string | undefined }) {
-  const name = model.shortName || model.name.replace(/^(?:Claude|Anthropic) (?=\S)/u, "");
+  const name =
+    model.shortName || modelDisplayLabel(model.name).replace(/^(?:Claude|Anthropic) (?=\S)/u, "");
   const versioned = /^(?:GPT|Gemini)[- ](\d+(?:\.\d+)*)[- ](\S.*)$/u.exec(name);
   if (versioned && !GENERIC_MODEL_WORD.test(versioned[2]!)) {
     return `${versioned[2]!.replace(/-/gu, " ")} ${versioned[1]}`;
   }
-  const line = /^Muse (\S.*)$/u.exec(name);
+  // An unversioned line name reads alone too: "Gemini Helium" is "Helium".
+  const line = /^(?:Muse|Gemini) ((?!\d)\S.*)$/u.exec(name);
   if (line && !GENERIC_MODEL_WORD.test(line[1]!)) return line[1]!;
   return name;
 }

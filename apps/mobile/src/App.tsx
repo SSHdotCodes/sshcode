@@ -7,7 +7,7 @@ import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useState } from "react";
 import { StatusBar } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
-import { KeyboardProvider } from "react-native-keyboard-controller";
+import { KeyboardController, KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import {
   createNavigationContainerRef,
@@ -18,6 +18,7 @@ import {
 import { RegistryContext } from "@effect/atom-react";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
 import { RemoteLinkInviteSheetHost } from "./features/threads/RemoteLinkInviteSheet";
+import { ComposerAutocorrectHost } from "./features/autocorrect/ComposerAutocorrectHost";
 import { ConfirmDialogHost } from "./components/ConfirmDialogHost";
 import { CloudAuthProvider } from "./features/cloud/CloudAuthProvider";
 import { prepareNativeShowcaseCapture } from "./features/showcase/nativeShowcaseScene";
@@ -28,6 +29,7 @@ import {
 } from "./features/settings/appearance/AppearancePreferencesProvider";
 import {
   markLaunchNonHomeRoutePainted,
+  onPostLaunchIdleReady,
   settleLaunchSplashHomeRows,
   usePostLaunchIdleReady,
   usePostSplashReady,
@@ -122,6 +124,7 @@ function DeferredAppOverlays() {
       <OutsideAgentPromptHost />
       <ThreadArrangementHost />
       <RemoteLinkInviteSheetHost onOpen={openChat} />
+      <ComposerAutocorrectHost />
     </>
   );
 }
@@ -151,12 +154,15 @@ function AppContent() {
     });
     return () => subscription.remove();
   }, []);
+  // Preloading holds the main thread while UIKit loads the keyboard, and launch work waits on
+  // the main thread, so it runs once Home is on screen instead of at mount.
+  useEffect(() => onPostLaunchIdleReady(() => KeyboardController.preload()), []);
 
   return (
     <>
       <DeferredAppCoordinators />
       <GestureHandlerRootView className="flex-1">
-        <KeyboardProvider statusBarTranslucent>
+        <KeyboardProvider statusBarTranslucent preload={false}>
           <SafeAreaProvider>
             <VoiceInputProvider>
               <StatusBar barStyle={themeAppearance === "dark" ? "light-content" : "dark-content"} />

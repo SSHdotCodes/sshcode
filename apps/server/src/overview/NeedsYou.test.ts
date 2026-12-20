@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  NeedsYouSnapshot,
   NodeId,
   OrchestrationV2RuntimeRequestJson,
   OrchestrationV2TurnItemJson,
@@ -281,5 +282,43 @@ it("skips questions without their card and kinds that are not the person's to an
   assert.strictEqual(
     NeedsYou.requestRow(threadId, request("c", "command"), undefined)?.kind,
     "approval",
+  );
+});
+
+it("keeps a question card's pictures, so Overview never offers blind answers", () => {
+  const picture = (name: string) => ({
+    attachmentId: `thread-a-${name}`,
+    name: `${name}.png`,
+    mimeType: "image/png",
+    width: 1200,
+    height: 800,
+  });
+  const card = questionItem("pics");
+  if (card.type !== "user_input_request") throw new Error("expected a question card");
+  const [question] = card.questions;
+  const item: OrchestrationV2TurnItem = {
+    ...card,
+    questions: [
+      {
+        ...question!,
+        image: picture("context"),
+        options: [
+          { label: "A", description: "Left", image: picture("a") },
+          { label: "B", description: "Right", image: picture("b") },
+          { label: "Neither", description: "Neither" },
+        ],
+      },
+    ],
+  };
+  const row = NeedsYou.requestRow(threadId, request("pics", "user_input"), item);
+  // The row crosses the wire as a snapshot; pictures must survive its schema.
+  const wire = Schema.decodeUnknownSync(NeedsYouSnapshot)(
+    Schema.encodeSync(NeedsYouSnapshot)({ items: row === null ? [] : [row] }),
+  );
+  const [listed] = wire.items[0]?.questions ?? [];
+  assert.strictEqual(listed?.image?.name, "context.png");
+  assert.deepStrictEqual(
+    listed?.options.map((option) => option.image?.attachmentId ?? null),
+    ["thread-a-a", "thread-a-b", null],
   );
 });

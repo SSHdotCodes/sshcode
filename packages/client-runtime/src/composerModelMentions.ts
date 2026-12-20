@@ -1,3 +1,4 @@
+import { modelRouteLabel } from "./modelMakers.ts";
 import { collectModelLinks } from "@t3tools/shared/modelLinks";
 import { pickProviderPlanRoute, providerPlanGroupKey } from "./accountRoutes.ts";
 import {
@@ -117,7 +118,11 @@ export function rankComposerModelRoutes<
   let memory: ModelRouteMemory | undefined;
   return Array.from(groups.values(), (group) => {
     const first = group[0]!.source;
-    if (group.length === 1) return { source: first, description: first.instanceName };
+    if (group.length === 1)
+      return {
+        source: first,
+        description: first.instanceName,
+      };
     const model = session.balance === false ? findMakerModel(catalog.groups, first) : null;
     const preferred = model ? (memory ??= readRouteMemory())[model.key]?.instanceId : undefined;
     const chosen = pickProviderPlanRoute(group, input.providers, session, undefined, preferred);

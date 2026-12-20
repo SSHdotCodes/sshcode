@@ -29,7 +29,15 @@ function runGit(
 > {
   return Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const exitCode = yield* spawner.exitCode(ChildProcess.make("git", args, { cwd }));
+    // Pinned to this temp repo: a GIT_DIR inherited from a hook or worktree once sent these
+    // commands to the real checkout and set its commit identity to the test's (11-25).
+    const exitCode = yield* spawner.exitCode(
+      ChildProcess.make("git", args, {
+        cwd,
+        env: { GIT_DIR: `${cwd}/.git`, GIT_WORK_TREE: cwd },
+        extendEnv: true,
+      }),
+    );
     if (Number(exitCode) !== 0) {
       return yield* new ReplayFixtureGitCommandError({
         command: `git ${args.join(" ")}`,

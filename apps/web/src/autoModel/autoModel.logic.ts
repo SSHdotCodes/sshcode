@@ -19,6 +19,7 @@ export interface AutoModelDraftState {
   readonly difficulty: TaskDifficulty | null;
   readonly recommendation: AutoModelRecommendation | null;
   readonly shown: boolean;
+  readonly manualPick?: boolean;
   readonly accepted: boolean;
   readonly dismissed: boolean;
   readonly sent: boolean;
@@ -59,6 +60,7 @@ const sameRecommendation = (
     b !== null &&
     a.tier === b.tier &&
     a.label === b.label &&
+    a.reason === b.reason &&
     a.selection.instanceId === b.selection.instanceId &&
     a.selection.model === b.selection.model &&
     JSON.stringify(a.selection.options ?? null) === JSON.stringify(b.selection.options ?? null));
@@ -94,7 +96,8 @@ export function mergeAutoModelEvaluation(
  * prompt is judged against, so Auto still suggests when the task wants the other kind.
  */
 export function autoModelAfterManualPick(state: AutoModelDraftState): AutoModelDraftState {
-  return state.difficulty === null || state.dismissed ? state : { ...state, dismissed: true };
+  if (state.difficulty === null || state.manualPick) return state;
+  return { ...state, dismissed: true, ...(state.shown ? { manualPick: true } : {}) };
 }
 
 /**
@@ -125,7 +128,7 @@ export function autoModelOutcome(
   state: AutoModelDraftState | undefined,
 ): Pick<
   AutoModelFeedback,
-  "suggestedTier" | "confidence" | "suggestedModel" | "shown" | "accepted"
+  "suggestedTier" | "confidence" | "suggestedModel" | "shown" | "accepted" | "manualPick"
 > {
   return {
     suggestedTier: state?.difficulty?.tier ?? null,
@@ -136,6 +139,7 @@ export function autoModelOutcome(
           instanceId: state.recommendation.selection.instanceId as ModelSelection["instanceId"],
         }
       : null,
+    ...(state?.manualPick ? { manualPick: true } : {}),
     shown: state?.shown ?? false,
     accepted: state?.accepted ?? false,
   };
@@ -154,8 +158,15 @@ export function autoModelCandidates(input: {
   const scores = new Map(
     input.picks.candidates.map((candidate) => [candidate.key, candidate.quality]),
   );
-  return input.providers.flatMap((provider) =>
-    (input.models.get(provider.instanceId) ?? []).flatMap((model): AutoModelCandidate[] => {
+  return input.providers.flatMap((provider) => {
+    const efforts = new Map<string, string>();
+    for (const entry of provider.models) {
+      const id = entry.capabilities?.optionDescriptors?.find(
+        (d) => d.type === "select" && d.effortSource,
+      )?.id;
+      if (id) efforts.set(entry.slug, id);
+    }
+    return (input.models.get(provider.instanceId) ?? []).flatMap((model): AutoModelCandidate[] => {
       const benchmark = benchmarkFor(model.slug, input.table);
       const quality = scores.get(normalizeModelId(benchmark?.id ?? model.slug));
       if (quality === undefined) return [];
@@ -174,6 +185,7 @@ export function autoModelCandidates(input: {
         {
           selection,
           key: normalizeModelId(benchmark?.id ?? model.slug),
+          defaultEffortId: efforts.get(model.slug),
           label: model.shortName ?? model.name,
           quality,
           available: canRunWork(provider) && !model.isUnavailable,
@@ -183,6 +195,6 @@ export function autoModelCandidates(input: {
           remainingPercent,
         },
       ];
-    }),
-  );
+    });
+  });
 }

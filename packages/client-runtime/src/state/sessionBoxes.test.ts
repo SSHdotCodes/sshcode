@@ -1,4 +1,4 @@
-import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import { sessionBoxName } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
@@ -9,8 +9,10 @@ import {
   presentSessionBoxCached,
   sessionBoxConnectionPresentation,
   sessionBoxFacesFor,
+  sessionBoxFaceThreads,
   sessionBoxSiblingShare,
   sessionBoxStepText,
+  workStatusLines,
 } from "./sessionBoxes.ts";
 
 const environmentId = EnvironmentId.make("environment-boxes");
@@ -18,6 +20,49 @@ const title = "Improve repository browser rendering and keyboard navigation";
 const now = DateTime.toEpochMillis(v2ThreadShell.updatedAt);
 
 describe("what a working chat says it is doing", () => {
+  it("explains a 38-hour command and the age of its last reply without disclosing either body", () => {
+    const current = now + (38 * 60 + 24) * 60_000;
+    const shell = {
+      ...v2ThreadShell,
+      activityRunStatus: "running" as const,
+      activityRunStartedAt: v2ThreadShell.updatedAt,
+      currentStep: {
+        itemType: "command_execution",
+        running: true,
+        detail: "private-command",
+        startedAt: v2ThreadShell.updatedAt,
+        lastCommandUpdateAt: DateTime.formatIso(DateTime.makeUnsafe(current - 15 * 60_000)),
+      },
+      latestVisibleMessage: {
+        id: MessageId.make("answer"),
+        role: "assistant" as const,
+        text: "private reply",
+        updatedAt: DateTime.makeUnsafe(current - 32 * 60_000),
+      },
+    };
+    expect(workStatusLines(shell, current)).toEqual([
+      "Running a command · started 38h 24m ago",
+      "Last command update 15m ago",
+      "Last reply 32m ago",
+    ]);
+    expect(workStatusLines({ ...shell, currentStep: null }, current)[0]).toBe("Quiet 32m");
+    expect(workStatusLines({ ...shell, activityRunStatus: null }, current)).toEqual([]);
+    const noStep = { ...shell, currentStep: null, latestVisibleMessage: null };
+    expect(workStatusLines(noStep, now + 20_000)).toEqual(["Waiting for a progress update"]);
+    expect(
+      workStatusLines(
+        {
+          ...noStep,
+          latestVisibleMessage: {
+            ...shell.latestVisibleMessage,
+            updatedAt: v2ThreadShell.updatedAt,
+          },
+        },
+        now + 20_000,
+      ),
+    ).toEqual(["Last reply just now"]);
+  });
+
   it("uses plain words and never the command, file or tool", () => {
     expect(sessionBoxStepText("reading", { itemType: "command_execution" })).toBe("Reading files");
     expect(sessionBoxStepText("remote", { itemType: "command_execution" })).toBe(
@@ -92,10 +137,23 @@ describe("session box presentation cache", () => {
     expect(original.get(second.id)).not.toBe("topic-mobile-3");
     const active = { ...second, updatedAt: "2026-08-01T00:00:00.000Z" };
     expect(sessionBoxFacesFor([first, active])).toBe(original);
+    // Reordering the same chat set reuses the cached face map.
+    expect(sessionBoxFacesFor([active, first])).toBe(original);
     const earlier = { ...second, createdAt: "2026-05-01T00:00:00.000Z" };
     expect(sessionBoxFacesFor([first, earlier]).get(second.id)).toBe("topic-mobile-3");
     const picked = { ...earlier, source: { ...earlier.source, boxFace: "topic-mobile-2" } };
     expect(sessionBoxFacesFor([first, picked]).get(second.id)).toBe("topic-mobile-2");
+    const archived = { ...second, archivedAt: "2026-08-02T00:00:00.000Z" };
+    const subagent = {
+      ...second,
+      id: ThreadId.make("sub"),
+      lineage: {
+        rootThreadId: first.id,
+        parentThreadId: first.id,
+        relationshipToParent: "subagent" as const,
+      },
+    };
+    expect(sessionBoxFaceThreads([first, archived, subagent])).toEqual([first]);
   });
 
   it("keeps the same labels through a reorder and counts each duplicate title", () => {

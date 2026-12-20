@@ -1,3 +1,5 @@
+import { resolveTurnModelSelection, applyHarnessDefaults } from "../provider/harnessDefaults.ts";
+import { OrchestratorMcpDelegateTaskInput } from "@t3tools/contracts";
 import * as ServerConfig from "../config.ts";
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import { modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
@@ -8,8 +10,10 @@ import { writeAgentQualityArtifact } from "../orchestration-v2/testkit/AgentQual
 import { ProviderSessionId, RuntimeRequestId } from "@t3tools/contracts";
 import type { DispatchModes } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as DelegationModes from "./delegationModes.ts";
+import { noWorktreeRefusalMessage } from "./delegateTaskDetails.ts";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
 import * as MonitorService from "../monitors/MonitorService.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -27,7 +31,7 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   ApiKeyName,
-  type OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpCapabilitiesResult,
   type ScheduledTask,
   ScheduledTaskId,
   ProjectId,
@@ -94,6 +98,9 @@ import { resolveTaskReference, taskReference } from "../orchestration-v2/taskRef
 import { SubagentRankings } from "../subagentRankings/SubagentRankings.ts";
 import type { RecordedGrade } from "../subagentRankings/records.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+
+const encodeCapabilities = Schema.encodeEffect(OrchestratorMcpCapabilitiesResult);
+const decodeDelegation = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskInput);
 
 const mockProviderRegistry = (overrides: Partial<ProviderRegistry.ProviderRegistry["Service"]>) =>
   Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -2981,7 +2988,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const selection = input.parentSelection ?? {
         instanceId: codexInstanceId,
         model,
-        options: [{ id: "reasoning", value: "high" }],
+        options: [{ id: "fastMode", value: true }],
       };
       let task: unknown;
       const dependencies = Layer.mergeAll(
@@ -3070,6 +3077,104 @@ describe("OrchestratorMcpService provider resolution", () => {
         layer: layerOrchestratorService.pipe(Layer.provide(dependencies)),
       };
     };
+
+    it.effect(
+      "lists the personal Neon level and applies it only when the lead omitted effort",
+      () =>
+        Effect.gen(function* () {
+          const instanceId = ProviderInstanceId.make("antigravity");
+          const slug = "gemini-4-neon";
+          const speed = { id: "fastMode", value: true };
+          const extra = { id: "thought_level", value: "xhigh" };
+          const high = { id: "thought_level", value: "high" };
+          const defaults = {
+            harnesses: {},
+            modelEfforts: { [slug]: { value: "high", pickedAt: 100 } },
+          };
+          const raw: ServerProvider = {
+            ...providerSnapshot({
+              instanceId,
+              driver: ProviderDriverKind.make("antigravity"),
+              model: slug,
+            }),
+            models: [
+              {
+                slug,
+                name: "Gemini 4 Neon",
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "thought_level",
+                      type: "select",
+                      label: "Thinking",
+                      role: "reasoning",
+                      currentValue: "medium",
+                      options: ["medium", "high", "xhigh"].map((id) => ({ id, label: id })),
+                    },
+                    { id: "fastMode", type: "boolean", label: "Fast", currentValue: false },
+                  ],
+                },
+              },
+            ],
+          };
+          const [from] = applyHarnessDefaults([raw], defaults);
+          const { layer, commands } = harness({
+            from: from!,
+            balanceAccounts: false,
+            parentSelection: { instanceId, model: slug, options: [speed, extra] },
+          });
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(layer),
+          );
+          const caller = { ...scope, thread: { ...scope.thread!, providerInstanceId: instanceId } };
+          const read = () =>
+            service.capabilities(caller, { providerInstanceId: instanceId, includeOptions: true });
+          const current = (result: Effect.Success<ReturnType<typeof read>>) =>
+            result.providers[0]?.models
+              .find((m) => m.id === slug)
+              ?.options?.find((o) => o.id === "thought_level")?.currentValue;
+          assert.equal(current(yield* read()), "high");
+          const cases = [
+            { target: undefined, stored: [speed], actual: [speed, high] },
+            {
+              target: { model: slug, providerInstanceId: instanceId, options: { fastMode: true } },
+              stored: [speed],
+              actual: [speed, high],
+            },
+            {
+              target: JSON.stringify({
+                providerInstanceId: instanceId,
+                model: slug,
+                options: { thought_level: "xhigh", fastMode: true },
+              }),
+              stored: [extra, speed],
+              actual: [extra, speed],
+            },
+            {
+              target: { providerInstanceId: instanceId, model: slug, options: [extra] },
+              stored: [extra],
+              actual: [extra],
+            },
+          ];
+          for (const [i, c] of cases.entries()) {
+            const input = yield* decodeDelegation({
+              mode: "async",
+              task: "Review " + i,
+              clientRequestId: "neon-" + i,
+              ...(c.target && { target: c.target }),
+            });
+            yield* service.delegateTask(caller, input);
+            const call = commands.findLast((command) => command.type === "delegated_task.request");
+            assert.deepEqual(call?.modelSelection.options, c.stored);
+            assert.deepEqual(
+              resolveTurnModelSelection(call!.modelSelection, [raw], defaults).options,
+              c.actual,
+            );
+            assert.equal(current(yield* read()), "high");
+          }
+        }),
+    );
 
     it.effect("refuses a repeat spawn after a child hits its account quota at startup", () =>
       Effect.gen(function* () {
@@ -3249,7 +3354,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const inherited = {
         instanceId: peerId,
         model: "gpt-6.1-terra",
-        options: [{ id: "reasoning", value: "high" }],
+        options: [{ id: "fastMode", value: true }],
       };
       const row = { ...account(peerId, 4).models[0]!, slug: inherited.model };
       const { layer, commands } = harness({
@@ -4459,6 +4564,12 @@ describe("OrchestratorMcpService provider resolution", () => {
           };
           const waiting = yield* service.council(scope, question).pipe(Effect.forkChild);
           yield* Deferred.await(started);
+          assert.deepEqual(
+            commands.flatMap((command) =>
+              command.type === "delegated_task.request" ? [command.teamBoard] : [],
+            ),
+            [false, false],
+          );
           const acknowledgements = () =>
             commands.flatMap((command) =>
               command.type === "delegated_task.completion-delivery.acknowledge"
@@ -5455,6 +5566,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         family: `fixture-${index}`,
         isCustom: index === 124,
         capabilities: {
+          ...(index === 0 ? { audioInput: true } : {}),
+          contextWindow: 900000,
           optionDescriptors: [{ id: "effort", label: "Effort", type: "boolean" as const }],
         },
       }));
@@ -5483,7 +5596,14 @@ describe("OrchestratorMcpService provider resolution", () => {
         const first = yield* service.capabilities(scope);
         assert.lengthOf(first.providers[0]!.models, 6);
         assert.isUndefined(first.providers[0]!.models[0]!.options);
+        assert.isUndefined(first.providers[0]!.models[0]!.contextWindow);
         assert.equal(first.providers[0]!.totalModels, 125);
+        const listening = first.providers[0]!.models.filter((m) => m.audio);
+        assert.deepEqual(
+          listening.map((m) => m.id),
+          ["model-0"],
+        );
+        assert.isUndefined(listening[0]?.audioVideo);
         assert.isBelow(JSON.stringify(first).length, 10_000);
         const ids: string[] = [];
         let cursor: number | undefined = 0;
@@ -5514,6 +5634,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           search.providers[0]!.models[0]!.options,
           models[124]!.capabilities.optionDescriptors,
         );
+        assert.equal(search.providers[0]!.models[0]!.contextWindow, 900000);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
   );
@@ -6241,7 +6362,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
   });
 
-  it.effect("shares the parent's folder when a worktree is asked for outside Git", () =>
+  it.effect("refuses a worktree outside Git instead of sharing the parent's folder", () =>
     Effect.gen(function* () {
       const cwd = "/tmp/parent-without-git";
       const attempted: string[] = [];
@@ -6291,9 +6412,22 @@ describe("OrchestratorMcpService provider resolution", () => {
             clientRequestId: "delegate-no-git",
           })
           .pipe(Effect.flip);
-        // Nothing to isolate in a folder without Git: the child shares it.
-        assert.equal(error.code, "orchestration_error");
+        // Nothing to isolate in a folder without Git, and no child starts there unasked.
+        assert.equal(error.code, "invalid_request");
+        assert.equal(error.message, noWorktreeRefusalMessage(cwd));
+        assert.include(error.message, "repositoryPath");
         assert.deepEqual(attempted, [cwd]);
+        assert.isEmpty(dispatched);
+        // Asking for the folder itself still works: the same call with shared isolation dispatches.
+        yield* service
+          .delegateTask(scope, {
+            task: "Review the code.",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+            isolation: "shared",
+            mode: "async",
+            clientRequestId: "delegate-no-git-shared",
+          })
+          .pipe(Effect.flip);
         assert.equal(dispatched.length, 1);
         assert.notProperty(dispatched[0], "workspaceStrategy");
       }).pipe(
@@ -7075,6 +7209,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             isolation: "worktree" as const,
             target: { providerInstanceId: codexInstanceId, model: "test-model" },
             clientRequestId: "explicit-repository",
+            teamBoard: true,
             withEdits,
           };
           if (outOfCredit) {
@@ -7100,7 +7235,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(baseBranchCwds, [repositoryPath]);
           const checked = fromParentWorktree ? [repositoryPath, "/scratch/chat"] : [repositoryPath];
           assert.deepEqual(attempted, checked);
-          assert.deepInclude(dispatched[0], { workspaceStrategy: strategy });
+          assert.deepInclude(dispatched[0], { workspaceStrategy: strategy, teamBoard: true });
           assert.deepEqual(prepared, [
             {
               commandId: (dispatched[0] as { commandId: string }).commandId,
@@ -8213,7 +8348,16 @@ describe("OrchestratorMcpService provider resolution", () => {
               testCase.name,
             );
             if (testCase.name === "healthy-inherited") {
-              assert.deepEqual(request.modelSelection, parentModelSelection, testCase.name);
+              // A missing option catalog must not convert the parent's
+              // level into an explicit override on a later turn.
+              assert.deepEqual(
+                request.modelSelection,
+                {
+                  instanceId: parentModelSelection.instanceId,
+                  model: parentModelSelection.model,
+                },
+                testCase.name,
+              );
             } else {
               assert.equal(request.modelSelection.model, "codex-alt-model", testCase.name);
             }
@@ -8491,60 +8635,70 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
-    it.effect("schedules with the environment's default model when the project inherits it", () =>
-      Effect.gen(function* () {
-        const environmentDefault = {
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus-5-5",
-        };
-        const models: Array<unknown> = [];
-        yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
-          Effect.flatMap((mcp) =>
-            mcp.scheduleTask(supervisedClient, {
-              projectId,
-              prompt: "Check the build",
-              schedule: { type: "interval", everyMs: 3_600_000 },
-            }),
-          ),
-          Effect.provide(
-            layerOrchestratorService.pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  NodeServices.layer,
-                  Layer.mock(ThreadManagementService.ThreadManagementService)({
-                    mayHaveThreadLink: () => Effect.succeed(false),
-                    getThreadShell: () => Effect.succeed(null),
-                  }),
-                  ServerSettings.layerTest({ defaultModelSelection: environmentDefault }),
-                  mockProviderRegistry({
-                    getProviders: Effect.succeed([]),
-                  }),
-                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-                    list: () => Effect.succeed([]),
-                  }),
-                  Layer.mock(ProjectService.ProjectService)({
-                    getById: () =>
-                      Effect.succeedSome({
-                        id: projectId,
-                        workspaceRoot: "/work/scheduled",
-                        defaultModelSelection: null,
-                      } as never),
-                  }),
-                  Layer.mock(SecretRequests.SecretRequests)({}),
-                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({
-                    upsert: (input) =>
-                      Effect.sync(() => {
-                        models.push(input.modelSelection);
-                        return { task: task({}) };
-                      }),
-                  }),
+    it.effect.each(["model", "effort", "effort and speed"] as const)(
+      "schedules the inherited environment model without freezing its effort (%s)",
+      (kind) =>
+        Effect.gen(function* () {
+          const model = {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+          };
+          const speed = { id: "fastMode", value: true };
+          const options =
+            kind === "model"
+              ? undefined
+              : [{ id: "effort", value: "low" }, ...(kind === "effort and speed" ? [speed] : [])];
+          const environmentDefault = { ...model, ...(options && { options }) };
+          const models: Array<unknown> = [];
+          yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.flatMap((mcp) =>
+              mcp.scheduleTask(supervisedClient, {
+                projectId,
+                prompt: "Check the build",
+                schedule: { type: "interval", everyMs: 3_600_000 },
+              }),
+            ),
+            Effect.provide(
+              layerOrchestratorService.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    NodeServices.layer,
+                    Layer.mock(ThreadManagementService.ThreadManagementService)({
+                      mayHaveThreadLink: () => Effect.succeed(false),
+                      getThreadShell: () => Effect.succeed(null),
+                    }),
+                    ServerSettings.layerTest({ defaultModelSelection: environmentDefault }),
+                    mockProviderRegistry({
+                      getProviders: Effect.succeed([]),
+                    }),
+                    Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                      list: () => Effect.succeed([]),
+                    }),
+                    Layer.mock(ProjectService.ProjectService)({
+                      getById: () =>
+                        Effect.succeedSome({
+                          id: projectId,
+                          workspaceRoot: "/work/scheduled",
+                          defaultModelSelection: null,
+                        } as never),
+                    }),
+                    Layer.mock(SecretRequests.SecretRequests)({}),
+                    Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+                      upsert: (input) =>
+                        Effect.sync(() => {
+                          models.push(input.modelSelection);
+                          return { task: task({}) };
+                        }),
+                    }),
+                  ),
                 ),
               ),
             ),
-          ),
-        );
-        assert.deepEqual(models, [environmentDefault]);
-      }),
+          );
+          assert.deepEqual(models, [
+            kind === "effort and speed" ? { ...model, options: [speed] } : model,
+          ]);
+        }),
     );
 
     it.effect("never shows a read-only client a webhook URL", () =>

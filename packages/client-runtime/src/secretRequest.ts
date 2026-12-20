@@ -1,10 +1,36 @@
+export * from "./projectKeys.ts";
+export * from "./keyAccess.ts";
+import { defaultApiKeyOrigin, requestedKeyProvider } from "@t3tools/contracts";
 import type {
   OrchestrationV2TurnItem,
   SecretRequestAnswerInput,
   ApiKeyScope,
+  ApiKeyManageInput,
+  ApiKeyMetadata,
+  ApiKeyConnection,
 } from "@t3tools/contracts";
 
+import * as Redacted from "effect/Redacted";
 import { notificationMessageId } from "./work-log/restartNotice.ts";
+
+/** Create a one-shot command, never a query, draft or setting. */
+export function apiKeySaveInput(
+  name: string,
+  secret: string,
+  replaceId: string | null,
+): Extract<ApiKeyManageInput, { action: "save" }> | undefined {
+  const key = name.trim(),
+    value = secret.trim();
+  if (
+    !/^[A-Z_][A-Z0-9_]{0,127}$/.test(key) ||
+    !value ||
+    value.length > 16384 ||
+    value.includes("\0") ||
+    key === value
+  )
+    return;
+  return { action: "save", name: key, replaceId, secret: Redacted.make(value) };
+}
 
 export type SecretRequestItem = Extract<
   OrchestrationV2TurnItem,
@@ -70,13 +96,14 @@ const PENDING_ELSEWHERE_DISPLAY: SecretRequestDisplay = {
  * thread (a fork) can only be answered where it was asked.
  */
 export function secretRequestDisplay(
-  item: Pick<SecretRequestItem, "secretStatus" | "fields">,
+  item: Pick<SecretRequestItem, "secretStatus" | "fields" | "apiKey">,
   visibility: "local" | "inherited" | "synthetic",
 ): SecretRequestDisplay {
   switch (item.secretStatus) {
     case "pending":
       return visibility === "local" ? PENDING_DISPLAY : PENDING_ELSEWHERE_DISPLAY;
     case "saved":
+      if (item.apiKey?.access) return { kind: "answered", outcome: "saved", label: "Approved" };
       return item.fields === undefined
         ? SAVED_DISPLAY
         : {
@@ -101,7 +128,7 @@ export function secretRequestDisplay(
  * fields is answered with `secrets`, so servers from before fields never get one.
  */
 export function secretRequestAnswerInput(
-  item: Pick<SecretRequestItem, "id" | "threadId" | "fields">,
+  item: Pick<SecretRequestItem, "id" | "threadId" | "fields" | "apiKey">,
   answer:
     | {
         readonly type: "save";
@@ -109,8 +136,20 @@ export function secretRequestAnswerInput(
         readonly scope?: ApiKeyScope;
         readonly expiresAt?: number | null;
       }
+    | { readonly type: "approve-project"; readonly scope: "chat" | "repo" }
     | { readonly type: "decline" },
 ): SecretRequestAnswerInput | null {
+  if (answer.type === "approve-project") {
+    const access = item.apiKey?.access;
+    if (
+      !access ||
+      access.chat.id !== item.threadId ||
+      (answer.scope === "repo" && (!access.repo || access.keys.every((k) => k.once)))
+    )
+      return null;
+    return { threadId: item.threadId, turnItemId: item.id, answer };
+  }
+  if (item.apiKey?.access && answer.type !== "decline") return null;
   if (answer.type === "decline") {
     return { threadId: item.threadId, turnItemId: item.id, answer: { type: "decline" } };
   }
@@ -130,17 +169,17 @@ export function secretRequestAnswerInput(
 const SECRET_ANSWER_MESSAGE_PREFIX = "message:secret-request-answer:";
 
 /**
- * Notices that only repeat a secret card: the server tells the agent "The user
- * saved …" as a notification, and the card's own row already says so. Hidden
- * whenever that card is in the same list, however the notice was delivered.
+ * Hide only the duplicate. A saved API key belongs at the moment of saving
+ * (the server notification) even if its original request is several runs
+ * earlier. During paging or delivery either row can be the only one present.
  */
 export function secretAnswerNoticeIds(
   items: Iterable<{ readonly item: OrchestrationV2TurnItem }>,
 ): ReadonlySet<string> {
-  const cardIds = new Set<string>();
+  const cards = new Map<string, SecretRequestItem>();
   const notices: Array<{ readonly id: string; readonly cardId: string }> = [];
   for (const { item } of items) {
-    if (item.type === "secret_request") cardIds.add(item.id);
+    if (item.type === "secret_request") cards.set(item.id, item);
     else if (item.type === "notification") {
       const messageId = notificationMessageId(item.id);
       if (messageId?.startsWith(SECRET_ANSWER_MESSAGE_PREFIX)) {
@@ -148,7 +187,12 @@ export function secretAnswerNoticeIds(
       }
     }
   }
-  return new Set(notices.filter(({ cardId }) => cardIds.has(cardId)).map(({ id }) => id));
+  const redundant = new Set<string>();
+  for (const { cardId, id } of notices) {
+    const card = cards.get(cardId);
+    if (card) redundant.add(card.apiKey && card.secretStatus === "saved" ? cardId : id);
+  }
+  return redundant;
 }
 
 /** Failures whose message is written for the user and never echoes the request payload. */
@@ -180,6 +224,7 @@ export const API_KEY_EXPIRY_PRESETS = [
   { label: "7 days", days: 7 },
   { label: "30 days", days: 30 },
   { label: "90 days", days: 90 },
+  { label: "1 year", days: 365 },
   { label: "Never", days: null },
 ] as const;
 export const apiKeyExpiryFromDays = (days: number | null, now: number) =>
@@ -202,4 +247,86 @@ export function apiKeyExpiryLabel(expiresAt: number | null): string {
   // @effect-diagnostics-next-line globalDate:off -- Locale formatting at the shared client presentation boundary.
   const date = new Date(expiresAt);
   return `Deletes ${date.toLocaleDateString()}`;
+}
+
+const keyMachines = ["Mac", "Remote"] as const;
+
+export function apiKeyWhere(item: ApiKeyMetadata, localLabel?: string) {
+  if (item.originalMacCopy) return "Mac and Remote · Managed on Mac";
+  if (!item.devices) return localLabel ?? item.storedOn ?? "This computer";
+  const here = keyMachines.filter((name) => item.devices?.includes(name));
+  const waiting = keyMachines.filter((name) => !item.devices?.includes(name));
+  return [here.join(" · "), waiting.length ? "Waiting for " + waiting.join(" and ") : ""]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export function apiKeyConnectionLabel(binding: ApiKeyConnection) {
+  if (binding.kind === "api")
+    return [
+      binding.device,
+      binding.providerProxy ? "Provider proxy" : "Provider API",
+      binding.target,
+    ].join(" · ");
+  const delivery =
+    binding.delivery === "file"
+      ? "private file during use"
+      : binding.delivery === "helper"
+        ? "helper command"
+        : binding.delivery === "stdin"
+          ? "standard input"
+          : "environment";
+  return [
+    binding.tool,
+    binding.device,
+    binding.variable,
+    binding.kind === "harness" ? "private endpoint" : delivery,
+    binding.target,
+  ].join(" · ");
+}
+/** The provider a requested or saved key is sent to, e.g. "OpenRouter · openrouter.ai". */
+export function apiKeyProviderLabel(key: Pick<ApiKeyMetadata, "name" | "provider">) {
+  const found =
+    key.provider === undefined ? undefined : requestedKeyProvider(key.name, key.provider);
+  return found && found.title + " · " + new URL(found.origin).host;
+}
+
+export function apiKeyDescription(item: ApiKeyMetadata, localLabel?: string) {
+  const provider = apiKeyProviderLabel(item);
+  return [
+    ...(provider ? [provider] : []),
+    item.scope === "all" ? "All chats" : "This chat only",
+    apiKeyExpiryLabel(item.expiresAt),
+    apiKeyWhere(item, localLabel),
+    ...(item.proposals?.length ? ["Connection requested"] : []),
+  ].join(" · ");
+}
+
+/** One sentence naming the program or address that gets the key, and where it runs. */
+export function apiKeyRecipient(c: ApiKeyConnection, name: string) {
+  const origin = /^https:\/\/[^/]+/i.exec(c.target)?.[0];
+  if (!origin) {
+    const how =
+      c.delivery === "file"
+        ? c.fileTemplate
+          ? "in a private temporary config file"
+          : "in a private temporary file"
+        : c.delivery === "stdin"
+          ? "on standard input"
+          : c.delivery === "helper"
+            ? "from a helper command"
+            : "in its environment";
+    return `${c.target} runs as you on ${c.device} and gets ${name} ${how}.`;
+  }
+  const fallback = c.providerProxy ? defaultApiKeyOrigin(name) : undefined;
+  const where = !c.providerProxy
+    ? origin
+    : fallback
+      ? `${origin} instead of the default ${fallback}`
+      : `${origin}, a custom address`;
+  return c.kind === "api"
+    ? `Requests from ${c.device} send ${name} to ${where}.`
+    : c.kind === "harness"
+      ? `${c.tool} on ${c.device} gets a private handle. SSHCode sends ${name} to ${where}.`
+      : `SSHCode sends ${name} to ${where} for ${c.tool} on ${c.device}.`;
 }

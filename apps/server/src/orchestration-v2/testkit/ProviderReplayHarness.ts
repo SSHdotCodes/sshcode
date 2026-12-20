@@ -318,6 +318,10 @@ export function layerWithRegistry<Error>(
   const layerProvidedRegistry = registryLayer.pipe(
     Layer.provide(Layer.merge(layerContinuationRequests, McpProviderSessions.layer)),
   );
+  const layerProviders = ProviderRegistryMock.layer(
+    options.accountProviders,
+    options.getProvidersForUsageLimits,
+  );
   const layerServerSettings =
     options.serverSettingsLayer ??
     ServerSettings.layerTest({
@@ -419,6 +423,7 @@ export function layerWithRegistry<Error>(
   const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        layerProviders,
         layerHandoffBriefsProvided,
         layerContextHandoffServiceProvided,
         layerEventSinkProvided,
@@ -484,7 +489,7 @@ export function layerWithRegistry<Error>(
         layerRuntime,
         layerProviderSessionManagerProvided,
         layerProviderSwitchServiceProvided,
-        ProviderRegistryMock.layer(options.accountProviders, options.getProvidersForUsageLimits),
+        layerProviders,
         layerRunExecutionServiceProvided,
         layerServerSettings,
         ThreadForkService.layer,

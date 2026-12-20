@@ -199,7 +199,8 @@ describe("Claude model catalog", () => {
         value: "synthetic",
         resolvedModel: "claude-synthetic-newer[1m]",
         displayName: "Synthetic Newer",
-        supportedEffortLevels: ["low", "medium", "high", "unheard-of"],
+        supportedEffortLevels: ["low", "medium", "high", "unheard-of", "constructor"],
+        contextWindow: 654321,
       },
       { value: "claude-synthetic-newer", displayName: "Synthetic Newer (again)" },
       { value: "claude-synthetic-next", displayName: "Synthetic Next" },
@@ -212,6 +213,7 @@ describe("Claude model catalog", () => {
       {
         slug: "claude-synthetic-newer",
         name: "Claude Synthetic Newer",
+        contextWindow: 654321,
         effortLevels: ["low", "medium", "high"],
       },
       { slug: "claude-synthetic-next", name: "Claude Synthetic Next", effortLevels: [] },
@@ -232,6 +234,7 @@ describe("Claude model catalog", () => {
       badge: "new",
       isCustom: false,
       capabilities: {
+        contextWindow: 654321,
         optionDescriptors: [
           {
             id: "effort",

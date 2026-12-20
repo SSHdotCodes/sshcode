@@ -16,6 +16,11 @@ export function formatAppDisplayName(input: {
   return `${input.baseName} (${input.stageLabel})`;
 }
 
+/** The fork ships on the nightly channel. Only a development build needs a badge. */
+export function resolveEnvironmentIdentificationPillLabel(stageLabel: string): "Dev" | null {
+  return stageLabel.trim().toLowerCase() === "dev" ? "Dev" : null;
+}
+
 export function resolveServerBackedAppStageLabel(input: {
   readonly primaryServerVersion: string | null | undefined;
   readonly fallbackStageLabel: string;

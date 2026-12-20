@@ -57,6 +57,43 @@ Dimensions.addEventListener(
   },
 );
 
+/** Keep expensive readers alive within a screen of the viewport. Scroll
+ * samples use an offset, so only layout changes need a native measurement. */
+export function useNearInsightsViewport(ref: RefObject<ViewInstance | null>, enabled: boolean) {
+  const viewport = use(InsightsViewportContext);
+  const [near, setNear] = useState(viewport === null);
+  useEffect(() => {
+    if (!viewport || !enabled) return;
+    let active = true;
+    let anchor: number | undefined;
+    let last: boolean | undefined;
+    const check = () => {
+      if (anchor === undefined) return;
+      const y = anchor - viewport.offset();
+      // A small margin keeps a bounce at the threshold from repeatedly
+      // subscribing to and cancelling a scan.
+      const next = y < cachedWindowHeight * (last ? 2.25 : 2);
+      if (next !== last) {
+        last = next;
+        setNear(next);
+      }
+    };
+    const measure = () =>
+      ref.current?.measureInWindow((_x, y, width) => {
+        if (!active || width <= 0) return;
+        anchor = y + viewport.offset();
+        check();
+      });
+    measure();
+    const unsubscribe = viewport.subscribe((changed) => (changed ? measure() : check()));
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [enabled, ref, viewport]);
+  return enabled && (!viewport || near);
+}
+
 /**
  * Turns true, once, when the view behind `ref` has risen into the window. Without a
  * viewport (a screen that is not the home list) it is in view from the start.

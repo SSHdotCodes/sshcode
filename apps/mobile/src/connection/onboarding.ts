@@ -30,6 +30,20 @@ export const connectPairingUrl = createRuntimeCommand(connectionAtomRuntime, {
     ),
 });
 
+export const connectE2e = createRuntimeCommand(connectionAtomRuntime, {
+  label: "mobile:connection:connect-e2e",
+  scheduler: onboardingScheduler,
+  concurrency: {
+    mode: "singleFlight",
+    key: (input: ConnectionOnboarding.E2eEnrollmentConnectionInput) =>
+      JSON.stringify([input.url, input.environmentId ?? null, input.expectedEnvironmentId ?? null]),
+  },
+  execute: (input: ConnectionOnboarding.E2eEnrollmentConnectionInput) =>
+    ConnectionOnboarding.ConnectionOnboarding.pipe(
+      Effect.flatMap((onboarding) => onboarding.registerE2e(input)),
+    ),
+});
+
 export const updateBearerConnection = createRuntimeCommand(connectionAtomRuntime, {
   label: "mobile:connection:update-bearer",
   scheduler: onboardingScheduler,

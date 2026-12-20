@@ -24,6 +24,52 @@ const layerProviderSessionRuntime = ProviderSessionRuntime.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );
 
+describe("pairing credential storage", () => {
+  it.effect(
+    "migrates old grants and never accepts a database digest, a different proof or a replay",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const links = yield* AuthPairingLinks.AuthPairingLinkRepository;
+        const input = {
+          method: "one-time-token" as const,
+          scopes,
+          subject: "one-time-token",
+          label: null,
+          proofKeyThumbprint: "intended-device",
+          createdAt: issuedAt,
+          expiresAt,
+        };
+        yield* links.create({ ...input, id: "new", credential: "new-fixture" });
+        const created = yield* sql<{
+          credential: string;
+        }>`SELECT credential FROM auth_pairing_links WHERE id='new'`;
+        assert.notEqual(created[0]!.credential, "new-fixture");
+        yield* sql`INSERT INTO auth_pairing_links
+        (id,credential,method,scopes,subject,label,proof_key_thumbprint,created_at,expires_at,consumed_at,revoked_at)
+        SELECT 'old','old-fixture',method,scopes,subject,label,proof_key_thumbprint,created_at,expires_at,consumed_at,revoked_at
+        FROM auth_pairing_links WHERE id='new'`;
+        yield* AuthPairingLinks.make;
+        const reopened = yield* AuthPairingLinks.make;
+        const rows = yield* sql<{
+          id: string;
+          credential: string;
+        }>`SELECT id,credential FROM auth_pairing_links`;
+        assert.lengthOf(rows, 2);
+        for (const row of rows) {
+          const plain = row.id + "-fixture";
+          assert.notInclude(row.credential, plain);
+          const consume = (credential: string, proofKeyThumbprint = "intended-device") =>
+            reopened.consumeAvailable({ credential, proofKeyThumbprint, now, consumedAt: now });
+          assert.equal((yield* consume(row.credential))._tag, "None");
+          assert.equal((yield* consume(plain, "different-device"))._tag, "None");
+          assert.equal((yield* consume(plain))._tag, "Some");
+          assert.equal((yield* consume(plain))._tag, "None");
+        }
+      }).pipe(Effect.provide(layerAuthPairingLink)),
+  );
+});
+
 describe("persistence error correlation", () => {
   it.effect("correlates auth session SQL and row-decode failures without sensitive fields", () =>
     Effect.gen(function* () {
@@ -129,7 +175,7 @@ describe("persistence error correlation", () => {
         )
         VALUES (
           ${id},
-          ${credential},
+          ${AuthPairingLinks.pairingDigest(credential)},
           ${"one-time-token"},
           ${scopesPayload},
           ${subject},

@@ -122,16 +122,14 @@ it("lists detected Step Code models under StepFun and picks the plan ahead of Op
     act(() => maker!.click());
     const model = (name: string) =>
       exact("[role='option'] div", name)?.closest<HTMLElement>("[role='option']");
-    for (const name of [
-      "Step Code default",
-      "Step 5",
-      "Step 5 Preview",
-      "Step 3.7 Flash",
-      "Step 3.5 Flash",
-      "Step 3.5 Flash 2603",
-    ]) {
+    for (const name of ["Step Code default", "Step 5", "Step 3.7 Flash", "Step 3.5 Flash"]) {
       expect(model(name), name).toBeDefined();
     }
+    const choices = [...document.querySelectorAll('[role="option"]')];
+    const five = choices.filter((row) => row.textContent?.includes("Step 5"));
+    expect(five).toHaveLength(2);
+    expect(five.filter((row) => row.textContent?.includes("Preview"))).toHaveLength(1);
+    expect(choices.filter((row) => row.textContent?.includes("Step 3.5 Flash"))).toHaveLength(1);
     const search = document.querySelector<HTMLInputElement>('input[placeholder="Search models…"]')!;
     const setQuery = (query: string) =>
       act(() => {

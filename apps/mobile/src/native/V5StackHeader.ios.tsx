@@ -3,7 +3,9 @@ import type {
   NativeStackHeaderItemMenu,
   NativeStackNavigationOptions,
 } from "@react-navigation/native-stack";
-import { isValidElement, useEffect, useRef } from "react";
+import { isValidElement, use, useEffect, useRef } from "react";
+import { splitBarPlacement, verticalBarPlacement } from "./verticalBar";
+import { NativeWorkspaceStripContext } from "./v5-workspace-context";
 import { Platform, StyleSheet } from "react-native";
 import { useMobileNavigationTheme } from "../lib/useMobileNavigationTheme";
 import { useNativeLayoutMetrics } from "../native/native-layout-metrics";
@@ -143,10 +145,12 @@ export function V5StackHeader(props: {
   readonly options: Options;
   readonly canGoBack: boolean;
   readonly primary?: boolean;
+  readonly chat?: boolean;
 }) {
   const { options } = props;
   const theme = useMobileNavigationTheme();
   const nativeMetrics = useNativeLayoutMetrics();
+  const hasUsageStrip = use(NativeWorkspaceStripContext);
   const searchRef = useRef<SearchBarCommands>(null);
   const itemProps = { tintColor: options.headerTintColor, canGoBack: props.canGoBack };
   const leading = convertItems(options.unstable_headerLeftItems?.(itemProps) ?? [], "leading");
@@ -238,6 +242,22 @@ export function V5StackHeader(props: {
     leading.push({ type: "item", id: "custom-left", render: () => left });
   if (!options.unstable_headerRightItems && isValidElement(right))
     trailing.push({ type: "item", id: "custom-right", render: () => right });
+  const duo =
+    Platform.OS === "ios" &&
+    !Platform.isPad &&
+    nativeMetrics != null &&
+    nativeMetrics.verticalBarEdge !== "none";
+  const splitDetail = duo && !props.primary && nativeMetrics.horizontalSizeClass === "regular";
+  const isDuoChat = duo && props.chat;
+  // Enforce one budget across both sides of the native header. Otherwise UIKit can
+  // automatically send another group into the same space as the tab switcher.
+  const placeHeaderItem = (item: HeaderItem): HeaderItem => {
+    if (item.type !== "item") return item;
+    if (hasUsageStrip) return { ...item, axisBehavior: verticalBarPlacement(item.id) };
+    if (splitDetail)
+      return { ...item, axisBehavior: splitBarPlacement(item.id, nativeMetrics.height) };
+    return item;
+  };
   const title = typeof options.headerTitle === "string" ? options.headerTitle : options.title;
   const titleElement =
     typeof options.headerTitle === "function"
@@ -264,11 +284,13 @@ export function V5StackHeader(props: {
   const titleStyle = StyleSheet.flatten(options.headerTitleStyle);
   const headerStyle = StyleSheet.flatten(options.headerStyle);
   const appearance = {
-    // A clear color also removes UIKit's material. Let UIKit supply it for
-    // translucent bars so scrolling content can appear beneath native blur.
-    backgroundColor: options.headerTransparent
-      ? undefined
-      : (headerStyle?.backgroundColor ?? theme.colors.card),
+    // The stack is outside HarnessThemeScope. ThreadHeader gives us its
+    // opaque canvas in contentStyle, including changes on an existing route.
+    backgroundColor: isDuoChat
+      ? (StyleSheet.flatten(options.contentStyle)?.backgroundColor ?? theme.colors.background)
+      : options.headerTransparent
+        ? undefined
+        : (headerStyle?.backgroundColor ?? theme.colors.card),
     shadowColor: options.headerShadowVisible === false ? "transparent" : undefined,
     titleFontSize: titleStyle?.fontSize,
     titleFontFamily: titleStyle?.fontFamily,
@@ -309,8 +331,8 @@ export function V5StackHeader(props: {
             />
           ) : undefined,
         toolbarItems: bottom,
-        leadingItems: leading,
-        trailingItems: trailing,
+        leadingItems: leading.map(placeHeaderItem),
+        trailingItems: trailing.map(placeHeaderItem),
         titleItem: isValidElement(titleElement)
           ? { id: "title", render: () => titleElement }
           : undefined,

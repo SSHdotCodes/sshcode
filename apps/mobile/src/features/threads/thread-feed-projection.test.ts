@@ -307,8 +307,10 @@ describe("streaming feed projection", () => {
       const next = project(projection);
       expect(historyReads).toBe(0);
       expect(next.feed.at(-1)).toMatchObject({ message: { text: "First chunk and next chunk" } });
-      // The streaming reply is the last row: no idle Thinking row follows a visible reply.
-      expect(next.rows.at(-1)).toBe(next.feed.at(-1));
+      // Only the reply changes. The live slot and its clock stay put between tokens.
+      expect(next.rows.at(-2)).toBe(next.feed.at(-1));
+      expect(next.rows.at(-1)).toMatchObject({ type: "thinking", label: "Writing" });
+      expect(next.rows.at(-1)).toBe(before.rows.at(-1));
       expect(next.feed[0]).toBe(before.feed[0]);
       expect(next.summary).toBe(before.summary);
       expect(next.presentedSummary).toBe(before.presentedSummary);

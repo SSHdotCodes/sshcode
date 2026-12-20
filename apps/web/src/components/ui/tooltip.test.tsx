@@ -210,6 +210,48 @@ describe("Tooltip lazy mounting", () => {
     expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
   });
 
+  it("dismisses a hovered tooltip that reports its open state when the area scrolls", async () => {
+    const onOpenChange = vi.fn();
+    await act(async () => {
+      root.render(
+        <TooltipProvider delay={0} closeDelay={0}>
+          <TooltipScrollDismissArea>
+            <div data-testid="scroll-host">
+              <Tooltip onOpenChange={onOpenChange}>
+                <TooltipTrigger
+                  render={
+                    <button type="button" data-testid="reported">
+                      Reported
+                    </button>
+                  }
+                />
+                <TooltipPopup>Reported tip</TooltipPopup>
+              </Tooltip>
+            </div>
+          </TooltipScrollDismissArea>
+        </TooltipProvider>,
+      );
+    });
+    const trigger = container.querySelector<HTMLElement>('[data-testid="reported"]')!;
+    const scrollHost = container.querySelector<HTMLElement>('[data-testid="scroll-host"]')!;
+
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"][data-open]')?.textContent).toBe(
+      "Reported tip",
+    );
+
+    await act(async () => {
+      scrollHost.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"][data-open]')).toBeNull();
+    expect(onOpenChange).toHaveBeenLastCalledWith(false, expect.anything());
+  });
+
   it("closes an open tooltip cleanly when its subtree is hidden via Activity", async () => {
     const { Activity } = await import("react");
     function Harness({ hidden }: { readonly hidden: boolean }) {

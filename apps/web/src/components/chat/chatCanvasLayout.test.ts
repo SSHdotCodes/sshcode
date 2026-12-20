@@ -344,7 +344,8 @@ describe("workspace card beside chat", () => {
     expect(withCard(1012).chat).toMatchObject({ left: 48, width: 640 });
   });
   it("reserves the marker gutter across widths where the details card fits", () => {
-    for (let width = 1012; width <= 1440; width++) {
+    // The card fits from 1108: below that it yields rather than narrow the composer.
+    for (let width = 1108; width <= 1440; width++) {
       const container = { width, height: 900 };
       const card = resolveThreadDetailsCardLayout({
         container,
@@ -353,7 +354,7 @@ describe("workspace card beside chat", () => {
       })!;
       const chat = withCard(width).chat;
       expect(chat.left).toBeGreaterThanOrEqual(48);
-      expect(chat.width).toBeGreaterThanOrEqual(640);
+      expect(chat.width).toBe(736);
       expect(card.x - chat.left - chat.width).toBeGreaterThanOrEqual(32);
     }
   });

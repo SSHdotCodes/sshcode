@@ -1,8 +1,39 @@
+import { AGENT_EFFORT_GUIDANCE } from "./agentEffort.ts";
+import { MODELSCOPE_QWEN_INSTANCE_ID } from "@t3tools/contracts";
 import { TEAM_BOARD_DESCRIPTION } from "../teamBoard/model.ts";
 import type { ToolsListTransform } from "./AgentToolCatalog.ts";
 import { compactAdvertisedInput } from "./advertisedJsonSchema.ts";
-const eagerRegistryAgents = new Set(["devin", "hermes", "kimi"]);
-const outputSchemaIgnoredRegistryAgents = new Set(["hermes", "kimi", "minimax-code", "qwen-code"]);
+const eagerRegistryAgents = new Set(["devin", "hermes", "kimi", "kimi-code"]);
+const outputSchemaIgnoredRegistryAgents = new Set([
+  "claude-acp",
+  "hermes",
+  "kimi",
+  "kimi-code",
+  "minimax-code",
+  "qwen",
+  "qwen-code",
+]);
+
+export interface McpProviderInstanceLike {
+  readonly driver: string;
+  readonly config?: unknown;
+}
+
+const SYNTHESIZED_PROVIDER_INSTANCES: Readonly<Record<string, McpProviderInstanceLike>> = {
+  [MODELSCOPE_QWEN_INSTANCE_ID]: { driver: "acpRegistry", config: { agentId: "qwen-code" } },
+};
+
+/**
+ * Resolve an instance from settings or the synthesized ModelScope definition.
+ * ModelScope respects an explicit user override in `settings.providerInstances`.
+ */
+export function resolveMcpProviderInstance(
+  instances: Readonly<Record<string, McpProviderInstanceLike | undefined>>,
+  instanceId: string | undefined,
+): McpProviderInstanceLike | undefined {
+  if (instanceId === undefined) return undefined;
+  return instances[instanceId] ?? SYNTHESIZED_PROVIDER_INSTANCES[instanceId];
+}
 
 /** Antigravity's refresh of a live MCP catalog is unverified. */
 export function callerSupportsLinkFiles(
@@ -10,7 +41,7 @@ export function callerSupportsLinkFiles(
   instanceId: string | undefined,
 ): boolean {
   if (instanceId === undefined) return false;
-  const driver = instances[instanceId]?.driver ?? instanceId;
+  const driver = resolveMcpProviderInstance(instances, instanceId)?.driver ?? instanceId;
   return driver !== "antigravity" && driver !== "antigravity_pro";
 }
 
@@ -28,7 +59,7 @@ export function callerIgnoresOutputSchema(
   instanceId: string | undefined,
 ): boolean {
   if (instanceId === undefined) return false;
-  const instance = instances[instanceId];
+  const instance = resolveMcpProviderInstance(instances, instanceId);
   const driver = instance?.driver ?? instanceId;
   if (driver === "claudeAgent" || driver === "antigravity" || driver === "grok") return true;
   const config = instance?.config;
@@ -42,7 +73,7 @@ export function callerIgnoresOutputSchema(
   return (
     "commandPath" in config &&
     typeof config.commandPath === "string" &&
-    /(?:^|[/\\])(?:hermes(?:-acp)?|kimi(?:-steer)?|qwen(?:-code)?|code-acp)(?:\.exe)?$/iu.test(
+    /(?:^|[/\\])(?:claude-agent-acp|hermes(?:-acp)?|kimi(?:-(?:code|steer))?|qwen(?:-code)?|code-acp)(?:\.exe)?$/iu.test(
       config.commandPath.trim(),
     )
   );
@@ -63,7 +94,7 @@ export function callerUsesCompactCatalog(
   instanceId: string | undefined,
 ): boolean {
   if (instanceId === undefined) return false;
-  const instance = instances[instanceId];
+  const instance = resolveMcpProviderInstance(instances, instanceId);
   const driver = instance?.driver ?? instanceId;
   if (driver === "antigravity" || driver === "muse") return true;
   const config = instance?.config;
@@ -77,164 +108,173 @@ export function callerUsesCompactCatalog(
   return (
     "commandPath" in config &&
     typeof config.commandPath === "string" &&
-    /(?:^|[/\\])(?:devin|hermes(?:-acp)?|kimi(?:-steer)?)(?:\.exe)?$/iu.test(
+    /(?:^|[/\\])(?:devin|hermes(?:-acp)?|kimi(?:-(?:code|steer))?)(?:\.exe)?$/iu.test(
       config.commandPath.trim(),
     )
   );
 }
+
+// Harnesses without MCP tool search forward every listed declaration to the model on
+// every request. Behind `t3_tool` they list the core tools and look the rest up when
+// needed. Qwen Code scored as well or better that way on Qwen 3.8 27B with half the
+// prompt; Hermes stays eager (DeepSeek V4.1 Flash dropped 41/66 to 35/66, 12-19,
+// evals/mcp-tool-use/dispatcher-ab.ts).
+type DeferredRegistryHarness = "devin" | "qwenCode";
+const deferredRegistryAgents: Readonly<Record<string, DeferredRegistryHarness>> = {
+  devin: "devin",
+  qwen: "qwenCode",
+  "qwen-code": "qwenCode",
+};
+const deferredRegistryCommands: ReadonlyArray<readonly [RegExp, DeferredRegistryHarness]> = [
+  [/(?:^|[/\\])devin(?:\.exe|\.cmd)?$/iu, "devin"],
+  [/(?:^|[/\\])qwen(?:-code)?(?:\.exe|\.cmd)?$/iu, "qwenCode"],
+];
 
 export function deferredMcpHarness(
   instances: Readonly<
     Record<string, { readonly driver: string; readonly config?: unknown } | undefined>
   >,
   id: string | undefined,
-): "devin" | "muse" | "stepCode" | undefined {
+): "devin" | "muse" | "stepCode" | DeferredRegistryHarness | undefined {
   if (id === undefined) return undefined;
-  const instance = instances[id];
+  const instance = resolveMcpProviderInstance(instances, id);
   const driver = instance?.driver ?? id;
   if (driver === "muse" || driver === "stepCode") return driver;
   if (driver !== "acpRegistry") return undefined;
   const config = instance?.config;
   if (typeof config !== "object" || config === null) return undefined;
-  return ("agentId" in config &&
-    typeof config.agentId === "string" &&
-    config.agentId.trim() === "devin") ||
-    ("commandPath" in config &&
-      typeof config.commandPath === "string" &&
-      /(?:^|[/\\])devin(?:\.exe|\.cmd)?$/iu.test(config.commandPath.trim()))
-    ? "devin"
-    : undefined;
+  if ("agentId" in config && typeof config.agentId === "string") {
+    const agent = deferredRegistryAgents[config.agentId.trim()];
+    if (agent) return agent;
+  }
+  if (!("commandPath" in config) || typeof config.commandPath !== "string") return undefined;
+  const command = config.commandPath.trim();
+  return deferredRegistryCommands.find(([pattern]) => pattern.test(command))?.[1];
 }
 
 const descriptions: Readonly<Record<string, string>> = {
-  t3_mcp_servers_read: "List MCP settings or projectId overrides (unshared/unlinked).",
+  t3_mcp_servers_read: "MCP settings or projectId overrides (unshared/unlinked).",
   t3_mcp_server_update:
-    "Full-access/default interaction mode, unshared/unlinked. command/args/env or url/headers/oauth. ${ENV} or all-chats {{KEY}}. null removes. projectId scopes; {enabled} switches inherited.",
-  bot_memory: "Add, edit or remove your dated notes.",
-  ask_user:
-    "Ask up to 4 user questions on a card with '(Recommended)' first; answers arrive as messages.",
-  computer_action:
-    "Act on a computer lease via snapshot refs; clickAt needs captureId from computer_screenshot.",
+    "Set command/args/env or url/headers/oauth (full-access/default, unlinked). ${ENV} or all-chats {{KEY}}; null removes; projectId scopes; {enabled} toggles.",
+  bot_memory: "Add, edit or remove dated notes.",
+  ask_user: "Ask <=4 card questions ('(Recommended)' first); answers arrive as messages.",
+  computer_action: "Act on desktop lease via snapshot refs (clickAt needs captureId).",
   computer_open: "Lease desktop control for GUI testing.",
-  council: "Ask 2–4 read-only subagents one self-contained question blind and compare reports.",
-  device_list: "List device hosts, simulators, and emulators before opening one.",
-  device_open: "Open a simulator/emulator and return its agent-device command.",
-  create_threads:
-    "Create top-level chats only on user request; use delegate_task for owned subagents.",
+  council: "Ask 2-4 read-only subagents one blind question and compare.",
+  device_list: "List device hosts, simulators and emulators.",
+  device_open: "Open simulator/emulator and get agent-device command.",
+  create_threads: "Create top-level chats only when asked; delegate_task for subagents.",
   delegate_task:
-    "Start an owned subagent with a self-contained brief (no parent history). Fresh clientRequestId except on retry.",
-  list_api_keys: "List stored API key names and metadata without values.",
-  message_bot: "Tell the user's bot something.",
-  list_scheduled_tasks:
-    "List schedules (this project by default); pass scheduledTaskId for full prompt.",
-  model_preferences:
-    "Read user model family rankings for a task, resolved to current provider/model IDs.",
-  monitor_list:
-    "List this thread’s monitors (includeOutput adds recent output). Wait for wakes; don’t poll.",
+    "Start subagent (no parent history; full brief; reuse clientRequestId only on retry). " +
+    AGENT_EFFORT_GUIDANCE,
+  list_api_keys: "List project defaults and keys.",
+  message_bot: "Tell the user's bot.",
+  list_scheduled_tasks: "List schedules (default this project); scheduledTaskId reads prompt.",
+  model_preferences: "User model rankings for a task, resolved to current IDs.",
+  monitor_list: "List thread monitors (includeOutput adds tail). Don't poll.",
   monitor_start:
-    "Run a background command (full-access/default) with output/exit wakes. Own process over 10m: durable; waits on anything else: restartable.",
-  monitor_stop: "Stop a monitor and its process group.",
+    "Background command with output/exit wakes (full-access/default). Own process >10m: durable; external check: restartable.",
+  monitor_stop: "Stop monitor and process group.",
   orchestrator_capabilities:
-    "Model IDs. Check recentFailure and yourRuns (taskKind for similar work). Use modelSearch, nextCursor.",
+    "Models. Check recentFailure, yourRuns(taskKind). modelSearch, nextCursor. audio via attachmentPaths. " +
+    AGENT_EFFORT_GUIDANCE,
   prepare_api_key:
-    "Prepare saved keys; run the returned one-use 60s commands on the server host, keeping values private.",
-  preview_act: "Act on a tab via aria-ref from preview_snapshot or paired x/y.",
-  preview_dialog: "Accept or dismiss a preview_status dialog; supply promptText for prompts.",
-  preview_evaluate:
-    "Run JS in a controlled preview tab and return JSON; use preview_snapshot for user-driven tabs.",
-  preview_navigate: "Navigate a tab via url or target ({kind:'environment-port',port}).",
-  preview_open:
-    "Open a collaborative tab; parallel subagents set reuseExistingTab=false and pass their own tabId.",
+    "Prepare key(s) for SDK env after approval; name + connect for tools; never expose.",
+  preview_act: "Act on tab via aria-ref from preview_snapshot or x/y.",
+  preview_dialog: "Accept/dismiss preview_status dialog (promptText for prompts).",
+  preview_evaluate: "Run JS in controlled tab and return JSON (preview_snapshot on user tabs).",
+  preview_navigate: "Navigate tab via url or target ({kind:'environment-port',port}).",
+  preview_open: "Open shared tab (parallel subagents: reuseExistingTab=false + own tabId).",
   preview_recording_start: "Record a shared tab.",
   preview_recording_stop: "Stop and save tab recording locally.",
-  preview_resize:
-    "Set viewport via mode=fill, freeform (width, height), or preset (device, orientation).",
+  preview_resize: "Resize viewport: fill, freeform(width,height), or preset.",
   preview_snapshot:
-    "Read semantic tree with aria-ref locators; since returns patches (apply last to first); save writes PNG.",
+    "Semantic tree with aria-ref; since returns reverse-order patches; save writes PNG.",
   preview_wait_for: "Wait for tab conditions.",
-  qa_sandbox: "Start/check/stop isolated UI QA with fake models in a background tab.",
+  qa_sandbox: "Start/status/stop isolated app QA with fake models.",
   report_progress: "Update the user's progress card.",
-  request_api_key: "Ask for a reusable named API key on a private card; never ask in chat.",
+  request_api_key: "Use project default or private key card; never ask in chat.",
   request_secret:
-    "Ask privately for a secret (or multi-part via fields); default secretRef or delivery=file for shell, never print.",
-  schedule_task:
-    "Create/edit/pause a scheduled task. scheduledTaskId updates supplied fields; enabled=false pauses.",
-  show_card:
-    "Show the user a native card: text, chat rows, stats, progress, small chart, image, reply buttons, or inputs.",
+    "Private secret card (fields for multi-part); secretRef or delivery=file, never print.",
+  schedule_task: "Create/edit/pause schedule (scheduledTaskId patches; enabled=false pauses).",
+  show_card: "Show native card (text, chats, stats, progress, chart, image, actions, inputs).",
   t3_queue:
-    "List, read, edit, cancel, or reorder queued messages; promote_to_steer targets an active run.",
-  search_x: "Search X posts via keywords/operators. Defaults to 7 days; deep searches all dates.",
+    "List/read/edit/cancel/reorder your queued sends on either computer; promote_to_steer delivers now.",
+  search_x: "Search X posts (default 7d; deep=all dates; read_x_post for URLs).",
   team_board: TEAM_BOARD_DESCRIPTION,
   t3_link_files: "List, read, search, write or delete files in a linked chat's folder.",
-  t3_pending_request_list: "List pending user questions for this or another accessible thread.",
-  t3_pending_request_read: "Read a pending user question and its options.",
-  t3_pending_request_respond: "Answer a pending user question by requestId and question IDs.",
-  t3_thread_organize: "Pin, archive, settle, or snooze a thread; snooze needs snoozedUntil.",
-  t3_thread_list: "List T3 threads and task IDs; filter by project and page via cursor=nextCursor.",
+  t3_pending_request_list: "List pending user questions in a thread.",
+  t3_pending_request_read: "Read pending user question and options.",
+  t3_pending_request_respond: "Answer pending question card by requestId.",
+  t3_thread_organize: "Pin, archive, settle, or snooze a thread (snooze needs snoozedUntil).",
+  t3_thread_list: "Chats and task IDs; filter by project; cursor=nextCursor.",
   t3_thread_read:
-    "Read chat/activity by threadId or taskId. view=user for feedback. Older: beforePosition=prevPosition.",
+    "Read chat/activity by threadId/taskId; view=user for human turns; older: beforePosition=prevPosition.",
   t3_thread_send:
-    "Message a thread or subagent (peer runs wake on completion). Answer questions via t3_pending_request_respond; reviews use delegate_task.",
-  t3_thread_update: "Edit thread metadata.",
-  t3_thread_wait:
-    "Wait for a run. Prefer wakes for peers and subagents. Timeout leaves it running.",
-  task_cancel: "Stop an owned subagent, later turns and nested work, or remove a queued send.",
+    "Message thread/subagent (peers wake on finish). Questions: t3_pending_request_respond; reviews: delegate_task.",
+  t3_thread_update:
+    "Edit metadata/queue on either computer; set_model sets next-turn target (direct subagents/self unless user asked now: userNamedModel=true).",
+  t3_thread_wait: "Wait for a run (prefer wakes); timeout leaves it running.",
+  task_cancel: "Stop owned subagent, later turns and nested work, or drop queued send.",
   merge_task: "Check subagent merge and return apply command.",
-  task_status: "Subagent status/report. Wait for wakes. Page summaryOffset=nextSummaryOffset.",
-  usage_limits: "Provider limits, capacity and resets.",
-  workflow: "Run or manage a multi-phase workflow via action and action-specific fields.",
+  task_status:
+    "Subagent status/report, or team=true/nextCursor. Don't poll; page via nextSummaryOffset.",
+  usage_limits: "Provider limits, pace, capacity and resets.",
+  workflow: "Run or manage a multi-phase workflow.",
 };
 
 // Field guidance that carries a choice the shape cannot express. Keep shared
 // fields here once, and put tool-specific mechanics in the description above.
 const fieldGuidance: Readonly<Record<string, string>> = {
-  attachmentPaths: "Workspace or attachment files, 50 MiB total.",
-  bindToCurrentThread: "Default true; false starts a fresh thread per run.",
-  grades: "[{taskId,score:1-6,note}] for work below the brief.",
-  restartable: "Relaunch after a restart; read-only waits only, not with durable.",
-  silenceMs: "Wake once after this much silence; re-arms on output. Not with durable.",
-  wakeOn: "Regex for matching lines plus exit; false for exit only.",
-  expectMinutes: "Wake if the command runs well past this.",
-  withEdits: "Include uncommitted edits in a worktree subagent.",
-  userNamedModel: "User named this exact legacy or custom model.",
+  attachmentPaths: "Workspace/attachment files, <=50 MiB total.",
+  bindToCurrentThread: "Default true; false starts a new thread per run.",
+  grades: "[{taskId,score:1-6,note}] when below brief.",
+  restartable: "Relaunch on restart; read-only checks only, not with durable.",
+  silenceMs: "Wake once on silence (re-arms on output); not with durable.",
+  wakeOn: "Line regex + exit; false for exit only.",
+  expectMinutes: "Wake if running well past this.",
+  withEdits: "Include dirty edits in worktree.",
+  userNamedModel: "User named this exact legacy/custom model.",
   userNamedAccount: "Exact user-named account.",
 };
 
 const toolFieldGuidance: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  t3_thread_update: {
+    target: "Model/options from orchestrator_capabilities (options alone update current model).",
+    userNamedModel: "True only when explicitly requested now; never infer.",
+  },
   delegate_task: {
-    role: "Kind of work.",
-    isolation: "shared by default; worktree starts at last commit and runs setup.",
-    target:
-      "Separate providerInstanceId and model from orchestrator_capabilities. Omit to inherit.",
-    mode: "async by default; wait returns on result, question, or timeout.",
-    repositoryPath: "Absolute checkout path; needed from a scratch chat.",
-    runtimeMode: "Inherit by default; override only for user-requested supervision.",
-    timeoutMs: "4 min default. Timeout leaves the subagent running.",
+    isolation: "Default shared; worktree runs setup at HEAD.",
+    teamBoard: "On if shared except research/review.",
+    target: "From orchestrator_capabilities; omit to inherit.",
+    mode: "Default async; wait returns on result, question or timeout.",
+    repositoryPath: "Absolute repo path for scratch chats.",
+    runtimeMode: "Inherit unless user asks.",
+    timeoutMs: "Default 4m; child keeps running on timeout.",
   },
   monitor_start: {
-    durable:
-      "Your own process: survives server restarts and returns logPath; default wake is exit only.",
-    persistent: "Ordinary monitor with no default timeout.",
+    durable: "Own process: survives restarts, returns logPath, exit-only wake by default.",
+    persistent: "No default timeout.",
   },
   preview_snapshot: {
-    includeImage: "Return a PNG for visual inspection; default false.",
-    save: "Write a PNG and return its absolute screenshotPath.",
+    includeImage: "Include PNG for visual check (default false).",
+    save: "Save PNG and return screenshotPath.",
   },
   schedule_task: {
-    secretRef: "One-use signing secret from request_secret.",
-    signature: "Optional HMAC-SHA256 check over the raw request body.",
+    secretRef: "One-use secret from request_secret.",
+    signature: "Optional HMAC-SHA256 over raw body.",
     schedule:
-      "interval needs everyMs; fixed_time needs timeOfDay (HH:mm); once needs runAt (ISO timestamp); webhook needs only type.",
-    weekdays: "0=Sunday through 6=Saturday; omit for every day.",
+      "interval: everyMs; fixed_time: timeOfDay (HH:mm); once: runAt (ISO); webhook: type only.",
+    weekdays: "0=Sun..6=Sat; omit for daily.",
   },
   t3_link_files: {
     link: "Link id; omit with one link.",
   },
   t3_thread_read: {
-    itemId: "Read full item text; pass nextTextOffset as textOffset to continue.",
+    itemId: "Full item text; page via textOffset=nextTextOffset.",
   },
   t3_thread_send: {
-    mode: "Use auto across computers. For local chats, auto steers and queue waits if busy.",
+    mode: "Across computers use auto, steer, or queue (never restart). Auto steers; queue waits if busy.",
   },
 };
 

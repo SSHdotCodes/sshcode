@@ -1,0 +1,97 @@
+import type { ComposerPersonalWords } from "@t3tools/contracts";
+import type { ComposerAutocorrector } from "./composerAutocorrect";
+
+/**
+ * Loads the on-device corrector on first use and keeps what it learns on this
+ * device: words the user undid a fix for, and the owner's own words from the
+ * server. Typing never waits for any of it; words finished before the
+ * corrector is ready simply go unchecked.
+ */
+
+interface LoadedCorrector extends ComposerAutocorrector {
+  readonly setPersonalWords: (words: ReadonlyMap<string, number>) => void;
+}
+
+export const AUTOCORRECT_LEARNED_STORAGE_KEY = "sshcode:autocorrect-learned:v1";
+const MAX_LEARNED = 2000;
+const RETRY_AFTER_MS = 60_000;
+const PERSONAL_WORDS_TTL_MS = 30 * 60_000;
+
+let corrector: LoadedCorrector | null = null;
+let loading = false;
+let failedAt = 0;
+let personalWords: ReadonlyMap<string, number> | null = null;
+const personalWordsFetchedAt = new Map<string, number>();
+
+export function readLearnedWords(): string[] {
+  try {
+    const parsed: unknown = JSON.parse(
+      localStorage.getItem(AUTOCORRECT_LEARNED_STORAGE_KEY) ?? "[]",
+    );
+    return Array.isArray(parsed)
+      ? parsed.filter((word): word is string => typeof word === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function rememberLearnedWord(word: string): void {
+  const normalized = word.toLowerCase();
+  const words = readLearnedWords().filter((existing) => existing !== normalized);
+  words.push(normalized);
+  try {
+    localStorage.setItem(
+      AUTOCORRECT_LEARNED_STORAGE_KEY,
+      JSON.stringify(words.slice(-MAX_LEARNED)),
+    );
+  } catch {
+    // A full or blocked store only means the word is forgotten after a reload.
+  }
+}
+
+async function load(): Promise<void> {
+  try {
+    const { getAutocorrectEngine } = await import("~/autocorrect");
+    const engine = await getAutocorrectEngine();
+    for (const word of readLearnedWords()) engine.learnWord(word);
+    if (personalWords) engine.setPersonalWords(personalWords);
+    corrector = engine;
+  } catch {
+    failedAt = Date.now();
+  } finally {
+    loading = false;
+  }
+}
+
+/** The ready corrector, or null; the first call starts loading it. */
+export function getComposerAutocorrector(): ComposerAutocorrector | null {
+  if (!corrector && !loading && Date.now() - failedAt > RETRY_AFTER_MS) {
+    loading = true;
+    void load();
+  }
+  return corrector;
+}
+
+/** Fetches the owner's words from one environment at most every 30 minutes. */
+export function refreshComposerPersonalWords(
+  environmentId: string,
+  read: () => Promise<ComposerPersonalWords | undefined>,
+): void {
+  const last = personalWordsFetchedAt.get(environmentId) ?? 0;
+  if (Date.now() - last < PERSONAL_WORDS_TTL_MS) return;
+  personalWordsFetchedAt.set(environmentId, Date.now());
+  void read()
+    .then((result) => {
+      if (!result) return;
+      const words = new Map(personalWords ?? []);
+      for (const { word, count } of result.words) {
+        words.set(word, Math.max(words.get(word) ?? 0, count));
+      }
+      personalWords = words;
+      corrector?.setPersonalWords(words);
+    })
+    .catch(() => {
+      // An older server without the request: try again after the same wait.
+    });
+}

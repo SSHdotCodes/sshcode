@@ -168,7 +168,7 @@ export function createComposerAttachmentUploadQueue(options: {
       const done = Promise.resolve()
         .then(() =>
           uploadAttachment(request, controller.signal, (progress) => {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted || !states[key]) return;
             setState(key, {
               status: "uploading",
               progress: Math.floor(Math.max(0, Math.min(1, progress)) * 20) / 20,
@@ -191,6 +191,7 @@ export function createComposerAttachmentUploadQueue(options: {
         })
         .finally(() => {
           jobs.delete(key);
+          if (!desired.has(key)) setState(key, undefined);
           pump();
         });
       jobs.set(key, { controller, done });
@@ -198,7 +199,15 @@ export function createComposerAttachmentUploadQueue(options: {
   }
 
   return {
-    sync(requests: ReadonlyArray<ComposerAttachmentUploadRequest>) {
+    /** Send may have taken ownership while the draft was uploading. Only
+     * wait for this message's transfers, never the rest of the queue. */
+    running(environmentId: EnvironmentId, attachments: readonly DraftComposerAttachment[]) {
+      return attachments.flatMap((attachment) => {
+        const job = jobs.get(composerAttachmentUploadKey(environmentId, attachment.id));
+        return job && !job.controller.signal.aborted ? [job.done] : [];
+      });
+    },
+    sync(requests: ReadonlyArray<ComposerAttachmentUploadRequest>, queued?: ReadonlySet<string>) {
       if (disposed) return;
       desired = new Map(
         requests.map((request) => [
@@ -207,10 +216,10 @@ export function createComposerAttachmentUploadQueue(options: {
         ]),
       );
       for (const [key, job] of jobs) {
-        if (!desired.has(key)) job.controller.abort();
+        if (!desired.has(key) && !queued?.has(key)) job.controller.abort();
       }
       for (const key of Object.keys(states)) {
-        if (!desired.has(key)) setState(key, undefined);
+        if (!desired.has(key) && !(queued?.has(key) && jobs.has(key))) setState(key, undefined);
       }
       for (const key of desired.keys()) {
         if (!states[key]) setState(key, { status: "uploading", progress: 0 });

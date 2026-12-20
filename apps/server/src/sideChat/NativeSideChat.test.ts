@@ -394,7 +394,17 @@ describe("native side chat mechanisms", () => {
         idAllocator: yield* IdAllocator.IdAllocatorV2,
         serverConfig: yield* ServerConfig.ServerConfig,
       });
-      const chat = yield* adapter.openSideChat!(yield* inputFor("codex"));
+      const input = yield* inputFor("codex");
+      const chat = yield* adapter.openSideChat!({
+        ...input,
+        current: Effect.sync(() => ({
+          providerThread: input.providerThread,
+          modelSelection: {
+            ...input.modelSelection,
+            options: [{ id: "reasoningEffort", value: turns === 0 ? "xhigh" : "low" }],
+          },
+        })),
+      });
       assert.equal(
         yield* chat.ask({
           prompt: "first",
@@ -453,7 +463,10 @@ describe("native side chat mechanisms", () => {
           ],
         },
       );
-      assert.equal(requests.filter((request) => request.method === "turn/start").length, 2);
+      const starts = requests.filter((request) => request.method === "turn/start");
+      assert.equal(starts.length, 2);
+      assert.deepInclude(starts[0]?.params, { effort: "xhigh" });
+      assert.deepInclude(starts[1]?.params, { effort: "low" });
       assert.equal(
         requests.some((request) => request.method === "thread/start"),
         false,
@@ -571,8 +584,8 @@ describe("native side chat mechanisms", () => {
         const rules = turnStarts[0]?.additionalContext?.t3_code_orchestration?.value ?? "";
         if (isSubagent) {
           assert.include(rules, "You are a subagent");
-          assert.notInclude(rules, "you lead");
-        } else assert.include(rules, "you lead");
+          assert.notInclude(rules, "The user picked your model to lead");
+        } else assert.include(rules, "The user picked your model to lead");
       }).pipe(
         Effect.scoped,
         Effect.provide(

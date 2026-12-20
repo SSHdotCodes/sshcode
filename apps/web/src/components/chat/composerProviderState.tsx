@@ -1,10 +1,12 @@
 import { withDefaultSelectOptions } from "@t3tools/shared/harnessDefaults";
+import { retainedModelDisplay } from "@t3tools/client-runtime/composer-model-display";
 import {
   type ModelCapabilities,
   type ModelSelection,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type ProviderOptionSelection,
+  type ModelPickerChoice,
   type ScopedThreadRef,
   type ServerProviderModel,
 } from "@t3tools/contracts";
@@ -54,7 +56,10 @@ type TraitsRenderInput = {
   provider: ProviderDriverKind;
   instanceId?: ProviderInstanceId;
   threadRef?: ScopedThreadRef;
-  onModelOptionsChange?: (options: ReadonlyArray<ProviderOptionSelection> | undefined) => void;
+  onModelOptionsChange?: (
+    options: ReadonlyArray<ProviderOptionSelection> | undefined,
+    modelPick?: ModelPickerChoice,
+  ) => void;
   draftId?: DraftId;
   model: string;
   models: ReadonlyArray<ServerProviderModel>;
@@ -279,7 +284,9 @@ export function renderProviderReasoningColumn(
     modelOptions,
     planModeEnabled,
   );
-  const selectedModel = models.find((candidate) => candidate.slug === model);
+  const selectedModel =
+    models.find((candidate) => candidate.slug === model) ??
+    retainedModelDisplay(instanceId, model, models);
   return (
     <ModelPickerReasoningColumn
       provider={provider}

@@ -16,6 +16,7 @@ import {
   Persistence,
   makeStoredServerConfigEncoder,
   makeStoredShellSnapshotEncoder,
+  makeThreadCacheWriteOrder,
 } from "@t3tools/client-runtime/platform";
 import { TokenStore } from "@t3tools/client-runtime/authorization";
 import {
@@ -460,6 +461,7 @@ export function makeThreadCacheBackend(
       run(
         (opened) =>
           new Promise<void>((resolve, reject) => {
+            if (write?.isCurrent?.() === false) return resolve();
             const transaction = opened.transaction(THREAD_STORE_NAME, "readwrite");
             transaction.addEventListener("complete", () => resolve());
             transaction.addEventListener("abort", () =>
@@ -988,6 +990,7 @@ export const layer = Layer.effectContext(
           ),
         })),
     });
+    const writeOrder = makeThreadCacheWriteOrder();
     const threadEncoders = new Map<string, ReturnType<typeof makeStoredThreadSnapshotEncoder>>();
     const cacheStore = Persistence.EnvironmentCacheStore.of({
       retainThread: (environmentId, threadId) =>
@@ -995,7 +998,7 @@ export const layer = Layer.effectContext(
           Effect.promise(async () => {
             const release = await threadCache.retain(environmentId, threadId);
             const key = threadCacheKey(environmentId, threadId);
-            const encode = makeStoredThreadSnapshotEncoder();
+            const encode = makeStoredThreadSnapshotEncoder(yieldToBrowserTask);
             threadEncoders.set(key, encode);
             return () => {
               // A reconnect can retain a new scope before its predecessor closes.
@@ -1145,7 +1148,9 @@ export const layer = Layer.effectContext(
       saveThread: (environmentId, snapshot) =>
         Effect.gen(function* () {
           const key = threadCacheKey(environmentId, snapshot.projection.thread.id);
-          const encode = threadEncoders.get(key) ?? makeStoredThreadSnapshotEncoder();
+          const isCurrent = writeOrder.beginSave(environmentId, snapshot.projection.thread.id);
+          const encode =
+            threadEncoders.get(key) ?? makeStoredThreadSnapshotEncoder(yieldToBrowserTask);
           const encoded = yield* encode({
             schemaVersion: ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION,
             environmentId,
@@ -1155,10 +1160,12 @@ export const layer = Layer.effectContext(
             Effect.withSpan("web.connectionStorage.encodeThreadSnapshot"),
             Effect.mapError((cause) => persistenceError("save-thread", cause)),
           );
+          if (!isCurrent()) return;
           yield* Effect.tryPromise({
             try: () =>
               threadCache.save(environmentId, {
                 key,
+                isCurrent,
                 snapshot: encoded,
                 preview: {
                   version: 1,
@@ -1229,24 +1236,27 @@ export const layer = Layer.effectContext(
           IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
         ).pipe(Effect.mapError((cause) => persistenceError("clear-vcs-refs", cause))),
       removeThread: (environmentId, threadId) =>
-        Effect.all(
-          [
-            removeDatabaseValue(
-              database,
-              THREAD_STORE_NAME,
-              threadCacheKey(environmentId, threadId),
-            ),
-            removeDatabaseValue(
-              database,
-              THREAD_STORE_NAME,
-              threadPreviewKey(environmentId, threadId),
-            ),
-            // Rebuild accounting on the next save rather than walking all old
-            // snapshots just to remove a single thread.
-            removeDatabaseValue(database, THREAD_STORE_NAME, threadCacheIndexKey(environmentId)),
-          ],
-          { discard: true },
-        ).pipe(Effect.mapError((cause) => persistenceError("remove-thread", cause))),
+        Effect.suspend(() => {
+          writeOrder.removeThread(environmentId, threadId);
+          return Effect.all(
+            [
+              removeDatabaseValue(
+                database,
+                THREAD_STORE_NAME,
+                threadCacheKey(environmentId, threadId),
+              ),
+              removeDatabaseValue(
+                database,
+                THREAD_STORE_NAME,
+                threadPreviewKey(environmentId, threadId),
+              ),
+              // Rebuild accounting on the next save rather than walking all old
+              // snapshots just to remove a single thread.
+              removeDatabaseValue(database, THREAD_STORE_NAME, threadCacheIndexKey(environmentId)),
+            ],
+            { discard: true },
+          ).pipe(Effect.mapError((cause) => persistenceError("remove-thread", cause)));
+        }),
       loadLastRoute: (environmentId) =>
         readDatabaseValue(
           database,
@@ -1266,29 +1276,32 @@ export const layer = Layer.effectContext(
           routeId,
         ).pipe(Effect.mapError((cause) => persistenceError("save-server-config", cause))),
       clear: (environmentId) =>
-        Effect.all(
-          [
-            Effect.promise(() => projectFaviconCache.clearEnvironment(environmentId)),
-            removeDatabaseValue(database, SHELL_STORE_NAME, environmentId),
-            removeDatabaseValuesInRange(
-              database,
-              THREAD_STORE_NAME,
-              IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
-            ),
-            removeDatabaseValue(database, SERVER_CONFIG_STORE_NAME, environmentId),
-            removeDatabaseValue(
-              database,
-              SERVER_CONFIG_STORE_NAME,
-              lastRouteCacheKey(environmentId),
-            ),
-            removeDatabaseValuesInRange(
-              database,
-              VCS_REFS_STORE_NAME,
-              IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
-            ),
-          ],
-          { concurrency: "unbounded", discard: true },
-        ).pipe(Effect.mapError((cause) => persistenceError("clear-environment", cause))),
+        Effect.suspend(() => {
+          writeOrder.clearEnvironment(environmentId);
+          return Effect.all(
+            [
+              Effect.promise(() => projectFaviconCache.clearEnvironment(environmentId)),
+              removeDatabaseValue(database, SHELL_STORE_NAME, environmentId),
+              removeDatabaseValuesInRange(
+                database,
+                THREAD_STORE_NAME,
+                IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
+              ),
+              removeDatabaseValue(database, SERVER_CONFIG_STORE_NAME, environmentId),
+              removeDatabaseValue(
+                database,
+                SERVER_CONFIG_STORE_NAME,
+                lastRouteCacheKey(environmentId),
+              ),
+              removeDatabaseValuesInRange(
+                database,
+                VCS_REFS_STORE_NAME,
+                IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
+              ),
+            ],
+            { concurrency: "unbounded", discard: true },
+          ).pipe(Effect.mapError((cause) => persistenceError("clear-environment", cause)));
+        }),
     });
 
     return Context.make(Persistence.ConnectionTargetStore, targetStore).pipe(

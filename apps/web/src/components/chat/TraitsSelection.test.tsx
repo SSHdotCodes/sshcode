@@ -71,6 +71,10 @@ function pickTop() {
 function resetButton() {
   return [...host.querySelectorAll("button")].find((button) => button.textContent === "Reset");
 }
+// The choice metadata a deliberate effort pick or reset carries; null is a reset.
+function effortPick(value: string | null, id = "reasoningEffort", model = "gpt-5.4") {
+  return { model, effort: { id, value, pickedAt: expect.any(Number) } };
+}
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   updateModel.mockClear();
@@ -90,10 +94,13 @@ it("saves effort to the shared thread, follows a remote option change, and keeps
     { id: "fastMode", value: true },
   ]);
   pickTop();
-  expect(updateModel).toHaveBeenCalledWith([
-    { id: "reasoningEffort", value: "ultracode" },
-    { id: "fastMode", value: true },
-  ]);
+  expect(updateModel).toHaveBeenCalledWith(
+    [
+      { id: "reasoningEffort", value: "ultracode" },
+      { id: "fastMode", value: true },
+    ],
+    effortPick("ultracode"),
+  );
   expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.activeProvider).toBeNull();
   render([{ id: "reasoningEffort", value: "low" }]);
   expect(host.querySelector("input[type=range]")?.getAttribute("aria-valuetext")).toBe("Low");
@@ -111,12 +118,13 @@ it("puts Ultracode on the slider as its last stop", () => {
   pickTop();
   expect(updateModel).toHaveBeenCalledWith(
     expect.arrayContaining([{ id: "reasoningEffort", value: "ultracode" }]),
+    effortPick("ultracode"),
   );
 });
 
 it("keeps new chat effort local and remembers its sticky default", () => {
   render([], true);
-  expect(host.textContent).toContain("Medium · Default");
+  expect(host.textContent).toContain("Default · High");
   pickTop();
   expect(updateModel).not.toHaveBeenCalled();
   const draft = useComposerDraftStore.getState().getComposerDraft(draftId);
@@ -124,6 +132,7 @@ it("keeps new chat effort local and remembers its sticky default", () => {
     id: "reasoningEffort",
     value: "ultracode",
   });
+  expect(draft?.modelPick).toEqual(effortPick("ultracode"));
   expect(
     useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.["gpt-5.4"],
   ).toContainEqual({ id: "reasoningEffort", value: "ultracode" });
@@ -153,7 +162,7 @@ it("flips Fast mode with one click on its bolt when speed is the only option lef
   expect(bolt()?.getAttribute("aria-pressed")).toBe("false");
   expect(bolt()?.getAttribute("aria-haspopup")).toBeNull();
   act(() => bolt()!.click());
-  expect(updateModel).toHaveBeenLastCalledWith([{ id: "fastMode", value: true }]);
+  expect(updateModel).toHaveBeenLastCalledWith([{ id: "fastMode", value: true }], undefined);
 
   renderPicker(true);
   expect(bolt()?.getAttribute("aria-pressed")).toBe("true");
@@ -161,7 +170,38 @@ it("flips Fast mode with one click on its bolt when speed is the only option lef
   act(() => bolt()!.click());
   expect(updateModel).toHaveBeenLastCalledWith(
     expect.arrayContaining([{ id: "fastMode", value: false }]),
+    undefined,
   );
+});
+
+it("keeps a new chat's effort pick and its effort through a later speed toggle", () => {
+  render([], true);
+  pickTop();
+  const draft = () => useComposerDraftStore.getState().getComposerDraft(draftId);
+  const pick = draft()?.modelPick;
+  expect(pick).toEqual(effortPick("ultracode"));
+  act(() =>
+    root.render(
+      <TraitsPicker
+        provider={ProviderDriverKind.make("codex")}
+        instanceId={instanceId}
+        models={models}
+        model="gpt-5.4"
+        prompt=""
+        onPromptChange={() => {}}
+        planModeEnabled={false}
+        modelOptions={draft()?.modelSelectionByProvider[instanceId]?.options}
+        omitReasoning
+        draftId={draftId}
+      />,
+    ),
+  );
+  act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Fast mode"]')!.click());
+  expect(draft()?.modelSelectionByProvider[instanceId]?.options).toEqual([
+    { id: "reasoningEffort", value: "ultracode" },
+    { id: "fastMode", value: false },
+  ]);
+  expect(draft()?.modelPick).toEqual(pick);
 });
 
 it("keeps the OpenRouter trigger and reasoning choices in sync as a default or selection arrives", () => {
@@ -222,30 +262,50 @@ it("keeps the OpenRouter trigger and reasoning choices in sync as a default or s
   const rows = [...host.querySelectorAll<HTMLButtonElement>("[role=radio]")];
   expect(rows.map((row) => row.textContent)).toEqual(["Low", "High", "None"]);
   act(() => rows[0]!.click());
-  expect(updateModel).toHaveBeenLastCalledWith([{ id: "variant", value: "low" }]);
+  expect(updateModel).toHaveBeenLastCalledWith(
+    [{ id: "variant", value: "low" }],
+    effortPick("low", "variant", model),
+  );
 
   expect(show("high")).toBe("High");
   expect(slider()?.getAttribute("aria-valuetext")).toBe("High");
-  expect(host.textContent).toContain("High · Default");
+  expect(host.textContent).toContain("Default · High");
   expect(resetButton()).toBeUndefined();
 
   expect(show("high", "none")).toBe("None");
   expect(slider()).toBeNull();
   expect(checked()).toBe("None");
   act(() => resetButton()!.click());
-  expect(updateModel).toHaveBeenLastCalledWith([]);
+  expect(updateModel).toHaveBeenLastCalledWith([], effortPick(null, "variant", model));
 });
 
-it("resets even an explicit match to the provider default and keeps the selected speed", () => {
+it("resets even an explicit match to the harness default and keeps the selected speed", () => {
   render([
-    { id: "reasoningEffort", value: "medium" },
+    { id: "reasoningEffort", value: "high" },
     { id: "fastMode", value: true },
   ]);
   expect(host.textContent).not.toContain("Default");
   act(() => resetButton()!.click());
-  expect(updateModel).toHaveBeenCalledWith([{ id: "fastMode", value: true }]);
+  expect(updateModel).toHaveBeenCalledWith([{ id: "fastMode", value: true }], effortPick(null));
   render([{ id: "fastMode", value: true }]);
-  expect(host.textContent).toContain("Medium · Default");
-  expect(host.querySelector("input[type=range]")?.getAttribute("aria-valuetext")).toBe("Medium");
+  expect(host.textContent).toContain("Default · High");
+  expect(host.querySelector("input[type=range]")?.getAttribute("aria-valuetext")).toBe("High");
   expect(resetButton()).toBeUndefined();
+  const model = "gpt-5.4";
+  expect(
+    describeReasoningLevel({
+      provider: ProviderDriverKind.make("codex"),
+      instanceId,
+      models,
+      model,
+      prompt: "",
+      planModeEnabled: false,
+      modelOptions: [],
+      reportedModelSelection: {
+        instanceId,
+        model,
+        options: [{ id: "reasoningEffort", value: "low" }],
+      },
+    }),
+  ).toMatchObject({ label: "High", filledBars: 3, barCount: 4 });
 });

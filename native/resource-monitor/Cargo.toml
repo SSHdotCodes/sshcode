@@ -11,6 +11,10 @@ serde_json = "1.0.150"
 sysinfo = "0.39.3"
 
 [profile.release]
+# Shipped binaries come from scripts/build-desktop-artifact.ts, which remaps the
+# home, Cargo home, toolchain and checkout paths rustc embeds and rejects any
+# binary that still contains them. On Darwin the linker also drops debug maps.
+# A plain `cargo build --release` can keep these paths.
 codegen-units = 1
 lto = "thin"
 panic = "abort"

@@ -12,12 +12,14 @@ import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopState from "./DesktopState.ts";
 import * as DesktopWebLinks from "./DesktopWebLinks.ts";
 
-const makeWindow = (options: { readonly openInitially?: boolean } = {}) => {
+const makeWindow = (options: { readonly openInitially?: boolean; readonly url?: string } = {}) => {
   const sent: Array<string> = [];
   const revealed: Array<unknown> = [];
   let activateCalls = 0;
+  let currentUrl = options.url ?? "t3code://app/";
   const webContents = Object.assign(new NodeEvents.EventEmitter(), {
     isDestroyed: () => false,
+    getURL: () => currentUrl,
     send: (channel: string, url: string) => {
       if (channel === WEB_LINK_OPEN_CHANNEL) sent.push(url);
     },
@@ -38,7 +40,7 @@ const makeWindow = (options: { readonly openInitially?: boolean } = {}) => {
         Layer.succeed(
           ElectronWindow.ElectronWindow,
           ElectronWindow.ElectronWindow.of({
-            currentMainOrFirst: Effect.sync(() => currentWindow),
+            main: Effect.sync(() => currentWindow),
             reveal: (target: Electron.BrowserWindow) =>
               Effect.sync(() => void revealed.push(target)),
           } as unknown as ElectronWindow.ElectronWindow["Service"]),
@@ -64,6 +66,9 @@ const makeWindow = (options: { readonly openInitially?: boolean } = {}) => {
     reload,
     closeWindow,
     getActivateCalls: () => activateCalls,
+    setUrl: (nextUrl: string) => {
+      currentUrl = nextUrl;
+    },
   };
 };
 
@@ -159,4 +164,18 @@ describe("DesktopWebLinks", () => {
       }).pipe(Effect.provide(layer));
     },
   );
+
+  it.effect("refuses to deliver links to a main window on an untrusted origin", () => {
+    const { sent, layer, setUrl } = makeWindow({ url: "https://evil.example/" });
+    return Effect.gen(function* () {
+      const webLinks = yield* DesktopWebLinks.DesktopWebLinks;
+      yield* webLinks.receive("t3code://link/host.example#v=1&s=synthetic-secret");
+      yield* webLinks.setRendererReady(true);
+      assert.deepStrictEqual(sent, []);
+
+      setUrl("t3code://app/");
+      yield* webLinks.setRendererReady(true);
+      assert.deepStrictEqual(sent, ["t3code://link/host.example#v=1&s=synthetic-secret"]);
+    }).pipe(Effect.provide(layer));
+  });
 });

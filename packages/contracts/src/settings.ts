@@ -526,6 +526,9 @@ export const ClientSettingsSchema = Schema.Struct({
   composerCollapseOnScroll: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   // Rich text is the default; users can opt out for literal Markdown editing.
   composerRichTextEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  // Fixes typos as you type with a small on-device model: letters only,
+  // never capitals, punctuation or spacing. Undo with Backspace or a click.
+  composerAutocorrectEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   sendShortcut: Schema.Literals(["enter", "mod-enter-multiline", "mod-enter"]).pipe(
     Schema.withDecodingDefault(Effect.succeed("enter")),
   ),
@@ -1387,6 +1390,10 @@ export const ServerSettings = Schema.Struct({
   responseStreamingMode: ResponseStreamingMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("paragraph" as const)),
   ),
+  /** Let supported providers prepare a shorter context while this turn works. */
+  backgroundCompactionEnabled: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
   keepIdleClaudeChatsWarm: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   // Hosts without the desktop app: hold an OS sleep inhibitor while a run is active. A closed
   // laptop lid still sleeps the machine. The desktop app keeps the computer awake on its own.
@@ -1507,8 +1514,8 @@ export const ServerSettings = Schema.Struct({
   /** Settings > Bots; off by default. Read through `botsSettings`. */
   bots: BotsSettings,
   /**
-   * Auto asks an outside decision model about a new chat's first message, with zero data
-   * retention, when an OpenRouter key is saved. Off: only the model on this machine decides.
+   * Auto may ask Perplexity through OpenRouter (ZDR) or, as a fallback, Gemini Decision 2
+   * through Google AI Studio with the dedicated Ultra key. Off keeps decisions local.
    */
   autoModelDecision: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   sidebarAutoSettleKeepPullRequests: Schema.Boolean.pipe(
@@ -1910,6 +1917,7 @@ export const ServerSettingsPatch = Schema.Struct({
   worktreesDirectory: Schema.optionalKey(TrimmedString),
   // Server settings
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
+  backgroundCompactionEnabled: Schema.optionalKey(Schema.Boolean),
   keepIdleClaudeChatsWarm: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   balanceAccounts: Schema.optionalKey(Schema.Boolean),
@@ -2184,6 +2192,7 @@ export const ClientSettingsPatch = Schema.Struct({
   contextWindowMeterEnabled: Schema.optionalKey(Schema.Boolean),
   composerCollapseOnScroll: Schema.optionalKey(Schema.Boolean),
   composerRichTextEnabled: Schema.optionalKey(Schema.Boolean),
+  composerAutocorrectEnabled: Schema.optionalKey(Schema.Boolean),
   sendShortcut: Schema.optionalKey(Schema.Literals(["enter", "mod-enter-multiline", "mod-enter"])),
   followUpBehavior: Schema.optionalKey(Schema.Literals(["queue", "steer"])),
   proactivePanelsEnabled: Schema.optionalKey(Schema.Boolean),

@@ -1,3 +1,4 @@
+import { AgentQueueOwner } from "../orchestration-v2/AgentQueueOwner.ts";
 import { taskReference } from "../orchestration-v2/taskReference.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
@@ -153,7 +154,7 @@ const decodeThreadUpdateResultUnion = Schema.decodeUnknownEffect(ThreadMetadataM
 const decodeThreadUpdateResult = (input: unknown) =>
   decodeThreadUpdateResultUnion(input).pipe(
     Effect.map((result) => {
-      if ("settlesWhenTurnEnds" in result) {
+      if (!("commandId" in result)) {
         throw new Error("Expected a completed thread metadata update.");
       }
       return result;
@@ -926,7 +927,7 @@ describe("orchestrator MCP toolkit", () => {
               expect(declaredFailure(refusedQueueMutation)).toEqual({
                 _tag: "OrchestratorMcpFailure",
                 code: "orchestration_error",
-                message: `Run ${parentRun.id} is not queued.`,
+                message: expect.stringContaining("is not queued"),
               });
             }
 
@@ -1521,8 +1522,9 @@ describe("orchestrator MCP toolkit", () => {
             const queueFirstPage = yield* invoke("t3_queue", { action: "list", limit: 1 });
             expect(queueFirstPage.isError).toBe(false);
             expect(queueFirstPage.structuredContent).toMatchObject({
-              items: [{ queuedRunId: queueRace.queuedRun.id }],
-              nextCursor: 1,
+              // Neither the completion notification nor the owner's message belongs to the caller.
+              items: [],
+              nextCursor: null,
             });
             const queueDefinition = server.tools.find(({ tool }) => tool.name === "t3_queue");
             const validateQueue = new AjvJsonSchemaValidator().getValidator(
@@ -1556,23 +1558,33 @@ describe("orchestrator MCP toolkit", () => {
               limit: 1,
             });
             expect(queueSecondPage.structuredContent).toEqual({
-              items: [{ queuedRunId: queuedUserRun.id, text: "🙂".repeat(1000), truncated: true }],
+              items: [],
               nextCursor: null,
             });
             const queueRead = yield* invoke("t3_queue", {
               action: "read",
               queuedRunId: queuedUserRun.id,
             });
-            expect(queueRead.structuredContent).toEqual({
-              queuedRunId: queuedUserRun.id,
-              text: "🙂".repeat(16000),
-              truncated: true,
-            });
+            expect(declaredFailure(queueRead)).toMatchObject({ code: "orchestration_error" });
+            for (const change of [
+              { action: "edit", text: "Different" },
+              { action: "cancel" },
+              { action: "reorder", beforeRunId: null },
+              { action: "promote_to_steer" },
+            ]) {
+              const refused = yield* invoke("t3_queue", {
+                ...change,
+                queuedRunId: queuedUserRun.id,
+              });
+              expect(declaredFailure(refused)).toMatchObject({ code: "orchestration_error" });
+            }
             const missingQueueRead = yield* invoke("t3_queue", {
               action: "read",
               queuedRunId: parentRun.id,
             });
-            expect(declaredFailure(missingQueueRead)).toMatchObject({ code: "invalid_request" });
+            expect(declaredFailure(missingQueueRead)).toMatchObject({
+              code: "orchestration_error",
+            });
             const queueRaceStatus = yield* invoke("task_status", { taskId: queueRace.task.id });
             expect(queueRaceStatus.isError).toBe(false);
             yield* waitForProjection(
@@ -1977,11 +1989,14 @@ describe("orchestrator MCP toolkit", () => {
               kind: "user_input",
             });
             // What the card's Save sends (secrets.answerRequest).
-            yield* secretRequests.answer({
-              threadId: parentThreadId,
-              turnItemId: card.id,
-              answer: { type: "save", secret: "github-webhook-secret" },
-            });
+            yield* secretRequests.answer(
+              {
+                threadId: parentThreadId,
+                turnItemId: card.id,
+                answer: { type: "save", secret: "github-webhook-secret" },
+              },
+              true,
+            );
             const secretCall = yield* invoke("request_secret", {
               label: "GitHub webhook secret",
               reason: "Retry",
@@ -2043,11 +2058,14 @@ describe("orchestrator MCP toolkit", () => {
               parentThreadId,
             )).turnItems.find((item) => item.type === "secret_request" && item.delivery === "file");
             if (sudoCard?.type !== "secret_request") return yield* Effect.die("Missing file card");
-            yield* secretRequests.answer({
-              threadId: parentThreadId,
-              turnItemId: sudoCard.id,
-              answer: { type: "save", secret: "mac-sudo-password" },
-            });
+            yield* secretRequests.answer(
+              {
+                threadId: parentThreadId,
+                turnItemId: sudoCard.id,
+                answer: { type: "save", secret: "mac-sudo-password" },
+              },
+              true,
+            );
             const sudoCall = yield* invoke("request_secret", {
               label: "Mac administrator password",
               reason: "Retry",
@@ -2091,11 +2109,14 @@ describe("orchestrator MCP toolkit", () => {
             if (modalCard?.type !== "secret_request")
               return yield* Effect.die("Missing parts card");
             expect(modalCard).toMatchObject({ label: "Modal token", fields: modalInput.fields });
-            yield* secretRequests.answer({
-              threadId: parentThreadId,
-              turnItemId: modalCard.id,
-              answer: { type: "save", secrets: ["ak-fake-modal-id", "as-fake-modal-secret"] },
-            });
+            yield* secretRequests.answer(
+              {
+                threadId: parentThreadId,
+                turnItemId: modalCard.id,
+                answer: { type: "save", secrets: ["ak-fake-modal-id", "as-fake-modal-secret"] },
+              },
+              true,
+            );
             const modalCall = yield* invoke("request_secret", modalInput);
             expect(modalCall.isError).toBe(false);
             const modalResult = modalCall.structuredContent as {
@@ -2246,6 +2267,7 @@ describe("orchestrator MCP toolkit", () => {
             expect(councilCall.isError).toBe(false);
             const council = councilCall.structuredContent as {
               readonly answers: ReadonlyArray<{
+                readonly taskId: string | null;
                 readonly providerInstanceId: string | null;
                 readonly status: string;
                 readonly answer: string | null;
@@ -2257,8 +2279,16 @@ describe("orchestrator MCP toolkit", () => {
               claudeInstanceId,
               codexInstanceId,
             ]);
+            const afterCouncil = yield* orchestrator.getThreadProjection(parentThreadId);
             for (const answer of council.answers) {
               expect(answer).toMatchObject({ status: "completed", waitTimedOut: false });
+              if (!answer.taskId) throw new Error("Missing council task ID");
+              const member = yield* orchestrator.getThreadProjection(
+                childThreadIdForReference(afterCouncil, answer.taskId),
+              );
+              // The council stays blind even though its members inherit this checkout.
+              expect(member.thread.worktreePath).toBe(cwd);
+              expect(member.thread.lineage.teamBoard).toBe(false);
               expect(answer.answer).toContain(councilQuestion);
               expect(answer.answer).toContain("Answer independently for the lead.");
               expect(answer.answer).toContain("Read-only: no edits");
@@ -2266,10 +2296,12 @@ describe("orchestrator MCP toolkit", () => {
             expect(council.note).toContain("decide");
 
             const child = yield* orchestrator.getThreadProjection(delegatedChildThreadId);
+            expect(child.thread.worktreePath).toBe(cwd);
             expect(child.thread.lineage).toEqual({
               parentThreadId,
               relationshipToParent: "subagent",
               rootThreadId: parentThreadId,
+              teamBoard: true,
             });
             expect(child.thread).toMatchObject({
               createdBy: "agent",
@@ -3435,6 +3467,23 @@ describe("orchestrator MCP toolkit", () => {
             expect(queuedPeerSend.notice).toContain("1 active, 0 queued ahead.");
             expect(queuedPeerSend.notice).toContain("wake when this run ends");
             expect(queuedPeerSend.runId).not.toBe(firstPeerSteer.runId);
+            const peerPage = yield* invokeAs(peerScope, "t3_queue", {
+              threadId: promptedThread.threadId,
+              action: "list",
+            });
+            expect(peerPage.structuredContent).toMatchObject({
+              items: [
+                { queuedRunId: queuedPeerSend.runId, position: 1, ageSeconds: expect.any(Number) },
+              ],
+            });
+            for (const action of ["cancel_queued", "steer_queued"]) {
+              const refused = yield* invoke("t3_thread_update", {
+                threadId: promptedThread.threadId,
+                runId: queuedPeerSend.runId,
+                action,
+              });
+              expect(declaredFailure(refused)).toMatchObject({ code: "orchestration_error" });
+            }
             yield* worker.drain();
             const peerResults = () =>
               orchestrator
@@ -3520,11 +3569,40 @@ describe("orchestrator MCP toolkit", () => {
             expect(steeredSource.runs.find((run) => run.id === activeRun.id)?.status).toBe(
               "running",
             );
-            yield* orchestrator.dispatch({
-              type: "queued-run.cancel",
-              commandId: CommandId.make("command:mcp-active:cancel-queued-steer"),
+            const page = yield* invoke("t3_thread_update", {
               threadId: activeThread.threadId,
-              runId: steered.runId!,
+              action: "list_queued",
+            });
+            // Both peer completion notices count ahead of this send. Their text stays private.
+            expect(page.structuredContent).toMatchObject({
+              items: [{ queuedRunId: steered.runId, position: 3, ageSeconds: expect.any(Number) }],
+              nextCursor: null,
+            });
+            const ownedRead = yield* invoke("t3_queue", {
+              threadId: activeThread.threadId,
+              action: "read",
+              queuedRunId: steered.runId,
+            });
+            expect(ownedRead.structuredContent).toMatchObject({
+              queuedRunId: steered.runId,
+              messageId: steered.messageId,
+              truncated: false,
+            });
+            const cancelMine = (threadId: string) =>
+              invoke("t3_thread_update", {
+                threadId,
+                action: "cancel_queued",
+                runId: steered.runId,
+                clientRequestId: "cancel-agent-send",
+              });
+            const ownCancel = yield* cancelMine(activeThread.threadId);
+            expect(
+              (yield* cancelMine(`t3-thread://v1/${activeThread.threadId}`)).structuredContent,
+            ).toEqual(ownCancel.structuredContent);
+            expect(ownCancel.structuredContent).toMatchObject({
+              threadId: activeThread.threadId,
+              action: "cancel_queued",
+              runId: steered.runId,
             });
             const messageToCancel = MessageId.make("message:mcp-cancel-queued-user");
             yield* orchestrator.dispatch({
@@ -3552,10 +3630,15 @@ describe("orchestrator MCP toolkit", () => {
               code: "orchestration_error",
               message: expect.stringContaining("is not queued"),
             });
-            expect((yield* cancelQueued(runToCancel.id)).structuredContent).toMatchObject({
-              threadId: activeThread.threadId,
-              action: "cancel_queued",
-            });
+            expect(
+              declaredFailure(
+                yield* invoke("t3_thread_update", {
+                  threadId: activeThread.threadId,
+                  action: "steer_queued",
+                  runId: runToCancel.id,
+                }),
+              ),
+            ).toMatchObject({ code: "orchestration_error" });
             expect(declaredFailure(yield* cancelQueued(runToCancel.id))).toMatchObject({
               code: "orchestration_error",
               message: expect.stringContaining("is not queued"),
@@ -3564,7 +3647,29 @@ describe("orchestrator MCP toolkit", () => {
               (yield* orchestrator.getThreadProjection(activeThread.threadId)).runs.find(
                 (run) => run.id === runToCancel.id,
               )?.status,
-            ).toBe("cancelled");
+            ).toBe("queued");
+            const changedAfterListing = yield* orchestrator
+              .dispatch({
+                type: "queued-run.cancel",
+                threadId: activeThread.threadId,
+                runId: runToCancel.id,
+                commandId: CommandId.make("command:mcp-active:wrong-owner"),
+              })
+              .pipe(
+                Effect.provideService(AgentQueueOwner, { threadId: parentThreadId }),
+                Effect.flip,
+              );
+            expect(changedAfterListing).toMatchObject({
+              _tag: "OrchestratorDispatchError",
+              cause: expect.stringContaining("not queued by this caller"),
+            });
+            // The actual owner can still remove it with the UI.
+            yield* orchestrator.dispatch({
+              type: "queued-run.cancel",
+              threadId: activeThread.threadId,
+              runId: runToCancel.id,
+              commandId: CommandId.make("command:mcp-active:owner-clears-queued"),
+            });
             const interruptCall = yield* invoke("t3_thread_interrupt", {
               threadId: activeThread.threadId,
               reason: "The orchestration loop has enough evidence.",
@@ -5004,7 +5109,7 @@ describe("orchestrator MCP toolkit", () => {
           Layer.provide(ProviderRegistryMock.layer(catalog)),
           Layer.provide(layerSettings),
           Layer.provide(layerUnusedScheduledTaskStub),
-          Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+          Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined })),
           Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
           Layer.provide(
             Layer.mock(ProjectService.ProjectService)({
@@ -5250,7 +5355,7 @@ describe("orchestrator MCP toolkit", () => {
           }),
         ]);
         const layerTest = layerOrchestratorToolkit.pipe(
-          Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+          Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined })),
           Layer.provideMerge(McpServer.McpServer.layer),
           Layer.provideMerge(layerOrchestration),
           Layer.provide(
@@ -5264,7 +5369,7 @@ describe("orchestrator MCP toolkit", () => {
           Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
           Layer.provideMerge(
             SecretRequests.layer.pipe(
-              Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+              Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined })),
               Layer.provide(layerMemorySecretStore),
               Layer.provide(layerOrchestration),
             ),

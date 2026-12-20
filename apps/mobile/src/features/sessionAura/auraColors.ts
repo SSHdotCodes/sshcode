@@ -1,5 +1,5 @@
 /**
- * The aura's colors, computed the way the web's CSS does it (oklch hue turns and color-mix in
+ * The aura's colors, computed the way the web's CSS does it (oklch shades and color-mix in
  * oklch), so a chat glows in the same colors on the phone as on the Mac.
  */
 
@@ -82,11 +82,13 @@ const tint = (rgb: Rgb): AuraTint => {
 };
 
 export interface AuraPalette {
+  /** Preserve the original hue when tinting the neutral selection. */
+  readonly wash: AuraTint;
   /** The chat's color. */
   readonly aura: AuraTint;
-  /** Its hue turned by the chat's own shift. */
+  /** Its second shade. */
   readonly aura2: AuraTint;
-  /** A little lighter, turned the other way. */
+  /** The opposite side of the lightness range. */
   readonly aura3: AuraTint;
   /** Toward white on dark screens, toward black on light ones: bolt cores, drops, glyphs. */
   readonly core: AuraTint;
@@ -100,16 +102,26 @@ export interface AuraPalette {
 const FALLBACK: Oklch = [0.76, 0.16, 150];
 
 /**
- * Every color an aura draws with, from the chat's color and hue turn. The chat's color is
+ * Every color an aura draws with, from the chat's color and shading. The chat's color is
  * quieted (same hue, restrained strength) so rows stay dark and serious.
  */
-export function auraPalette(color: string, shift: number, dark: boolean): AuraPalette {
+export function auraPalette(
+  color: string,
+  shade: number,
+  dark: boolean,
+  accent?: string,
+): AuraPalette {
   const source = parseAuraColor(color) ?? FALLBACK;
   const h = source[2];
   const base: Oklch = [0.74, Math.min(source[1], 0.11), h];
   const [L, C] = base;
-  const second: Oklch = [L, C, h + shift];
-  const third: Oklch = [Math.min(1, L + 0.04), C, h - shift * 0.6];
+  const secondary = accent ? parseAuraColor(accent) : null;
+  const second: Oklch = [
+    L - shade,
+    secondary ? Math.min(secondary[1], 0.11) : C,
+    secondary?.[2] ?? h,
+  ];
+  const third: Oklch = [L + shade * 0.6, C, h];
   const core = dark ? mixWith(base, 0.55, 1) : mixWith(base, 0.72, 0);
   const hot = dark ? mixWith(base, 0.2, 1) : mixWith(base, 0.6, 0);
   const glyphAlt = dark ? mixWith(second, 0.55, 1) : mixWith(second, 0.7, 0);
@@ -120,6 +132,9 @@ export function auraPalette(color: string, shift: number, dark: boolean): AuraPa
     hot: oklchToRgb(hot),
   };
   return {
+    wash: tint(
+      oklchToRgb([Math.max(0.55, Math.min(0.74, source[0])), Math.min(0.17, source[1]), h]),
+    ),
     aura: tint(rgb.aura),
     aura2: tint(rgb.aura2),
     aura3: tint(rgb.aura3),

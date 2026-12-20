@@ -8,8 +8,8 @@ LOG=${1:-/tmp/sshcode-suites.log}; (( $# )) && shift
 ROOT=${SSHCODE_ROOT:-${0:A:h:h}}
 # macOS's default temp folder (/var/folders/…) is a symlink; a few server tests compare real
 # paths and fail there (monitors and plain terminals start with it).
-export TMPDIR=/private/tmp
-cd $ROOT || exit 1
+[ -d /private/tmp ] && export TMPDIR=/private/tmp
+cd "$ROOT" || exit 1
 if (( $# )); then PKGS=("$@"); else PKGS=(packages/*(/) apps/web apps/mobile apps/desktop apps/server); fi
 : > $LOG; failed=0
 has() { jq -e --arg s $2 '.scripts[$s] != null' $1/package.json >/dev/null 2>&1; }

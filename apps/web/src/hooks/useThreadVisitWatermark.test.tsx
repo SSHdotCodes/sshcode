@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, startTransition, Suspense } from "react";
+import { act, Activity, startTransition, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 import { useCommittedRef } from "./useCommittedRef";
@@ -49,6 +49,49 @@ it("keeps actions and the unread boundary on the visible chat during a suspended
     expect(host.textContent).toBe("first visit");
   } finally {
     await act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("retains a visit across receipts and captures a fresh one after a kept pane or tab reopens", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  function Probe({ visited }: { visited: string }) {
+    const { visitWatermark, visible } = useThreadVisitWatermark("test", visited);
+    return <span>{visible ? visitWatermark?.lastVisitedAt : "hidden"}</span>;
+  }
+  const show = (visited: string, hidden = false) =>
+    act(async () => {
+      root.render(
+        <Activity mode={hidden ? "hidden" : "visible"}>
+          <Probe visited={visited} />
+        </Activity>,
+      );
+    });
+  const changeVisibility = (value: DocumentVisibilityState) =>
+    act(async () => {
+      visibility.mockReturnValue(value);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  try {
+    await show("initial");
+    await show("receipt");
+    expect(host.textContent).toBe("initial");
+    await show("receipt", true);
+    await show("phone read");
+    expect(host.textContent).toBe("phone read");
+    await changeVisibility("hidden");
+    await show("another read");
+    expect(host.textContent).toBe("hidden");
+    await changeVisibility("visible");
+    expect(host.textContent).toBe("another read");
+    await show("second receipt");
+    expect(host.textContent).toBe("another read");
+  } finally {
+    await act(() => root.unmount());
+    visibility.mockRestore();
     vi.unstubAllGlobals();
   }
 });

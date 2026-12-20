@@ -119,6 +119,7 @@ export const hotReads = {
     ),
   ),
   "recovery.live-models": projectionRead((store) => store.getLiveThreadModels()),
+  "slots.live-runs": projectionRead((store) => store.getLiveThreadRuns()),
   "recovery.retry": projectionRead((store) =>
     Effect.flatMap(DateTime.now, store.getProviderRetryCandidates),
   ),

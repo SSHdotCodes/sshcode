@@ -38,19 +38,21 @@ import { useThreadVisit } from "./use-thread-visit";
 
 let root: Root;
 let updatedAt: string;
+let readAt: string | null;
+let host: HTMLDivElement;
 const start = Date.UTC(2026, 10, 8, 12);
 function Probe({ show = true, completedAt }: { show?: boolean; completedAt?: string }) {
-  useThreadVisit({
+  const visit = useThreadVisit({
     environmentId: EnvironmentId.make("mac"),
     threadId: ThreadId.make("thread"),
     threadKey: "mac:thread",
     updatedAt,
     completedAt,
-    lastVisitedAt: null,
+    lastVisitedAt: readAt,
     showContent: show,
     visitThread: harness.visit,
   });
-  return null;
+  return <span>{visit?.lastVisitedAt}</span>;
 }
 function focus(value: boolean) {
   act(() => {
@@ -75,7 +77,9 @@ beforeEach(() => {
   harness.appState = "active";
   harness.visit.mockClear();
   updatedAt = new Date(start).toISOString();
-  root = createRoot(document.createElement("div"));
+  readAt = null;
+  host = document.createElement("div");
+  root = createRoot(host);
 });
 afterEach(() => {
   act(() => root.unmount());
@@ -132,4 +136,22 @@ it.each(["blur", "background"])(
 it("does not visit a hidden pane even when its navigator is focused", () => {
   act(() => root.render(<Probe show={false} completedAt={updatedAt} />));
   expect(harness.visit).not.toHaveBeenCalled();
+});
+
+it("holds the previous read through acknowledgements and recaptures on foreground", () => {
+  readAt = new Date(start - 7_200_000).toISOString();
+  const first = readAt;
+  render();
+  readAt = updatedAt;
+  render();
+  expect(host.textContent).toBe(first);
+  appState("background");
+  act(() => vi.advanceTimersByTime(3_600_000));
+  updatedAt = new Date(start + 3_600_000).toISOString();
+  render();
+  appState("active");
+  expect(host.textContent).toBe(readAt);
+  readAt = updatedAt;
+  render();
+  expect(host.textContent).not.toBe(readAt);
 });

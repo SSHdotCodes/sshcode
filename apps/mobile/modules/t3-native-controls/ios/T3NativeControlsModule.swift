@@ -31,6 +31,11 @@ public final class T3NativeControlsModule: Module {
       Events("onMetricsChange")
     }
 
+    View(T3VerticalBarView.self) {
+      ViewName("VerticalBar")
+      Events("onBarChange")
+    }
+
     AsyncFunction("generateDpopKey") { () -> Data in
       T3DpopKeys.generate()
     }
@@ -58,6 +63,10 @@ public final class T3NativeControlsModule: Module {
 
     Function("isProtectedDataAvailableSync") { () -> Bool in
       T3LaunchState.shared.isProtectedDataAvailableSync()
+    }
+
+    AsyncFunction("refreshBuildExpiryWarning") { () async -> String in
+      await T3BuildExpiryWarning.shared.refresh()
     }
 
     Function("wsConnect") { (url: URL, protocols: [String]) -> Int in

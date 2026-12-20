@@ -2,7 +2,8 @@ import { SubagentGradeBadge } from "./SubagentGradeBadge";
 import { useAtomValue } from "@effect/atom-react";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
-import { ThreadDetailsSection } from "./ThreadDetailsSection";
+import { ThreadDetailsSection, ThreadDetailsShowMore } from "./ThreadDetailsSection";
+import { useThreadDetailsFold } from "./threadDetailsFolds";
 import { CollapsibleSectionHeader, SectionHeaderStatus } from "../ui/collapsible-section-header";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
@@ -30,9 +31,21 @@ import {
   resolveLatestMergeBackRun,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import {
+  TAKE_OVER_SUBAGENTS_EMPTY,
+  TAKE_OVER_SUBAGENTS_LABEL,
+  subagentTakeoverSourceDetail,
+  subagentTakeoverSummary,
+} from "@t3tools/client-runtime/state/subagent-takeover";
+import {
+  squashAtomCommandFailure,
+  isAtomCommandInterrupted,
+} from "@t3tools/client-runtime/state/runtime";
+import {
   AuthOrchestrationOperateScope,
+  CommandId,
   NodeId,
   type EnvironmentId,
+  type OrchestrationV2SubagentTakeoverSource,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type ThreadId,
@@ -49,9 +62,9 @@ import {
   BotIcon,
   CornerLeftUpIcon,
   GitForkIcon,
+  ArrowDownToLineIcon,
   LoaderCircleIcon,
   MoreHorizontalIcon,
-  PlusIcon,
   SquareIcon,
   UnplugIcon,
 } from "lucide-react";
@@ -76,13 +89,23 @@ import { NewSubagentControl } from "./NewSubagentControl";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { ThreadLineageWorkflowRow } from "./ThreadLineageWorkflowRow";
 
-import { Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuItem,
+  MenuItemLabel,
+  MenuPopup,
+  MenuSub,
+  MenuSubPopup,
+  MenuSubTrigger,
+  MenuTrigger,
+} from "../ui/menu";
+import { randomUUID } from "~/lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import { requestConfirmDialog } from "../../confirmDialog";
 import {
   THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS,
-  THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
   THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS,
 } from "./threadDetailsPanelStyles";
 
@@ -125,26 +148,23 @@ export function ThreadLineageRowList(props: {
         {props.children}
       </ul>
       {props.hiddenCount > 0 ? (
-        <button
-          type="button"
+        <ThreadDetailsShowMore
+          count={Math.min(props.hiddenCount, THREAD_LINEAGE_PAGE_COUNT)}
           onClick={props.onShowMore}
-          className={`flex h-8 w-full cursor-pointer items-center rounded-lg ${THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS} text-sm font-medium text-muted-foreground/70 transition-[background-color,color,scale] duration-100 ease-out motion-reduce:transition-none hover:bg-black/[0.055] hover:text-foreground/80 active:scale-[0.99] motion-reduce:active:scale-100 dark:hover:bg-white/[0.075]`}
-        >
-          <PlusIcon aria-hidden className="size-4 shrink-0" />
-          Show {Math.min(props.hiddenCount, THREAD_LINEAGE_PAGE_COUNT)} more
-        </button>
+        />
       ) : null}
     </>
   );
 }
 
+/** Rows under a label are history: they wait behind the section's remembered fold. */
 function ThreadLineageGroup(props: {
   readonly label: string | null;
   readonly rows: ReadonlyArray<ThreadRelationshipWalkRow>;
-  readonly expanded: boolean;
   readonly children: (rows: ReadonlyArray<ThreadRelationshipWalkRow>) => ReactNode;
 }) {
-  const [expanded, setExpanded] = useState(props.expanded);
+  const [foldOpen, toggleFold] = useThreadDetailsFold("agents");
+  const expanded = props.label === null || foldOpen;
   const [visibleCount, setVisibleCount] = useState(THREAD_LINEAGE_INITIAL_COUNT);
   const { visibleRows, hiddenCount } = resolveThreadLineageWindow(props.rows, visibleCount);
   const failedCount = props.rows.filter(
@@ -157,7 +177,7 @@ function ThreadLineageGroup(props: {
         <CollapsibleSectionHeader
           variant="panel"
           expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
+          onClick={toggleFold}
           accessory={
             // Only finished agents are grouped under a label; their failures are history.
             failedCount > 0 ? (
@@ -315,6 +335,15 @@ export function ThreadRelationshipsPanel(props: {
     reportFailure: false,
   });
   const canOperateChat = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
+  const loadTakeoverSources = useAtomCommand(orchestrationEnvironment.subagentTakeoverSources, {
+    reportFailure: false,
+  });
+  const takeOverSubagentsCommand = useAtomCommand(orchestrationEnvironment.takeOverSubagents, {
+    reportFailure: false,
+  });
+  // Read each time the menu opens; null while it loads.
+  const [takeoverSources, setTakeoverSources] =
+    useState<ReadonlyArray<OrchestrationV2SubagentTakeoverSource> | null>(null);
   const [subagentsOffConfirmOpen, setSubagentsOffConfirmOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<"merge" | "detach" | null>(null);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
@@ -360,9 +389,9 @@ export function ThreadRelationshipsPanel(props: {
       : "active";
   });
   const groups = [
-    { id: "related", label: null, rows: related, expanded: true },
-    { id: "active", label: null, rows: active, expanded: true },
-    { id: "previous", label: "Previous agents", rows: previous, expanded: false },
+    { id: "related", label: null, rows: related },
+    { id: "active", label: null, rows: active },
+    { id: "previous", label: "Previous agents", rows: previous },
   ];
   // Subagents without a child thread yet have no row, so count them separately.
   const activeCount =
@@ -518,6 +547,71 @@ export function ThreadRelationshipsPanel(props: {
     }
   };
 
+  const refreshTakeoverSources = async () => {
+    setTakeoverSources(null);
+    const result = await loadTakeoverSources({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId },
+    });
+    setTakeoverSources(result._tag === "Success" ? result.value : []);
+  };
+
+  const takeOverSubagents = async (source: OrchestrationV2SubagentTakeoverSource) => {
+    const result = await takeOverSubagentsCommand({
+      environmentId: props.environmentId,
+      input: {
+        commandId: CommandId.make(`take-over-subagents:${randomUUID()}`),
+        threadId: props.threadId,
+        fromThreadId: source.threadId,
+      },
+    });
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      const cause = squashAtomCommandFailure(result);
+      toastManager.add({
+        type: "error",
+        title: "Couldn't take over the subagents",
+        ...(cause instanceof Error && cause.message.length > 0
+          ? { description: cause.message }
+          : {}),
+      });
+      return;
+    }
+    const summary = subagentTakeoverSummary(source.title, result.value);
+    toastManager.add({ type: result.value.moved > 0 ? "success" : "info", ...summary });
+  };
+
+  // Rarely needed, so it waits in the section's menu: bring another chat's subagents here.
+  // A chat that never ran has no turn for their results to wake.
+  const takeoverMenu =
+    canOperateChat && projection !== null && projection.runs.length > 0 ? (
+      <MenuSub>
+        <MenuSubTrigger>
+          <ArrowDownToLineIcon className="size-3.5" />
+          <MenuItemLabel>{TAKE_OVER_SUBAGENTS_LABEL}</MenuItemLabel>
+        </MenuSubTrigger>
+        <MenuSubPopup className="min-w-56 max-w-80">
+          {takeoverSources === null ? (
+            <MenuItem disabled>
+              <LoaderCircleIcon className="size-3.5 animate-spin" />
+              Looking…
+            </MenuItem>
+          ) : takeoverSources.length === 0 ? (
+            <MenuItem disabled>{TAKE_OVER_SUBAGENTS_EMPTY}</MenuItem>
+          ) : (
+            takeoverSources.map((source) => (
+              <MenuItem key={source.threadId} onClick={() => void takeOverSubagents(source)}>
+                <span className="min-w-0 flex-1 truncate">{source.title}</span>
+                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                  {subagentTakeoverSourceDetail(source.count)}
+                </span>
+              </MenuItem>
+            ))
+          )}
+        </MenuSubPopup>
+      </MenuSub>
+    ) : null;
+
   const parentTitle =
     mergeTargetThreadId === null
       ? null
@@ -529,8 +623,12 @@ export function ThreadRelationshipsPanel(props: {
       title={activeCount > 0 ? `Lineage · ${activeCount} active` : "Lineage"}
       data-thread-relationships-panel
       actions={
-        canDetach || subagentsSwitch !== null ? (
-          <Menu>
+        canDetach || subagentsSwitch !== null || takeoverMenu !== null ? (
+          <Menu
+            onOpenChange={(open) => {
+              if (open && takeoverMenu !== null) void refreshTakeoverSources();
+            }}
+          >
             <MenuTrigger
               render={
                 <ThreadDetailsControl
@@ -546,6 +644,7 @@ export function ThreadRelationshipsPanel(props: {
             </MenuTrigger>
             <MenuPopup align="end" className="min-w-60 max-w-(--available-width)">
               {subagentsSwitch}
+              {takeoverMenu}
               {canDetach ? (
                 <MenuItem onClick={() => void detach()}>
                   <UnplugIcon className="size-3.5" />
@@ -657,6 +756,11 @@ export function ThreadRelationshipsPanel(props: {
               const relationshipContent = (
                 <>
                   <ThreadRelationshipIcon
+                    model={
+                      agent?.model ??
+                      agent?.modelSelection?.model ??
+                      rowThread?.modelSelection?.model
+                    }
                     driver={isSubagent && !isParent ? providerDriver : undefined}
                     provider={provider}
                     fallbackIcon={RelationshipIcon}

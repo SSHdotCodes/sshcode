@@ -1,4 +1,6 @@
 import "vite-plus/test/config";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Resolve this build-time alias before the runtime exists.
+import * as NodePath from "node:path";
 import { defineConfig, mergeConfig } from "vite-plus";
 
 import baseConfig from "../../vite.config.ts";
@@ -81,6 +83,18 @@ export default mergeConfig(
       entry: packExecutable ? ["src/bin.ts"] : ["src/bin.ts", "src/claude-history-worker.ts"],
       outDir: packExecutable ? "dist-exe" : "dist",
       sourcemap: !packExecutable,
+      // The UMD entry leaves require("./impl/format") relative to the
+      // generated chunk. Resolve the static ESM graph for packaged builds.
+      inputOptions: {
+        resolve: {
+          alias: {
+            "jsonc-parser": NodePath.resolve(
+              import.meta.dirname,
+              "node_modules/jsonc-parser/lib/esm/main.js",
+            ),
+          },
+        },
+      },
       clean: true,
       ...(packExecutable
         ? {

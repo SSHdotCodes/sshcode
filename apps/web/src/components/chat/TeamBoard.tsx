@@ -1020,6 +1020,7 @@ function AuthorAvatar(props: {
   // Same mark as the subagent's row: its instance's own icon; a neutral mark when unknown.
   return (
     <SubagentAvatar
+      model={line.info?.model}
       driver={line.provider?.driver ?? line.info?.driver ?? undefined}
       provider={line.provider}
       className={cn("ring-0", size)}

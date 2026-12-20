@@ -7,8 +7,10 @@ import {
   MessageId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -93,6 +95,81 @@ const encodeLegacy = Schema.encodeEffect(legacyCodec);
 const decodeLegacy = Schema.decodeUnknownEffect(legacyCodec);
 
 describe("web thread cache encoding", () => {
+  it.effect("yields between slow blocks and emits identical JSON before and after edits", () =>
+    Effect.gen(function* () {
+      const base = yield* Clock.Clock;
+      let now = 0;
+      const tick = () => (now += 4);
+      const clock = {
+        ...base,
+        currentTimeMillisUnsafe: tick,
+        currentTimeMillis: Effect.sync(tick),
+        sleep: base.sleep,
+      } satisfies Clock.Clock;
+      let yields = 0;
+      const encode = makeStoredThreadSnapshotEncoder(
+        Effect.sync(() => {
+          yields++;
+        }),
+      );
+      const reference = Schema.encodeEffect(
+        Schema.fromJsonString(
+          StoredOrchestrationThreadSnapshot.mapFields((fields) => ({
+            ...fields,
+            schemaVersion: Schema.Literal(WEB_THREAD_CACHE_SCHEMA_VERSION),
+            snapshot: fields.snapshot.mapFields((snapshot) => ({
+              ...snapshot,
+              projection: Schema.toCodecJson(OrchestrationV2ThreadProjection),
+              turnItemsOmitLocalVisible: Schema.Literal(true),
+            })),
+          })),
+        ),
+      );
+      const messages = Array.from({ length: 98 }, (_, index) => ({
+        ...message,
+        id: MessageId.make("message-" + index),
+        text: '🎙️ {"turnItems":[],"visibleTurnItems":[]}\n' + index,
+      }));
+      const turnItems = messages.map((m, ordinal) => ({
+        ...item,
+        id: TurnItemId.make("item-" + ordinal),
+        ordinal,
+        text: m.text,
+        messageId: m.id,
+      }));
+      const visibleTurnItems = turnItems.map((item, position) => ({
+        ...projection.visibleTurnItems[0]!,
+        position,
+        item,
+        sourceItemId: item.id,
+      }));
+      const initial = { ...projection, messages, turnItems, visibleTurnItems };
+      const changed = { ...messages[31]!, text: "A new body for the same message" };
+      const edited = { ...initial, messages: messages.with(31, changed) };
+      const costs: number[] = [];
+      for (const projection of [initial, initial, edited, initial]) {
+        yields = 0;
+        const current = { ...stored, snapshot: { ...stored.snapshot, projection } };
+        const actual = yield* encode(current).pipe(Effect.provideService(Clock.Clock, clock));
+        costs.push(yields);
+        expect(actual).toBe(
+          yield* reference({
+            ...stored,
+            schemaVersion: WEB_THREAD_CACHE_SCHEMA_VERSION,
+            snapshot: {
+              ...stored.snapshot,
+              projection: { ...dedupeSnapshotBodies(projection), turnItems: [] },
+              turnItemsOmitLocalVisible: true,
+            },
+          }),
+        );
+      }
+      expect(costs[0]).toBeGreaterThan(2);
+      expect(costs[1]).toBeLessThan(costs[0]!);
+      expect(costs[2]).toBeLessThan(costs[0]!);
+    }),
+  );
+
   it.effect(
     "matches a fresh save as the same visible item loses and regains its duplicate message body",
     () =>

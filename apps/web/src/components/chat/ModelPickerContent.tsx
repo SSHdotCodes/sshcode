@@ -1,15 +1,19 @@
 import { hasRuntimeModelCatalog } from "../../providerModels";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  AuthSettingsWriteScope,
   type ProviderInstanceId,
   type ProviderOptionSelection,
+  type ModelPickerChoice,
+  type ModelCompaction,
   type EnvironmentId,
   type ProviderDriverKind,
   type ResolvedKeybindingsConfig,
   type ServerProvider,
 } from "@t3tools/contracts";
 import {
-  defaultModelRoute,
+  modelPickerRowRoute,
+  hasVibeRoutes,
   findMakerModel,
   type MakerModel,
   type ModelRoute,
@@ -33,16 +37,20 @@ import {
 } from "@t3tools/client-runtime/model-favorites";
 import { environmentPresentations } from "../../state/presentation";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { pickerFavoriteRefs } from "./modelPickerFavorites";
+import { pickerFavoriteRefs, favoriteMovePeer } from "./modelPickerFavorites";
+import { readPrimaryEnvironmentId } from "../../state/environments";
+import { readEnvironmentScope } from "../../state/session";
 import {
   createModelPickerCatalog,
   resolveModelPickerFavorites,
 } from "@t3tools/client-runtime/model-picker-catalog";
+import { effortPicked } from "@t3tools/shared/harnessDefaults";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { useAtomValue } from "@effect/atom-react";
 import { providerHealthNotice } from "@t3tools/client-runtime/providerHealth";
 import { formatProviderUpdateRequiredNotice } from "@t3tools/client-runtime/providerUpdateRequiredModels";
 import { useNavigate } from "@tanstack/react-router";
+import { buildThreadRouteParams } from "../../threadRoutes";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
   closestCenter,
@@ -70,7 +78,7 @@ import {
   useLayoutEffect,
   useRef,
 } from "react";
-import { ChevronRightIcon, PlusIcon, SparklesIcon } from "lucide-react";
+import { ArrowUpRightIcon, ChevronRightIcon, PlusIcon, SparklesIcon } from "lucide-react";
 import { ModelListRow, SortableModelRow } from "./ModelListRow";
 import {
   makerRailSelection,
@@ -93,8 +101,10 @@ import {
 import { getProviderStatusMessage, hasProviderSetup } from "./ProviderStatusBanner";
 import {
   modelPickerLegacySectionKey,
+  modelPickerMacAppKey,
   modelPickerModelKey,
   parseModelPickerLegacySectionKey,
+  parseModelPickerMacAppKey,
   parseModelPickerModelKey,
 } from "./modelPickerKeys";
 import {
@@ -121,6 +131,7 @@ import {
   serverEnvironment,
 } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useMacApp } from "../macApps/useMacApp";
 import {
   modelPickerJumpCommandForIndex,
   modelPickerJumpIndexFromCommand,
@@ -234,6 +245,8 @@ type ModelPickerItem = {
   listedName: string;
   subProvider?: string;
   badge?: "new";
+  /** The maker's own row says Preview (`MakerModel.isPreview`), apart from New and Legacy. */
+  isPreview?: boolean;
   instanceId: ProviderInstanceId;
   driverKind: ProviderDriverKind;
   instanceDisplayName: string;
@@ -256,6 +269,7 @@ type ModelPickerItem = {
 
 /** A catalog model as one instance lists it, with what the picker needs to show and pick it. */
 type PickerRouteSource = ModelRouteSource & {
+  readonly compaction?: ModelCompaction;
   readonly instanceId: ProviderInstanceId;
   readonly entry: ProviderInstanceEntry;
   readonly option: ModelEsque;
@@ -323,7 +337,7 @@ export function resolvePickerBrowsingRoute<T extends ModelRouteSource>(input: {
       activeRoute
     );
   }
-  return defaultModelRoute(input.model, {
+  return modelPickerRowRoute(input.model, {
     lastUsed: input.lastUsed,
     isAvailable: input.isAvailable,
     account: input.accountStep,
@@ -399,6 +413,11 @@ export function collectPickerRouteSources(input: {
     const visible = isProviderInstancePickerVisible(entry);
     if ((!visible && !isKeptInstance) || !input.matchesLockedProvider(entry)) continue;
     const familyBySlug = indexModelFamilies(entry.models);
+    const compactions = new Map(
+      entry.snapshot.models.flatMap((m) =>
+        m.capabilities?.compaction ? [[m.slug, m.capabilities.compaction] as const] : [],
+      ),
+    );
     const seenSlugs = new Set<string>();
     const entryOptions = input.modelOptionsByInstance.get(entry.instanceId) ?? [];
     const optionsForEntry: ReadonlyArray<ModelEsque> =
@@ -434,7 +453,9 @@ export function collectPickerRouteSources(input: {
         ? null
         : (getProviderStatusMessage(entry.snapshot) ??
           (visible ? `${entry.displayName} is unavailable.` : `${entry.displayName} is disabled.`));
+      const compaction = compactions.get(option.slug);
       out.push({
+        ...(compaction ? { compaction } : {}),
         instanceId: entry.instanceId,
         driver: entry.driverKind,
         instanceName: entry.displayName,
@@ -526,6 +547,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     options?: ReadonlyArray<ProviderOptionSelection>,
     /** True when the pick named the account (a Runs in row), not only the model. */
     accountPick?: boolean,
+    effort?: ModelPickerChoice["effort"],
   ) => void;
 }) {
   const {
@@ -1083,13 +1105,24 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       ) {
         continue;
       }
+      const pair = hasVibeRoutes(hit.model);
+      if (pair && searchQuery.trim()) {
+        const chosen = rowRouteFor(hit.model);
+        if (chosen && hit.route !== chosen) continue;
+      }
       const groupMeta = planGroupMetaByKey.get(hit.planGroupKey);
       const planFavoriteRefs = groupMeta ? groupMeta.favoriteRefs : [source];
       out.push({
-        ...itemForRoute(source, hit.model.name, hit.route.label, planFavoriteRefs),
+        ...itemForRoute(
+          source,
+          hit.model.name,
+          pair && searchQuery.trim() ? hit.route.label + " +1" : hit.route.label,
+          planFavoriteRefs,
+        ),
         ...(source.unavailableReason !== null
           ? { isUnavailable: true, disabledReason: source.unavailableReason }
           : {}),
+        ...(hit.model.isPreview ? { isPreview: true } : {}),
         ...(makerLabels.has(hit.model.makerId)
           ? { makerLabel: makerLabels.get(hit.model.makerId)! }
           : {}),
@@ -1102,6 +1135,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     keptInstanceId,
     makerLabels,
     planGroupMetaByKey,
+    searchQuery,
+    rowRouteFor,
     resolvedFavoritesSet,
     routeIndex,
     routeSources,
@@ -1131,6 +1166,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         {
           ...item,
           isLegacy: model.isLegacy,
+          ...(model.isPreview ? { isPreview: true } : {}),
           isUnavailable:
             keepChosenDisabled ||
             model.routes.every((candidate) => candidate.source.option.isUnavailable),
@@ -1214,14 +1250,17 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         makerGroups.flatMap((group) =>
           group.models.filter((model) => modelPickerExactName(model.name, rankingQuery)),
         );
-      if (models.length === 0) return ranked;
-      return listMakerRoutesFirst(
-        ranked,
-        makerRoutesBestFirst(models).map((route) =>
-          providerModelKey(route.source.instanceId, route.source.slug),
-        ),
-        (item) => providerModelKey(item.instanceId, item.slug),
-      );
+      const rows =
+        models.length === 0
+          ? ranked
+          : listMakerRoutesFirst(
+              ranked,
+              makerRoutesBestFirst(models).map((route) =>
+                providerModelKey(route.source.instanceId, route.source.slug),
+              ),
+              (item) => providerModelKey(item.instanceId, item.slug),
+            );
+      return rows;
     }
     if (selectedInstanceId === "favorites") {
       const sorted = sortProviderModelItems(
@@ -1239,7 +1278,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         const refKey = routeRefKey(item);
         const hit = routeIndex.get(refKey);
         const planCount = hit ? (planGroupsByKey.get(hit.planGroupKey)?.length ?? 1) : 1;
-        const key = hit && planCount >= 2 ? hit.planGroupKey : refKey;
+        const key =
+          hit && hasVibeRoutes(hit.model)
+            ? hit.model.key
+            : hit && planCount >= 2
+              ? hit.planGroupKey
+              : refKey;
         if (seenGroups.has(key)) return false;
         seenGroups.add(key);
         return true;
@@ -1478,16 +1522,25 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     ],
     [makerGroups, routeSources],
   );
+  // Skydive is OpenAI's Mac app, not a model: it sits last in OpenAI's list (or answers a
+  // search for it) and opens the app on the Mac without touching the chat's model.
+  const skydive = useMacApp("skydive");
+  const skydiveQuery = searchQuery.trim().toLowerCase();
+  const showSkydive =
+    skydive.status !== null &&
+    (isSearching
+      ? skydiveQuery.length >= 2 && "skydive".startsWith(skydiveQuery)
+      : selectedMakerId === "openai");
   const filteredItemKeys = useMemo((): string[] => {
     const modelKeys = visibleModels.map((model) =>
       modelPickerModelKey(model.instanceId, model.slug),
     );
-    if (!legacySection) {
-      return modelKeys;
+    if (legacySection) {
+      modelKeys.splice(legacySection.currentModels.length, 0, legacySection.key);
     }
-    modelKeys.splice(legacySection.currentModels.length, 0, legacySection.key);
+    if (showSkydive) modelKeys.push(modelPickerMacAppKey("skydive"));
     return modelKeys;
-  }, [legacySection, visibleModels]);
+  }, [legacySection, showSkydive, visibleModels]);
   // Favorites can be dragged into the order their shortcuts follow.
   const canReorderFavorites =
     selectedInstanceId === "favorites" &&
@@ -1527,17 +1580,44 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       );
       if (!order) return;
       setPendingFavoriteOrder({ base: favorites, order });
-      void saveModelPreferences({
+      const peer = favoriteMovePeer(
+        props.environmentId,
+        readPrimaryEnvironmentId(),
+        null,
+        orderedFavorites,
+        appAtomRegistry.get(environmentServerConfigsAtom),
+      );
+      const patch = {
         moveModelFavorite: {
           from: { provider: storedFrom.instanceId as ProviderInstanceId, model: storedFrom.slug },
           to: { provider: storedTo.instanceId as ProviderInstanceId, model: storedTo.slug },
           shown,
         },
-      }).then((result) => {
-        if (!result || !AsyncResult.isSuccess(result)) setPendingFavoriteOrder(null);
+      };
+      void saveModelPreferences(patch).then((result) => {
+        if (!result || !AsyncResult.isSuccess(result)) {
+          setPendingFavoriteOrder((current) => (current?.order === order ? null : current));
+          return;
+        }
+        if (
+          peer &&
+          appAtomRegistry.get(environmentPresentations.presentationsAtom).get(peer)?.connection
+            .phase === "connected" &&
+          readEnvironmentScope(peer, AuthSettingsWriteScope)
+        ) {
+          void saveFavorites({ environmentId: peer, input: { patch } });
+        }
       });
     },
-    [favorites, localFavoriteByTarget, orderedFavorites, saveModelPreferences, visibleModels],
+    [
+      favorites,
+      localFavoriteByTarget,
+      orderedFavorites,
+      saveModelPreferences,
+      saveFavorites,
+      props.environmentId,
+      visibleModels,
+    ],
   );
   const favoriteDragSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -1800,11 +1880,17 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     if (!showRunsIn || activeMakerModel === null) return [];
     // The user's accounts: the one with the most room first, as new chats prefer them.
     return (accounts?.routes ?? activeMakerModel.routes).map((route) => {
-      const { entry } = route.source;
+      const source =
+        route.sources.find(
+          (candidate) =>
+            candidate.instanceId === activeRef.instanceId && candidate.slug === activeRef.slug,
+        ) ?? route.source;
+      const { entry } = source;
       const health = providerHealthNotice(entry.snapshot, openedAt, route.source.slug);
       return {
         key: route.key,
         label: route.label,
+        wrapLabel: hasVibeRoutes(activeMakerModel),
         driverKind: entry.driverKind,
         displayName: entry.displayName,
         acpRegistryAgentId: entry.acpRegistryAgentId,
@@ -1834,6 +1920,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     accountProviders,
     accounts,
     activeMakerModel,
+    activeRef,
     activeRoute,
     openedAt,
     props.onOpenProviderSetup,
@@ -1895,6 +1982,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 const legacyMakerId = parseModelPickerLegacySectionKey(modelKey);
                 if (legacyMakerId) {
                   toggleLegacySection(legacyMakerId);
+                  return;
+                }
+                if (parseModelPickerMacAppKey(modelKey)) {
+                  skydive.open();
+                  props.onRequestClose?.();
                   return;
                 }
                 pickModelKey(
@@ -2096,6 +2188,43 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                                 </div>
                               );
                             }
+                            if (parseModelPickerMacAppKey(modelKey) && skydive.status) {
+                              return (
+                                <div
+                                  className={cn(index > 0 && "mt-1 border-t border-border/60 pt-1")}
+                                >
+                                  <ComboboxItem
+                                    hideIndicator
+                                    index={index}
+                                    value={modelKey}
+                                    className="group w-full cursor-pointer"
+                                  >
+                                    <div className="min-w-0 flex-1 text-left">
+                                      <div className="text-xs font-medium leading-snug">
+                                        {skydive.status.name}
+                                      </div>
+                                      <div className="mt-1 flex items-center gap-1.5">
+                                        {skydive.status.iconDataUrl ? (
+                                          <img
+                                            src={skydive.status.iconDataUrl}
+                                            alt=""
+                                            draggable={false}
+                                            className="size-3 shrink-0"
+                                          />
+                                        ) : null}
+                                        <span className="truncate text-xs font-normal leading-snug text-muted-foreground dark:text-muted-foreground/70">
+                                          {skydive.status.running ? "Mac app · open" : "Mac app"}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <ArrowUpRightIcon
+                                      aria-hidden
+                                      className="size-3.5 text-muted-foreground/70"
+                                    />
+                                  </ComboboxItem>
+                                </div>
+                              );
+                            }
                             const model = filteredModelByKey.get(modelKey);
                             if (!model) {
                               return null;
@@ -2130,6 +2259,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                                 showProvider
                                 useTriggerLabel={false}
                                 showNewBadge={model.badge === "new"}
+                                showPreviewTag={model.isPreview === true}
                                 rankingTier={rankingTierOf(model.instanceId, model.slug)}
                                 unavailable={model.isUnavailable === true}
                                 creditWarning={health?.outOfCredit ? health.message : undefined}
@@ -2143,7 +2273,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                               />
                             );
                             return reorderableModelKeySet.has(modelKey) ? (
-                              <SortableModelRow key={modelKey} id={modelKey}>
+                              <SortableModelRow
+                                key={modelKey}
+                                id={modelKey}
+                                onMoveFirst={
+                                  modelKey !== reorderableModelKeys[0]
+                                    ? () => moveFavorite(modelKey, reorderableModelKeys[0]!)
+                                    : undefined
+                                }
+                              >
                                 {row}
                               </SortableModelRow>
                             ) : (

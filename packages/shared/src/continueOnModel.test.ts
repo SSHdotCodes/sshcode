@@ -8,6 +8,7 @@ describe("continueOnProviders", () => {
     { instanceId: "grok_grok_build", driver: "grok" },
     { instanceId: "codex", driver: "codex" },
     { instanceId: "claudeAgent", driver: "claudeAgent" },
+    { instanceId: "workstation_opencode", driver: "opencode" },
   ];
 
   it("puts the strongest harnesses first and keeps the rest in order", () => {
@@ -16,6 +17,7 @@ describe("continueOnProviders", () => {
       "codex",
       "grok_grok_build",
       "kimi",
+      "workstation_opencode",
     ]);
   });
 
@@ -26,7 +28,16 @@ describe("continueOnProviders", () => {
     expect(continueOnProviders(withFailure, "claudeAgent").map((p) => p.instanceId)).toEqual([
       "codex",
       "kimi",
+      "workstation_opencode",
     ]);
+  });
+
+  it("applies the same recent failure policy on Workstation", () => {
+    const local = { instanceId: "workstation_hermes", driver: "acpRegistry" };
+    expect(continueOnProviders([local], null)).toEqual([local]);
+    expect(
+      continueOnProviders([{ ...local, recentFailure: { kind: "provider_error" } }], null),
+    ).toEqual([]);
   });
 
   it("retains providers with only a scoped failure for per-model filtering", () => {

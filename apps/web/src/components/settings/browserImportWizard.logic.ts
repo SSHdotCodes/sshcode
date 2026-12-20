@@ -48,6 +48,7 @@ export type ImportOutcome =
       readonly imported: number;
       readonly skipped: number;
       readonly skippedDomains: ReadonlyArray<string>;
+      readonly googleSignInSkipped?: boolean;
       readonly targetName: string;
     }
   | { readonly kind: "blocked"; readonly reason: BrowserImportFailureReason };
@@ -71,6 +72,7 @@ export type WizardStep =
       readonly imported: number;
       readonly skipped: number;
       readonly skippedDomains: ReadonlyArray<string>;
+      readonly googleSignInSkipped?: boolean;
       readonly targetName: string;
     }
   | { readonly step: "blocked"; readonly reason: BrowserImportFailureReason };
@@ -103,6 +105,7 @@ export function outcomeToStep(outcome: ImportOutcome): WizardStep {
       imported: outcome.imported,
       skipped: outcome.skipped,
       skippedDomains: outcome.skippedDomains,
+      ...(outcome.googleSignInSkipped ? { googleSignInSkipped: true } : {}),
       targetName: outcome.targetName,
     };
   }

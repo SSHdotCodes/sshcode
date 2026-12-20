@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
 
+import type { SDKControlGetUsageResponse } from "@anthropic-ai/claude-agent-sdk";
 import type { ServerProviderUsageLimits } from "@t3tools/contracts";
 
 import type { StoredClaudeLogin } from "../claudeLoginExpiry.ts";
@@ -37,6 +38,32 @@ export interface ClaudeLoginFallback {
 
 export const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
 
+export type ClaudePlanUsage = Pick<
+  SDKControlGetUsageResponse,
+  "rate_limits_available" | "rate_limits"
+>;
+
+/** A key, a setup token or cloud credentials bypass the stored subscription login. */
+export function usesClaudeLogin(environment: NodeJS.ProcessEnv): boolean {
+  return (
+    !environment[CLAUDE_TOKEN_ENV]?.trim() &&
+    !environment.ANTHROPIC_API_KEY?.trim() &&
+    !environment.ANTHROPIC_AUTH_TOKEN?.trim() &&
+    environment.CLAUDE_CODE_USE_BEDROCK !== "1" &&
+    environment.CLAUDE_CODE_USE_VERTEX !== "1" &&
+    environment.CLAUDE_CODE_USE_FOUNDRY !== "1"
+  );
+}
+
+/**
+ * Only a response from the plan endpoint can supersede a missing login.
+ * Claude can return cached windows, but the SDK documents that model_scoped
+ * (even an empty array) comes only from the endpoint itself.
+ */
+export function hasFreshClaudePlanUsage(usage: ClaudePlanUsage | undefined): boolean {
+  return usage?.rate_limits_available === true && Array.isArray(usage.rate_limits?.model_scoped);
+}
+
 /** The environment without the token, and the token itself when one is set. */
 export function splitClaudeToken(environment: NodeJS.ProcessEnv): {
   readonly environment: NodeJS.ProcessEnv;
@@ -52,18 +79,21 @@ export function splitClaudeToken(environment: NodeJS.ProcessEnv): {
 export const makeClaudeLoginFallback = (
   token: string,
   readLogin: Effect.Effect<StoredClaudeLogin | undefined>,
+  awaitRenewal: Effect.Effect<void> = Effect.void,
 ) =>
   Effect.gen(function* () {
     type State =
       | { readonly usingToken: false }
       | { readonly usingToken: true; readonly loginAtSwitch: number | undefined };
-    // Decided at the first use, so creating the instance never waits on the keychain.
+    // Launches and the recovery worker can all ask first. Share the initial
+    // keychain read and don't freeze a mid-renewal absence into the instance.
+    const initialLogin = yield* Effect.cached(awaitRenewal.pipe(Effect.andThen(readLogin)));
     const state = yield* Ref.make<State | undefined>(undefined);
     const current = Effect.gen(function* () {
       const known = yield* Ref.get(state);
       if (known !== undefined) return known;
       const initial: State =
-        (yield* readLogin) === undefined
+        (yield* initialLogin) === undefined
           ? { usingToken: true, loginAtSwitch: undefined }
           : { usingToken: false };
       return yield* Ref.modify(state, (now) => [now ?? initial, now ?? initial] as const);
@@ -71,9 +101,12 @@ export const makeClaudeLoginFallback = (
     return {
       usingToken: current.pipe(Effect.map((now) => now.usingToken)),
       environment: (base) =>
-        current.pipe(
-          Effect.map((now) => (now.usingToken ? { ...base, [CLAUDE_TOKEN_ENV]: token } : base)),
-        ),
+        Effect.gen(function* () {
+          // The initial read already waits. A known login may switch to its
+          // fallback during a later probe, so choose after the wait.
+          if ((yield* Ref.get(state))?.usingToken === false) yield* awaitRenewal;
+          return (yield* current).usingToken ? { ...base, [CLAUDE_TOKEN_ENV]: token } : base;
+        }),
       useToken: Effect.gen(function* () {
         if ((yield* current).usingToken) return false;
         const loginAtSwitch = (yield* readLogin)?.expiresAt;

@@ -1,4 +1,6 @@
 import {
+  AGENT_MODEL_NOTICE_PREFIX,
+  SUBAGENTS_MOVED_NOTICE_PREFIX,
   CHAT_ONLY_WAKE_STREAK_LIMIT,
   CommandId,
   EventId,
@@ -44,6 +46,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  chatPrivacyChanged,
   registerThreadLinkAndLineageCheck,
   unregisterThreadLinkAndLineageCheck,
 } from "../bots/botsRuntime.ts";
@@ -401,21 +404,21 @@ const layerBase: Layer.Layer<
     const startupRows = yield* sql<{
       thread_id: ThreadId;
       has_link: number;
+      live: number;
       parent_id: string | null;
       rel: string | null;
       parent_env: string | null;
     }>`
       SELECT
         thread_id,
+        (archived_at IS NULL AND deleted_at IS NULL) AS live,
         (json_type(payload_json, '$.threadLink') = 'object'
           OR json_type(payload_json, '$.threadLinks') = 'array') AS has_link,
         json_extract(payload_json, '$.lineage.parentThreadId') AS parent_id,
         json_extract(payload_json, '$.lineage.relationshipToParent') AS rel,
         json_extract(payload_json, '$.lineage.parentEnvironmentId') AS parent_env
       FROM orchestration_v2_projection_threads
-      WHERE json_type(payload_json, '$.threadLink') = 'object'
-        OR json_type(payload_json, '$.threadLinks') = 'array'
-        OR json_extract(payload_json, '$.lineage.parentThreadId') IS NOT NULL
+      WHERE deleted_at IS NULL
     `.pipe(Effect.orDie);
     const clock = yield* Clock.Clock;
     const possibleLinks = new Set<ThreadId>();
@@ -430,6 +433,7 @@ const layerBase: Layer.Layer<
       const links = linksOf(thread);
       if (links.length > 0) linkedThreadLinks.set(threadId, links);
       else linkedThreadLinks.delete(threadId);
+      chatPrivacyChanged();
     };
     const threadLineages = new Map<
       string,
@@ -439,7 +443,9 @@ const layerBase: Layer.Layer<
         readonly parentEnvironmentId?: string | undefined;
       }
     >();
+    const liveForTools = new Set<string>();
     for (const row of startupRows) {
+      if (row.live) liveForTools.add(row.thread_id);
       if (row.has_link) possibleLinks.add(row.thread_id);
       if (row.parent_id !== null) {
         threadLineages.set(row.thread_id, {
@@ -450,6 +456,7 @@ const layerBase: Layer.Layer<
       }
     }
     const linkAndLineageCheck = {
+      isLive: (threadId: string) => liveForTools.has(threadId),
       isLinked: (threadId: string) => {
         const links = linkedThreadLinks.get(threadId);
         if (links === undefined || links.length === 0) return false;
@@ -458,15 +465,34 @@ const layerBase: Layer.Layer<
       },
       lineageOf: (threadId: string) => threadLineages.get(threadId),
     };
-    registerThreadLinkAndLineageCheck(linkAndLineageCheck);
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => unregisterThreadLinkAndLineageCheck(linkAndLineageCheck)),
-    );
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
       PubSub.PubSub<OrchestrationV2StoredEvent>
     >();
+    type ThreadChannel = {
+      readonly type: OrchestrationV2DomainEvent["type"] | undefined;
+      readonly events: PubSub.PubSub<OrchestrationV2StoredEvent>;
+    };
+    const threadChannels = new Map<ThreadId, Set<ThreadChannel>>();
+    const subscribeThread = (threadId: ThreadId, type: ThreadChannel["type"]) =>
+      Effect.acquireRelease(
+        PubSub.unbounded<OrchestrationV2StoredEvent>().pipe(
+          Effect.map((events) => {
+            const channel = { type, events };
+            const channels = threadChannels.get(threadId) ?? new Set<ThreadChannel>();
+            channels.add(channel);
+            threadChannels.set(threadId, channels);
+            return channel;
+          }),
+        ),
+        (channel) =>
+          Effect.sync(() => {
+            const channels = threadChannels.get(threadId);
+            channels?.delete(channel);
+            if (channels?.size === 0) threadChannels.delete(threadId);
+          }),
+      ).pipe(Effect.flatMap((channel) => PubSub.subscribe(channel.events)));
     const publishLiveEvents = (events: ReadonlyArray<OrchestrationV2StoredEvent>) =>
       Effect.gen(function* () {
         yield* PubSub.publishAll(liveEvents, events);
@@ -475,6 +501,19 @@ const layerBase: Layer.Layer<
             pubsub,
             events.filter((stored) => stored.event.type === type),
           );
+        }
+        // Preserve global publication order. Only group batches for threads with viewers.
+        if (threadChannels.size === 0) return;
+        for (const [id, batch] of Map.groupBy(events, (stored) => stored.event.threadId)) {
+          const channels = threadChannels.get(id);
+          if (!channels) continue;
+          for (const channel of channels) {
+            const matching =
+              channel.type === undefined
+                ? batch
+                : batch.filter((stored) => stored.event.type === channel.type);
+            if (matching.length) yield* PubSub.publishAll(channel.events, matching);
+          }
         }
       });
     // Prepared inside the transaction; a rolled-back append never executes its observer.
@@ -487,6 +526,7 @@ const layerBase: Layer.Layer<
       let threads: OrchestrationV2AppThread[] | undefined;
       for (const { event } of events) {
         if (event.type === "thread.created") {
+          liveForTools.add(event.threadId);
           const { parentThreadId, relationshipToParent, parentEnvironmentId } =
             event.payload.lineage;
           if (parentThreadId !== null) {
@@ -499,7 +539,31 @@ const layerBase: Layer.Layer<
           // `ProjectionStore` strips link state on `thread.created` (subagents spread their
           // parent thread), so a newly created thread starts unlinked until `threadLinkChanged`.
         } else if (event.type === "thread.deleted" || event.type === "thread.archived") {
+          liveForTools.delete(event.threadId);
           linkedThreadLinks.delete(event.threadId);
+          chatPrivacyChanged();
+        } else if (event.type === "thread.unarchived") {
+          liveForTools.add(event.threadId);
+        } else if (event.type === "thread.metadata-updated") {
+          // Adopting a subagent gives its chat a new parent.
+          const { parentThreadId, relationshipToParent, parentEnvironmentId } =
+            event.payload.lineage;
+          const cached = threadLineages.get(event.threadId);
+          if (
+            cached !== undefined &&
+            (cached.parentThreadId !== parentThreadId ||
+              cached.parentEnvironmentId !== parentEnvironmentId)
+          ) {
+            if (parentThreadId === null) threadLineages.delete(event.threadId);
+            else
+              threadLineages.set(event.threadId, {
+                parentThreadId,
+                relationshipToParent,
+                ...(parentEnvironmentId !== undefined ? { parentEnvironmentId } : {}),
+              });
+            // Links and shares reach subagents through their parents.
+            chatPrivacyChanged();
+          }
         }
         if ("threadLinkChanged" in event && event.threadLinkChanged === true) {
           syncLinkedThread(event.payload.id, event.payload);
@@ -817,7 +881,10 @@ const layerBase: Layer.Layer<
           if (event.type !== "turn-item.updated") return Effect.succeed(event);
           const item = boundToolOutputForStorage(boundCommandOutputForStorage(event.payload));
           const position =
-            item.type === "system_notice" && item.id.startsWith("link:")
+            item.type === "system_notice" &&
+            (item.id.startsWith("link:") ||
+              item.id.startsWith(AGENT_MODEL_NOTICE_PREFIX) ||
+              item.id.startsWith(SUBAGENTS_MOVED_NOTICE_PREFIX))
               ? sql<{ ordinal: number }>`
                   SELECT ordinal FROM orchestration_v2_projection_runs
                   WHERE thread_id = ${item.threadId} ORDER BY ordinal DESC LIMIT 1
@@ -1196,6 +1263,10 @@ const layerBase: Layer.Layer<
       }
       if (linkFiles !== undefined) yield* linkFiles.remember(threads);
     }
+    registerThreadLinkAndLineageCheck(linkAndLineageCheck);
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => unregisterThreadLinkAndLineageCheck(linkAndLineageCheck)),
+    );
 
     const cancelFormerPeerRuns = Effect.fnUntraced(function* (
       key: string,
@@ -2073,7 +2144,7 @@ const layerBase: Layer.Layer<
       return Stream.unwrap(
         Effect.gen(function* () {
           let pubsub = liveEvents;
-          if (input?.eventType !== undefined) {
+          if (input?.threadId === undefined && input?.eventType !== undefined) {
             const existing = liveEventsByType.get(input.eventType);
             if (existing !== undefined) {
               pubsub = existing;
@@ -2083,9 +2154,13 @@ const layerBase: Layer.Layer<
               liveEventsByType.set(input.eventType, pubsub);
             }
           }
+          const subscribe =
+            input?.threadId === undefined
+              ? PubSub.subscribe(pubsub)
+              : subscribeThread(input.threadId, input.eventType);
           if (input?.bounded === true) {
             return replayAndBufferProjectedLiveEvents({
-              subscribe: PubSub.subscribe(pubsub),
+              subscribe,
               latestSequence: eventStore.latestSequence(),
               afterSequence,
               filter: matches,
@@ -2093,7 +2168,7 @@ const layerBase: Layer.Layer<
               project: (stored) => ({ ...stored, event: projectDomainEventForWire(stored.event) }),
             });
           }
-          const subscription = yield* PubSub.subscribe(pubsub);
+          const subscription = yield* subscribe;
           const highWater = yield* eventStore.latestSequence();
           const live = Stream.fromSubscription(subscription).pipe(
             Stream.filter((stored) => stored.sequence > Math.max(highWater, afterSequence)),

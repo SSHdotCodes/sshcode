@@ -13,6 +13,7 @@ import {
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import {
   act,
+  Profiler,
   Suspense,
   startTransition,
   createRef,
@@ -25,7 +26,7 @@ import {
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { setUiModePreference } from "../../hooks/useTheme";
-import type { TimelineEntry } from "../../session-logic";
+import type { TimelineEntry, WorkLogEntry } from "../../session-logic";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { shouldUseRestingComposerLayout } from "../composerFooterLayout";
 import { useComposerFocusState } from "./useComposerFocusState";
@@ -39,6 +40,25 @@ const activityTestState = vi.hoisted(() => ({
   expandedRuns: false,
   subagentTooltips: false,
 }));
+
+const entityTestState = vi.hoisted(() => ({
+  childThreadInputs: undefined as
+    | ReadonlyArray<{ id: string; lineage: { parentThreadId: string | null } }>
+    | undefined,
+}));
+
+vi.mock("../../state/entities", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../state/entities")>();
+  return {
+    ...original,
+    useChildThreadInputs: (ref: Parameters<typeof original.useChildThreadInputs>[0]) => {
+      const inputs = original.useChildThreadInputs(ref);
+      return (entityTestState.childThreadInputs ?? inputs) as ReturnType<
+        typeof original.useChildThreadInputs
+      >;
+    },
+  };
+});
 
 // Expose tooltip contents in the renderer without requiring a browser portal.
 vi.mock("../ui/tooltip", async (importOriginal) => {
@@ -101,6 +121,7 @@ beforeEach(() => {
   activityTestState.subagentTooltips = false;
   activityTestState.expanded = false;
   activityTestState.expandedRuns = false;
+  entityTestState.childThreadInputs = undefined;
 });
 
 const legendListTestState = vi.hoisted(() => ({
@@ -480,6 +501,46 @@ function buildAssistantTimelineEntry(text: string) {
   };
 }
 
+function createLiveTimeline() {
+  vi.unstubAllGlobals();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("requestAnimationFrame", () => 0);
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+  vi.useFakeTimers();
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const props = buildProps();
+  const commits = vi.fn();
+  return {
+    host,
+    commits,
+    slot: () => host.querySelector('[data-timeline-row-id="live-activity-row"]')!,
+    render: (runId: RunId, entries: TimelineEntry[]) =>
+      act(() =>
+        root.render(
+          <Profiler id="timeline" onRender={commits}>
+            <MessagesTimeline
+              {...props}
+              isWorking
+              runningRunId={runId}
+              activeTurnStartedAt={MESSAGE_CREATED_AT}
+              timelineEntries={entries}
+            />
+          </Profiler>,
+        ),
+      ),
+    advance: (ms: number) =>
+      act(() => {
+        vi.advanceTimersByTime(ms);
+      }),
+    async dispose() {
+      await act(() => root.unmount());
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
 function buildSnapShotTimelineEntry(previewUrl?: string) {
   const entry = buildUserTimelineEntry("First prompt.");
   return {
@@ -593,6 +654,70 @@ describe("MessagesTimeline", () => {
     } finally {
       await act(() => root.unmount());
       vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("dates a chat's day labels from when it was opened, not when the timeline mounted", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const props = buildProps();
+    const render = (routeThreadKey: string) =>
+      root.render(
+        <MessagesTimeline
+          {...props}
+          routeThreadKey={routeThreadKey}
+          timelineEntries={[buildUserTimelineEntry(`Sent in ${routeThreadKey}`)]}
+        />,
+      );
+    try {
+      vi.setSystemTime(new Date("2026-03-17T20:00:00.000Z"));
+      await act(() => render("environment-local:opened-same-day"));
+      expect(host.textContent).not.toContain("Yesterday");
+      // The app stays open past midnight; the timeline stays mounted across the switch.
+      vi.setSystemTime(new Date("2026-03-18T20:00:00.000Z"));
+      await act(() => render("environment-local:opened-next-day"));
+      expect(host.textContent).toContain("Sent in environment-local:opened-next-day");
+      expect(host.textContent).toContain("Yesterday");
+    } finally {
+      await act(() => root.unmount());
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("gives each chat opened in one timeline its own nested disclosure state", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const { readTimelineViewState } = await import("./timelineScrollAnchoring");
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const props = buildProps();
+    const render = (routeThreadKey: string) =>
+      root.render(
+        <MessagesTimeline
+          {...props}
+          routeThreadKey={routeThreadKey}
+          timelineEntries={[buildUserTimelineEntry(routeThreadKey)]}
+        />,
+      );
+    try {
+      await act(() => render("environment-local:own-state-a"));
+      await act(() => render("environment-local:own-state-b"));
+      const first = readTimelineViewState("environment-local:own-state-a")?.disclosures;
+      const second = readTimelineViewState("environment-local:own-state-b")?.disclosures;
+      expect(first?.workGroupState).toBeDefined();
+      expect(second?.workGroupState).toBeDefined();
+      expect(second?.workGroupState).not.toBe(first?.workGroupState);
+    } finally {
+      await act(() => root.unmount());
       vi.unstubAllGlobals();
     }
   });
@@ -756,12 +881,12 @@ describe("MessagesTimeline", () => {
       try {
         setUiModePreference(mode);
         await act(() => render(true));
-        expect(host.textContent).toContain("Thinking…");
-        expect(host.textContent!.indexOf("Thinking…")).toBeGreaterThan(
+        expect(host.textContent).toContain("Thinking");
+        expect(host.textContent!.indexOf("Thinking")).toBeGreaterThan(
           host.textContent!.indexOf("Also check speed"),
         );
         await act(() => render(false));
-        expect(host.textContent).not.toContain("Thinking…");
+        expect(host.textContent).not.toContain("Thinking");
       } finally {
         await act(() => root.unmount());
         host.remove();
@@ -769,6 +894,140 @@ describe("MessagesTimeline", () => {
       }
     },
   );
+
+  it("times each live phase in place without rendering the timeline on ticks or resetting on tokens", async () => {
+    const timeline = createLiveTimeline();
+    const { advance, commits } = timeline;
+    const runId = RunId.make("first-run");
+    const reply = (text: string, streaming = true, run = runId) => {
+      const entry = buildAssistantTimelineEntry(text);
+      return timeline.render(run, [
+        { ...entry, message: { ...entry.message, runId: run, streaming } },
+      ]);
+    };
+    try {
+      await timeline.render(runId, []);
+      const slot = timeline.slot();
+      const mark = slot.querySelector("svg");
+      expect(mark).not.toBeNull();
+      await advance(2_000);
+      await reply("");
+      await advance(999);
+      expect(slot.textContent).toBe("Thinking");
+      commits.mockClear();
+      await advance(1);
+      expect(slot.textContent).toBe("Thinking");
+      await advance(72_000);
+      expect(slot.textContent).toBe("Thinking");
+      expect(commits).not.toHaveBeenCalled();
+
+      await reply("First");
+      expect(slot.textContent).toBe("Writing");
+      await advance(2_500);
+      await reply("First reply");
+      await advance(499);
+      expect(slot.textContent).toBe("Writing");
+      await advance(1);
+      expect(slot.textContent).toBe("Writing· 3s");
+      await reply("First reply continues");
+      expect(slot.textContent).toBe("Writing· 3s");
+      await reply("First reply continues", false);
+      expect(slot.textContent).toBe("Thinking");
+      await advance(3_000);
+      expect(slot.textContent).toBe("Thinking· 3s");
+      await reply("First reply continues", false, RunId.make("next-run"));
+      expect(slot.textContent).toBe("Thinking");
+      expect(timeline.slot()).toBe(slot);
+      expect(slot.querySelector("svg")).toBe(mark);
+    } finally {
+      await timeline.dispose();
+    }
+  });
+
+  it("resets after another tool inside a folded group, even with the same live slot", async () => {
+    const timeline = createLiveTimeline();
+    const runId = RunId.make("folded-tools");
+    const tool = (id: string) => ({
+      kind: "work" as const,
+      id,
+      createdAt: MESSAGE_CREATED_AT,
+      entry: {
+        id,
+        runId,
+        createdAt: MESSAGE_CREATED_AT,
+        label: "Run command",
+        tone: "tool" as const,
+        command: "echo ready",
+        itemType: "command_execution" as const,
+        toolLifecycleStatus: "completed" as const,
+      },
+    });
+    try {
+      await timeline.render(runId, [tool("a")]);
+      const slot = timeline.slot();
+      await timeline.advance(75_000);
+      expect(slot.textContent).toBe("Thinking· 1m 15s");
+      await timeline.render(runId, [tool("a"), tool("b")]);
+      expect(timeline.slot()).toBe(slot);
+      await timeline.advance(2_999);
+      expect(slot.textContent).toBe("Thinking");
+      await timeline.advance(1);
+      expect(slot.textContent).toBe("Thinking· 3s");
+    } finally {
+      await timeline.dispose();
+    }
+  });
+
+  it("times live reasoning separately from a running tool and keeps the failed tool disclosure usable", async () => {
+    const timeline = createLiveTimeline();
+    const { advance, host } = timeline;
+    const runId = RunId.make("thought-and-tool");
+    const common = { runId, createdAt: MESSAGE_CREATED_AT };
+    const thought = {
+      ...common,
+      id: "thought",
+      label: "Thinking",
+      tone: "thinking" as const,
+      itemType: "reasoning" as const,
+      liveThought: true,
+      toolLifecycleStatus: "inProgress" as const,
+    };
+    const tool = {
+      ...common,
+      id: "command",
+      label: "Run command",
+      command: "echo ready",
+      tone: "tool" as const,
+      itemType: "command_execution" as const,
+    };
+    const render = (entry: WorkLogEntry) =>
+      timeline.render(runId, [{ kind: "work", id: entry.id, createdAt: entry.createdAt, entry }]);
+    try {
+      await render({ ...thought, detail: "Checking" });
+      await advance(2_000);
+      await render({ ...thought, detail: "Checking the result" });
+      await advance(1_000);
+      expect(host.textContent).toContain("Checking the result");
+      expect(host.textContent).toContain("Thinking· 3s");
+
+      await render({ ...tool, toolLifecycleStatus: "inProgress" });
+      await advance(5_000);
+      const slot = timeline.slot();
+      expect(slot.textContent).toContain("Running echo…");
+      expect(slot.textContent).not.toContain("·");
+      await render({ ...tool, toolLifecycleStatus: "failed" });
+      const toggle = slot.querySelector("button")!;
+      expect(toggle.textContent).toBe("Thinking");
+      await advance(3_000);
+      await act(() => toggle.click());
+      expect(host.textContent).toContain("echo ready");
+      expect(toggle.textContent).toBe("Thinking· 3s");
+      await act(() => toggle.click());
+      expect(host.textContent).not.toContain("echo ready");
+    } finally {
+      await timeline.dispose();
+    }
+  });
 
   it("shows a running tool below later assistant text only when no row above names it", async () => {
     vi.unstubAllGlobals();
@@ -815,7 +1074,7 @@ describe("MessagesTimeline", () => {
     try {
       await act(() => render(true, true));
       expect(liveSlot()?.textContent).toContain("Running git…");
-      expect(host.querySelector('[data-timeline-row-id="work-live:git"]')?.textContent).toContain(
+      expect(host.querySelector('[data-timeline-row-id="work-live:git"]')?.textContent).toBe(
         "Running ssh",
       );
       expect(host.textContent!.indexOf("Running git…")).toBeGreaterThan(
@@ -823,15 +1082,15 @@ describe("MessagesTimeline", () => {
       );
 
       await act(() => render(true, false));
-      // The group row already says "Running ssh". Below newer text the bottom keeps a plain
+      // The group row already says "Running ssh". Below newer text the bottom keeps a
       // live line, so a turn still at work never looks finished, without naming ssh twice.
-      expect(host.querySelector('[data-timeline-row-id="work-live:git"]')?.textContent).toContain(
+      expect(host.querySelector('[data-timeline-row-id="work-live:git"]')?.textContent).toBe(
         "Running ssh",
       );
-      expect(liveSlot()?.textContent).toBe("Thinking…");
+      expect(liveSlot()?.textContent).toBe("Thinking");
 
       await act(() => render(false, false));
-      expect(liveSlot()?.textContent).toBe("Thinking…");
+      expect(liveSlot()?.textContent).toBe("Thinking");
     } finally {
       await act(() => root.unmount());
       host.remove();
@@ -1384,6 +1643,7 @@ describe("MessagesTimeline", () => {
         timelineEntries={[buildUserTimelineEntry("Recent activity")]}
         historyControls={{
           hasMoreHistory: true,
+          historyCursor: "previous",
           loading: false,
           error: "Earlier activity could not be loaded.",
           onLoadEarlier: () => {},
@@ -1404,6 +1664,7 @@ describe("MessagesTimeline", () => {
         timelineEntries={[]}
         historyControls={{
           hasMoreHistory: true,
+          historyCursor: "previous",
           loading: true,
           error: null,
           onLoadEarlier: () => {},
@@ -2600,9 +2861,9 @@ describe("MessagesTimeline", () => {
           preview: "Audited 12 packages",
         },
       ] as const
-    ).flatMap((scenario) => [1, 2].map((count) => ({ ...scenario, count }))),
+    ).flatMap((scenario) => [1, 2, 3].map((count) => ({ ...scenario, count }))),
   )(
-    "shows $count $status subagents with '$preview', grouping only multiple agents",
+    "shows $count $status subagents with '$preview', folding groups of three or more",
     async ({ status, progress, result, preview, count }) => {
       activityTestState.expandedRuns = true;
       activityTestState.subagentTooltips = true;
@@ -2658,7 +2919,13 @@ describe("MessagesTimeline", () => {
             />,
           );
         });
-        const groupLabel = `${count} subagents`;
+        const stateCountLabel =
+          status === "completed"
+            ? `${count} done`
+            : status === "cancelled"
+              ? `${count} stopped`
+              : `${count} working`;
+        const groupLabel = `${count} subagents: Package audit, ${stateCountLabel}`;
         const group = () =>
           renderer!.root.findAll(
             (node) => node.type === "button" && node.props["aria-label"] === groupLabel,
@@ -2667,9 +2934,11 @@ describe("MessagesTimeline", () => {
           renderer!.root.findAll(
             (node) => node.type === "button" && node.props["aria-label"] === "Open Package audit",
           );
-        if (count > 1) {
+        if (count >= 3) {
           expect(child()).toHaveLength(0);
+          expect(group().props["aria-expanded"]).toBe(false);
           await act(() => group().props.onClick({ nativeEvent: new Event("click") }));
+          expect(group().props["aria-expanded"]).toBe(true);
         } else {
           expect(group()).toBeUndefined();
         }
@@ -2684,8 +2953,9 @@ describe("MessagesTimeline", () => {
         if (progress && progress !== preview) expect(content).not.toContain(progress);
         await act(() => child()[0]!.props.onClick());
         expect(onOpenThread).toHaveBeenCalledWith("thread-subagent-1");
-        if (count > 1) {
+        if (count >= 3) {
           await act(() => group().props.onClick({ nativeEvent: new Event("click") }));
+          expect(group().props["aria-expanded"]).toBe(false);
           expect(child()).toHaveLength(0);
         }
       } finally {
@@ -2694,6 +2964,105 @@ describe("MessagesTimeline", () => {
       }
     },
   );
+
+  it("announces mixed group counts and keeps question and failure cards reachable while folded", async () => {
+    activityTestState.expandedRuns = true;
+    activityTestState.subagentTooltips = true;
+    entityTestState.childThreadInputs = [
+      { id: "thread-subagent-0", lineage: { parentThreadId: "thread-1" } },
+    ];
+    vi.stubGlobal("HTMLElement", ElementStub);
+    window.HTMLElement = ElementStub as typeof HTMLElement;
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(() => {
+        renderer = create(
+          <MessagesTimeline
+            {...buildProps()}
+            timelineEntries={Array.from({ length: 9 }, (_, index) => {
+              const status: "waiting" | "failed" | "completed" =
+                index === 0 ? "waiting" : index === 1 ? "failed" : "completed";
+              return {
+                id: `subagent-mixed-${index}`,
+                kind: "event",
+                createdAt: MESSAGE_CREATED_AT,
+                projectedItem: {
+                  position: 0,
+                  visibility: "local",
+                  sourceThreadId: "thread-1",
+                  sourceItemId: "subagent-mixed",
+                  item: {
+                    id: `subagent-mixed-${index}`,
+                    threadId: "thread-1",
+                    runId: "run-1",
+                    nodeId: `node-subagent-${index}`,
+                    providerThreadId: "provider-thread-1",
+                    providerTurnId: "provider-turn-1",
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: index,
+                    status,
+                    title: `Package audit ${index + 1}`,
+                    startedAt: null,
+                    completedAt: null,
+                    updatedAt: {},
+                    type: "subagent",
+                    subagentId: `node-subagent-${index}`,
+                    origin: "app_owned",
+                    driver: "claudeAgent",
+                    providerInstanceId: "claudeAgent",
+                    childThreadId: `thread-subagent-${index}`,
+                    prompt: `Audit package ${index + 1}`,
+                    progress: index === 0 ? "Which migration should ship?" : null,
+                    result:
+                      index === 1
+                        ? "The package audit failed"
+                        : index > 1
+                          ? `Audit ${index + 1} finished`
+                          : null,
+                  },
+                } as never,
+              };
+            })}
+          />,
+        );
+      });
+      const groupLabel = "9 subagents: Package audit, 1 needs you · 7 done · 1 failed";
+      const group = () =>
+        renderer!.root.find(
+          (node) => node.type === "button" && node.props["aria-label"] === groupLabel,
+        );
+      const memberButtons = () =>
+        renderer!.root.findAll(
+          (node) =>
+            node.type === "button" &&
+            typeof node.props["aria-label"] === "string" &&
+            node.props["aria-label"].startsWith("Open Package audit"),
+        );
+
+      expect(group().props["aria-expanded"]).toBe(false);
+      expect(memberButtons().map((node) => node.props["aria-label"])).toEqual([
+        "Open Package audit 1",
+        "Open Package audit 2",
+      ]);
+      expect(memberButtons()[0]?.props["aria-description"]).toBe("Waiting");
+      expect(memberButtons()[1]?.props["aria-description"]).toBe("Failed");
+
+      await act(() => group().props.onClick({ nativeEvent: new Event("click") }));
+      expect(group().props["aria-expanded"]).toBe(true);
+      expect(memberButtons()).toHaveLength(9);
+
+      await act(() => group().props.onClick({ nativeEvent: new Event("click") }));
+      expect(group().props["aria-expanded"]).toBe(false);
+      expect(memberButtons()).toHaveLength(2);
+    } finally {
+      await act(() => renderer?.unmount());
+      vi.stubGlobal("HTMLElement", undefined);
+    }
+  });
 
   it("renders V2 provider retries in the normal work log", () => {
     activityTestState.expanded = true;

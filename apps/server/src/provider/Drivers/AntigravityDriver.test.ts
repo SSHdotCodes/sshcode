@@ -1,3 +1,4 @@
+import { resolveTurnModelSelection, applyHarnessDefaults } from "../harnessDefaults.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -13,6 +14,7 @@ import {
   ThreadId,
   type AntigravitySettings,
   type ServerProvider,
+  type ModelSelection,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
@@ -1015,90 +1017,104 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(levelOf(refreshed, "gemini-test-high")).toBe("medium");
 
         const threadId = ThreadId.make("thread-antigravity-thought-level");
-        const xhighSelection = {
-          instanceId: h.instance.instanceId,
-          model: "gemini-test-low",
-          options: [{ id: "thought_level", value: "xhigh" }],
+        const defaults = {
+          harnesses: {},
+          modelEfforts: {
+            "gemini-test-high": { value: "high", pickedAt: 1 },
+            "gemini-test-low": { value: "high", pickedAt: 2 },
+          },
         };
-        const nativeSessionId = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const workspace = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-thought-" });
-            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-              runtimeMode: "approval-required",
-              interactionMode: "default",
-              cwd: workspace,
-            });
-            const session = yield* h.instance.orchestrationAdapter.openSession({
-              threadId,
-              providerSessionId: ProviderSessionId.make(
-                "provider-session-antigravity-thought-level",
-              ),
-              modelSelection: xhighSelection,
-              runtimePolicy,
-            });
-            const providerThread = yield* session.ensureThread({
-              threadId,
-              modelSelection: xhighSelection,
-              runtimePolicy,
-            });
-            const now = yield* DateTime.now;
-            yield* session.startTurn({
-              appThread: {
-                createdBy: "user",
-                creationSource: "web",
-                id: threadId,
-                projectId: ProjectId.make("project-antigravity-thought-level"),
-                title: "Antigravity thought level",
-                providerInstanceId: h.instance.instanceId,
-                modelSelection: xhighSelection,
+        const start = (modelSelection: ModelSelection) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const workspace = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-thought-" });
+              const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
                 runtimeMode: "approval-required",
                 interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-                activeProviderThreadId: providerThread.id,
-                lineage: {
-                  parentThreadId: null,
-                  relationshipToParent: null,
-                  rootThreadId: threadId,
+                cwd: workspace,
+              });
+              const session = yield* h.instance.orchestrationAdapter.openSession({
+                threadId,
+                providerSessionId: ProviderSessionId.make(
+                  "provider-session-antigravity-thought-level",
+                ),
+                modelSelection,
+                runtimePolicy,
+              });
+              const providerThread = yield* session.ensureThread({
+                threadId,
+                modelSelection,
+                runtimePolicy,
+              });
+              const now = yield* DateTime.now;
+              yield* session.startTurn({
+                appThread: {
+                  createdBy: "user",
+                  creationSource: "web",
+                  id: threadId,
+                  projectId: ProjectId.make("project-antigravity-thought-level"),
+                  title: "Antigravity thought level",
+                  providerInstanceId: h.instance.instanceId,
+                  modelSelection,
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                  branch: null,
+                  worktreePath: null,
+                  activeProviderThreadId: providerThread.id,
+                  lineage: {
+                    parentThreadId: null,
+                    relationshipToParent: null,
+                    rootThreadId: threadId,
+                  },
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  lastVisitedAt: null,
+                  deletedAt: null,
                 },
-                forkedFrom: null,
-                createdAt: now,
-                updatedAt: now,
-                archivedAt: null,
-                settledOverride: null,
-                settledAt: null,
-                lastVisitedAt: null,
-                deletedAt: null,
-              },
-              threadId,
-              runId: RunId.make("run-antigravity-thought-level"),
-              runOrdinal: 1,
-              providerTurnOrdinal: 1,
-              attemptId: RunAttemptId.make("attempt-antigravity-thought-level"),
-              rootNodeId: NodeId.make("node-antigravity-thought-level"),
-              providerThread,
-              message: {
-                createdBy: "user",
-                creationSource: "web",
-                messageId: MessageId.make("message-antigravity-thought-level"),
-                text: "Say ok.",
-                attachments: [],
-              },
-              modelSelection: xhighSelection,
-              runtimePolicy,
-            });
-            yield* session.events.pipe(
-              Stream.takeUntil((event) => event.type === "turn.terminal"),
-              Stream.runDrain,
-            );
-            const nativeId = providerThread.nativeThreadRef?.nativeId;
-            if (!nativeId) {
-              return yield* Effect.die("Expected Antigravity session to have a native thread id");
-            }
-            return nativeId;
-          }),
-        );
+                threadId,
+                runId: RunId.make("run-antigravity-thought-level"),
+                runOrdinal: 1,
+                providerTurnOrdinal: 1,
+                attemptId: RunAttemptId.make("attempt-antigravity-thought-level"),
+                rootNodeId: NodeId.make("node-antigravity-thought-level"),
+                providerThread,
+                message: {
+                  createdBy: "user",
+                  creationSource: "web",
+                  messageId: MessageId.make("message-antigravity-thought-level"),
+                  text: "Say ok.",
+                  attachments: [],
+                },
+                modelSelection,
+                runtimePolicy,
+              });
+              yield* session.events.pipe(
+                Stream.takeUntil((event) => event.type === "turn.terminal"),
+                Stream.runDrain,
+              );
+              const nativeId = providerThread.nativeThreadRef?.nativeId;
+              if (!nativeId) {
+                return yield* Effect.die("Expected Antigravity session to have a native thread id");
+              }
+              return nativeId;
+            }),
+          );
 
+        // The mock agent's second model starts on Medium. Resolve exactly as
+        // the turn worker does, then check the ACP requests, not just the UI.
+        const pick = (model: string, options?: ModelSelection["options"]) =>
+          resolveTurnModelSelection(
+            { instanceId: h.instance.instanceId, model, ...(options && { options }) },
+            [refreshed],
+            defaults,
+          );
+        yield* start(pick("gemini-test-high"));
+        const xhighSelection = pick("gemini-test-low", [{ id: "thought_level", value: "xhigh" }]);
+        const nativeSessionId = yield* start(xhighSelection);
         const afterLiveSession = yield* h.instance.snapshot.getSnapshot;
         expect(levelOf(afterLiveSession, "gemini-test-low")).toBe("high");
         expect(levelOf(afterLiveSession, "gemini-test-high")).toBe("medium");
@@ -1113,7 +1129,10 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
                 request.params?.configId === "thought_level",
             )
             .map((request) => request.params?.value),
-        ).toEqual(["xhigh"]);
+        ).toEqual(["high", "xhigh"]);
+        expect(
+          levelOf(applyHarnessDefaults([afterLiveSession], defaults)[0]!, "gemini-test-high"),
+        ).toBe("high");
 
         // Resuming a session whose saved level is xhigh must also keep the catalog default.
         yield* Effect.scoped(

@@ -1,3 +1,4 @@
+import { TITLE_COLORS } from "@t3tools/shared/titleLook";
 import {
   SESSION_AURA_EFFECTS,
   SESSION_AURA_EFFECT_NAMES,
@@ -29,20 +30,7 @@ import { SessionAvatar } from "./SessionAvatar";
 type ChatLook = ReturnType<typeof useThreadAppearance>;
 type ChatBackgroundEffect = "auto" | "none" | SessionAuraEffect;
 
-/** Colors that glow well on both themes (the web's swatches). */
-const PRESET_COLORS = [
-  "#35e07a",
-  "#2fe0d0",
-  "#3fb6ff",
-  "#6d7bff",
-  "#a970ff",
-  "#ff5fd2",
-  "#ff4d5e",
-  "#ff7a3d",
-  "#ffc53d",
-  "#b8f35a",
-  "#e4e6f0",
-];
+const PRESET_COLORS: readonly string[] = Object.values(TITLE_COLORS).map((pick) => pick.hex);
 
 const TONES = [
   { tone: "quiet", label: "Idle" },
@@ -195,11 +183,14 @@ export function ChatLookSheet(props: {
   const pictureUrl = ownPictureUrl ?? (picture.kind === "auto" ? autoPictureUrl : null);
   const showPicture = picture.kind !== "none";
   const autoColor =
-    (picture.kind === "auto" || picture.kind === "custom") && pictureColor
+    current.suggestedBackground?.color ??
+    ((picture.kind === "auto" || picture.kind === "custom") && pictureColor
       ? glowColor(pictureColor)
-      : hueAuraColor(props.base.hue);
+      : hueAuraColor(props.base.hue));
   const shownColor = color === "auto" ? autoColor : color;
-  const autoEffect = resolveSessionAuraEffect("auto", props.base.topic, props.seed)!;
+  const autoEffect =
+    current.suggestedBackground?.effect ??
+    resolveSessionAuraEffect("auto", props.base.topic, props.seed)!;
   const tileLook = { effectSetting: effect, color: shownColor, showEmblem: false };
   const backgroundDirty =
     effect !== current.background.effect || color !== current.background.color;
@@ -303,7 +294,7 @@ export function ChatLookSheet(props: {
                   seed={props.seed}
                   tone={previewTone}
                   look={{
-                    effectSetting: effect,
+                    effectSetting: effect === "auto" ? autoEffect : effect,
                     color: shownColor,
                     picture: pictureUrl,
                     showEmblem: showPicture,

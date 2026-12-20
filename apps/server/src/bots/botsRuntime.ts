@@ -59,6 +59,7 @@ export const BOT_CHAT_TOOLS: ReadonlySet<string> = new Set([
 export const MESSAGE_BOT_TOOL = "message_bot";
 
 export interface ThreadLinkAndLineageCheck {
+  readonly isLive: (threadId: string) => boolean;
   readonly isLinked: (threadId: string) => boolean;
   readonly lineageOf: (threadId: string) =>
     | {
@@ -69,14 +70,30 @@ export interface ThreadLinkAndLineageCheck {
     | undefined;
 }
 
-let threadLinkCheck: ThreadLinkAndLineageCheck | null = null;
+// Credential streams and unused grants must follow the same synchronous
+// privacy index as the tools. No database lookup or timer per request.
+const privacyListeners = new Set<() => void>();
+export function onChatPrivacyChange(listener: () => void) {
+  privacyListeners.add(listener);
+  return () => {
+    privacyListeners.delete(listener);
+  };
+}
+export function chatPrivacyChanged() {
+  for (const notify of privacyListeners) notify();
+}
 
+let threadLinkCheck: ThreadLinkAndLineageCheck | null = null;
 export function registerThreadLinkAndLineageCheck(check: ThreadLinkAndLineageCheck | null) {
   threadLinkCheck = check;
+  chatPrivacyChanged();
 }
 
 export function unregisterThreadLinkAndLineageCheck(check: ThreadLinkAndLineageCheck) {
-  if (threadLinkCheck === check) threadLinkCheck = null;
+  if (threadLinkCheck === check) {
+    threadLinkCheck = null;
+    chatPrivacyChanged();
+  }
 }
 
 /** Hides message_bot for linked chats and their local subagents during tool discovery. */
@@ -98,6 +115,40 @@ export function isChatLinkedForBot(threadId: string): boolean {
     current = lineage.parentThreadId;
   }
   return true;
+}
+
+/** Credentials stay out of a guest or linked session, including its
+ * descendants. Before both indexes are ready the host has no proof. */
+export function privateToolChat(threadId: string | null) {
+  return privateCommandChat(threadId);
+}
+
+/** A command only can use a separately verified remote subagent edge.
+ * All other credentials and tools still require strictly local ancestry. */
+export function privateCommandChat(
+  threadId: string | null,
+  peer?: { child: string; parent: string; environment: string },
+) {
+  const index = threadLinkCheck;
+  if (!threadId || !index) return false;
+  let current = threadId;
+  for (let depth = 0; depth < 64; depth++) {
+    if (!index.isLive(current) || index.isLinked(current)) return false;
+    const lineage = index.lineageOf(current);
+    // A paired server cannot attest to a remote parent's current privacy
+    // from a local snapshot. A missing local parent is not a new root.
+    if (lineage?.parentEnvironmentId !== undefined)
+      return (
+        !!peer &&
+        current === peer.child &&
+        lineage.parentThreadId === peer.parent &&
+        lineage.parentEnvironmentId === peer.environment &&
+        lineage.relationshipToParent === "subagent"
+      );
+    if (!lineage?.parentThreadId) return !peer;
+    current = lineage.parentThreadId;
+  }
+  return false;
 }
 
 /** Whether a tool is listed for this caller, as far as Bots decide. Undefined defers to the rest. */

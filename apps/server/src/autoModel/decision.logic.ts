@@ -1,24 +1,17 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-/**
- * What Auto asks an outside decision model about a new chat's first message.
- *
- * Measured 2026-11-13 on 133 of the owner's labelled first messages plus a dozen
- * phrasing checks, ten decision models that offer zero data retention, each asked
- * with both option orders. Alone, the best of them rank the messages about as well
- * as the model on this machine (which has learned the owner's habits) and far better
- * on phrasing it has never seen ("build a black hole simulation"). Averaged with the
- * local model they beat both. The first model below gave the best average and never
- * changed its answer with the option order; the second was the best alone.
- * A longer rubric made every model worse, so the question stays this short.
- */
+// Keep the choice, its credential and its destination together. Only this
+// specific backup may use the owner's direct Google AI Studio route.
 export const AUTO_MODEL_DECISION_URL = "https://openrouter.ai/api/alpha/decisions";
-/** Tried in order; a model that fails rests for a while and the next one answers. */
+export const GEMINI_DECISION_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
+export const GEMINI_DECISION_KEY = "GEMINI_API_KEY_ULTRA";
 export const AUTO_MODEL_DECISION_MODELS = [
   "perplexity/pplx-decider-v1.3:free",
-  "liquid/d1-ultra",
+  "gemini-decision-2",
 ] as const;
+type DecisionModel = (typeof AUTO_MODEL_DECISION_MODELS)[number];
+export const isGoogleDecision = (model: DecisionModel) => model === "gemini-decision-2";
 export const AUTO_MODEL_DECISION_TEXT_LIMIT = 2500;
 
 const INSTRUCTIONS =
@@ -34,27 +27,48 @@ const POWER =
   "Needs a top model: building an app, game, simulation or feature, several steps or files, debugging, a refactor, a review, " +
   "design or product decisions, performance work, research across sources, ML training, long autonomous work.";
 
-export function autoModelDecisionRequest(model: string, text: string, attachmentCount: number) {
-  return {
-    model,
-    state: `Attachments: ${attachmentCount}\nMessage:\n${text.slice(0, AUTO_MODEL_DECISION_TEXT_LIMIT)}`,
-    questions: {
-      need: {
-        type: "choice",
-        instructions: INSTRUCTIONS,
-        criteria: { quick: QUICK, power: POWER },
-      },
+export function autoModelDecisionRequest(
+  model: DecisionModel,
+  text: string,
+  attachmentCount: number,
+) {
+  const state = `Attachments: ${attachmentCount}\nMessage:\n${text.slice(0, AUTO_MODEL_DECISION_TEXT_LIMIT)}`;
+  const questions = {
+    need: {
+      type: "choice",
+      instructions: INSTRUCTIONS,
+      criteria: { quick: QUICK, power: POWER },
     },
-    // Zero data retention or no answer at all: without such an endpoint the request fails,
-    // and nothing here ever retries it with a weaker promise.
-    provider: { zdr: true, data_collection: "deny" },
   } as const;
+  return isGoogleDecision(model)
+    ? ({ model, input: state, questions } as const)
+    : ({ model, state, questions, provider: { zdr: true, data_collection: "deny" } } as const);
 }
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-/** The request as the body to post. */
-export const autoModelDecisionBody = (model: string, text: string, attachmentCount: number) =>
-  encodeJson(autoModelDecisionRequest(model, text, attachmentCount));
+/** Only construct headers at the fetch boundary. Credentials never go in the URL or body. */
+export function postAutoModelDecision(
+  fetch: typeof globalThis.fetch,
+  model: DecisionModel,
+  token: string,
+  text: string,
+  attachmentCount: number,
+  signal: AbortSignal,
+) {
+  const google = isGoogleDecision(model);
+  const headers = new Headers({ "content-type": "application/json" });
+  if (google) headers.set("x-goog-api-key", token);
+  else headers.set("authorization", `Bearer ${token}`);
+  return fetch(google ? GEMINI_DECISION_URL : AUTO_MODEL_DECISION_URL, {
+    method: "POST",
+    signal,
+    redirect: "error",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    headers,
+    body: encodeJson(autoModelDecisionRequest(model, text, attachmentCount)),
+  });
+}
 
 const Reply = Schema.Struct({
   answers: Schema.Struct({

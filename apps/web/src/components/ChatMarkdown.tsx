@@ -406,6 +406,43 @@ function reportMarkdownActionFailure(context: MarkdownActionFailureContext, caus
   console.error("[chat-markdown] action failed", context, cause);
 }
 
+/**
+ * Runs a file link's open or reveal action, then logs and toasts a failure. Outside the
+ * component because the React Compiler cannot compile a `try` holding conditional expressions.
+ */
+async function runMarkdownFileAction(
+  action: () => Promise<AtomCommandResult<unknown, unknown>>,
+  failure: { readonly operation: string; readonly target: string; readonly title: string },
+): Promise<void> {
+  try {
+    const result = await action();
+    if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
+      return;
+    }
+    reportMarkdownActionFailure(
+      { operation: failure.operation, target: failure.target },
+      result.cause,
+    );
+    const error = squashAtomCommandFailure(result);
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: failure.title,
+        description: error instanceof Error ? error.message : "An error occurred.",
+      }),
+    );
+  } catch (cause) {
+    reportMarkdownActionFailure({ operation: failure.operation, target: failure.target }, cause);
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: failure.title,
+        description: cause instanceof Error ? cause.message : "An error occurred.",
+      }),
+    );
+  }
+}
+
 function reportMarkdownCopyFailure(context: MarkdownActionFailureContext, cause: unknown): void {
   reportMarkdownActionFailure(context, cause);
   toastManager.add(
@@ -613,6 +650,44 @@ function readInitialWordWrapSetting(): boolean {
 
 type TableCopyFormat = "markdown" | "csv" | "html" | "chat" | "png";
 
+// Lazy chunks load through module-level functions: the React Compiler cannot compile a
+// component that contains `import()`.
+const loadTablePng = () => import("./chat/tablePng");
+const loadRemarkMath = () => import("remark-math");
+
+// The clipboard writes below live outside components because the React Compiler cannot
+// compile a `try` that holds a `throw` or a conditional expression.
+
+/** Copies `table` as `format`; resolves `false` when nothing was copied. */
+function copyTableToClipboard(table: HTMLTableElement, format: TableCopyFormat): Promise<boolean> {
+  if (format === "png") {
+    return writePngToClipboard(
+      () => loadTablePng().then(({ renderTablePng }) => renderTablePng(table)),
+      "table image",
+    );
+  }
+  const { text, html } =
+    format === "chat"
+      ? serializeTableElementForChat(table)
+      : {
+          text:
+            format === "csv"
+              ? serializeTableElementToCsv(table)
+              : serializeTableElementToMarkdown(table),
+          html:
+            format === "html" ? `<meta charset="utf-8">${serializeTableElementToHtml(table)}` : "",
+        };
+  return writeTextToClipboard(text, "table", html ? { "text/html": html } : undefined);
+}
+
+/** Copies a code block's text; rejects when the Clipboard API is unavailable. */
+async function writeCodeToClipboard(code: string): Promise<void> {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+    throw new Error("Clipboard API unavailable.");
+  }
+  await navigator.clipboard.writeText(code);
+}
+
 function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
   const tableRef = useRef<HTMLTableElement | null>(null);
   const [expanded, setExpanded] = useState(readInitialWordWrapSetting);
@@ -659,32 +734,7 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
     const table = tableRef.current;
     if (!table) return;
     try {
-      let didCopy: boolean;
-      if (format === "png") {
-        didCopy = await writePngToClipboard(
-          () => import("./chat/tablePng").then(({ renderTablePng }) => renderTablePng(table)),
-          "table image",
-        );
-      } else {
-        const { text, html } =
-          format === "chat"
-            ? serializeTableElementForChat(table)
-            : {
-                text:
-                  format === "csv"
-                    ? serializeTableElementToCsv(table)
-                    : serializeTableElementToMarkdown(table),
-                html:
-                  format === "html"
-                    ? `<meta charset="utf-8">${serializeTableElementToHtml(table)}`
-                    : "",
-              };
-        didCopy = await writeTextToClipboard(
-          text,
-          "table",
-          html ? { "text/html": html } : undefined,
-        );
-      }
+      const didCopy = await copyTableToClipboard(table, format);
       if (!didCopy) return;
       if (copiedTimerRef.current != null) {
         clearTimeout(copiedTimerRef.current);
@@ -965,12 +1015,10 @@ function MarkdownCodeBlock({
     !/[\p{Cc}\p{Cf}]/u.test(code.slice(0, -1));
 
   const handleCopy = useCallback(async () => {
+    // The fence's own closing newline is not part of the code.
+    const copiedCode = code.endsWith("\n") ? code.slice(0, -1) : code;
     try {
-      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-        throw new Error("Clipboard API unavailable.");
-      }
-      // The fence's own closing newline is not part of the code.
-      await navigator.clipboard.writeText(code.endsWith("\n") ? code.slice(0, -1) : code);
+      await writeCodeToClipboard(copiedCode);
       if (copiedTimerRef.current != null) {
         clearTimeout(copiedTimerRef.current);
       }
@@ -1249,9 +1297,9 @@ function UncachedShikiCodeBlock({
   const highlighted = useMemo(() => {
     try {
       if (incrementalHighlight) return incrementalHighlight(code);
-      return preserveLines
-        ? highlightCodeToHast(highlighter, code, language, themeName)
-        : highlighter.codeToHtml(code, { lang: language, theme: themeName });
+      // Statements, not a conditional expression: the React Compiler cannot compile one in a `try`.
+      if (preserveLines) return highlightCodeToHast(highlighter, code, language, themeName);
+      return highlighter.codeToHtml(code, { lang: language, theme: themeName });
     } catch (error) {
       // Log highlighting failures for debugging while falling back to plain text
       console.warn(
@@ -2067,38 +2115,11 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     if (!onOpen) {
       return;
     }
-    void (async () => {
-      try {
-        const result = await onOpen(targetPath);
-        if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
-          return;
-        }
-        reportMarkdownActionFailure(
-          { operation: "open-file-in-editor", target: targetPath },
-          result.cause,
-        );
-        const error = squashAtomCommandFailure(result);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Unable to open file",
-            description: error instanceof Error ? error.message : "An error occurred.",
-          }),
-        );
-      } catch (cause) {
-        reportMarkdownActionFailure(
-          { operation: "open-file-in-editor", target: targetPath },
-          cause,
-        );
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Unable to open file",
-            description: cause instanceof Error ? cause.message : "An error occurred.",
-          }),
-        );
-      }
-    })();
+    void runMarkdownFileAction(() => onOpen(targetPath), {
+      operation: "open-file-in-editor",
+      target: targetPath,
+      title: "Unable to open file",
+    });
   }, [onOpen, targetPath]);
 
   const handleOpenInFilePreview = useCallback(() => {
@@ -2117,76 +2138,22 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     if (!onOpenInBrowser) {
       return;
     }
-    void (async () => {
-      try {
-        const result = await onOpenInBrowser();
-        if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
-          return;
-        }
-        reportMarkdownActionFailure(
-          { operation: "open-file-in-browser", target: targetPath },
-          result.cause,
-        );
-        const error = squashAtomCommandFailure(result);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Unable to open file in browser",
-            description: error instanceof Error ? error.message : "An error occurred.",
-          }),
-        );
-      } catch (cause) {
-        reportMarkdownActionFailure(
-          { operation: "open-file-in-browser", target: targetPath },
-          cause,
-        );
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Unable to open file in browser",
-            description: cause instanceof Error ? cause.message : "An error occurred.",
-          }),
-        );
-      }
-    })();
+    void runMarkdownFileAction(onOpenInBrowser, {
+      operation: "open-file-in-browser",
+      target: targetPath,
+      title: "Unable to open file in browser",
+    });
   }, [onOpenInBrowser, targetPath]);
 
   const handleRevealInFileManager = useCallback(() => {
     if (!onReveal) {
       return;
     }
-    void (async () => {
-      try {
-        const result = await onReveal();
-        if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
-          return;
-        }
-        reportMarkdownActionFailure(
-          { operation: "reveal-file-in-file-manager", target: targetPath },
-          result.cause,
-        );
-        const error = squashAtomCommandFailure(result);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Unable to reveal file",
-            description: error instanceof Error ? error.message : "An error occurred.",
-          }),
-        );
-      } catch (cause) {
-        reportMarkdownActionFailure(
-          { operation: "reveal-file-in-file-manager", target: targetPath },
-          cause,
-        );
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Unable to reveal file",
-            description: cause instanceof Error ? cause.message : "An error occurred.",
-          }),
-        );
-      }
-    })();
+    void runMarkdownFileAction(onReveal, {
+      operation: "reveal-file-in-file-manager",
+      target: targetPath,
+      title: "Unable to reveal file",
+    });
   }, [onReveal, targetPath]);
 
   const handleCopy = useCallback(
@@ -2232,24 +2199,23 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     async (position: { x: number; y: number }) => {
       const api = readLocalApi();
       if (!api) return;
+      // Built before the `try`: the React Compiler cannot compile one holding conditionals.
+      const items = [
+        ...(onOpenMedia ? ([{ id: "preview-media", label: "Preview media" }] as const) : []),
+        ...(onOpen ? ([{ id: "open", label: openInEditorMenuLabel }] as const) : []),
+        ...(onOpenInBrowser
+          ? ([{ id: "open-in-browser", label: "Open in integrated browser" }] as const)
+          : []),
+        ...(onReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
+        { id: "copy-relative", label: "Copy relative path" },
+        { id: "copy-full", label: "Copy full path" },
+      ] as const;
 
       try {
-        const clicked = await api.contextMenu.show(
-          [
-            ...(onOpenMedia ? ([{ id: "preview-media", label: "Preview media" }] as const) : []),
-            ...(onOpen ? ([{ id: "open", label: openInEditorMenuLabel }] as const) : []),
-            ...(onOpenInBrowser
-              ? ([{ id: "open-in-browser", label: "Open in integrated browser" }] as const)
-              : []),
-            ...(onReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
-            { id: "copy-relative", label: "Copy relative path" },
-            { id: "copy-full", label: "Copy full path" },
-          ] as const,
-          position,
-        );
+        const clicked = await api.contextMenu.show(items, position);
 
         if (clicked === "preview-media") {
-          onOpenMedia?.();
+          if (onOpenMedia) onOpenMedia();
           return;
         }
         if (clicked === "open") {
@@ -3902,7 +3868,7 @@ function ChatMarkdown({
   useEffect(() => {
     if (!mayContainMath || mathPlugin) return;
     let active = true;
-    void import("remark-math")
+    void loadRemarkMath()
       .then((module) => {
         if (active) setMathPlugin(() => module.default);
       })

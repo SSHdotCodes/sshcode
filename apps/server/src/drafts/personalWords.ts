@@ -1,0 +1,81 @@
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import type { ComposerPersonalWords } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+
+/**
+ * Words the owner uses, so the composer's autocorrect never "fixes" them
+ * (agy, sshcode, worktree). Counted from messages the owner typed in the app
+ * (never agent-written prompts) plus recent agent replies, which carry the
+ * tools and names the owner types about. Code, links and paths are skipped.
+ */
+
+const MAX_MESSAGES = 6000;
+const MAX_AGENT_REPLIES = 3000;
+const AGENT_REPLY_CHARS = 6000;
+const MAX_WORDS = 20_000;
+const MIN_COUNT = 2;
+const CACHE_MS = 30 * 60_000;
+
+const FENCED_CODE = /```[\s\S]*?(?:```|$)/g;
+const INLINE_CODE = /`[^`\n]*`/g;
+const LINK_OR_PATH = /\b(?:https?:\/\/|www\.)\S+|(?:~|\.{0,2})\/\S+|\S+@\S+\.\S+/g;
+const WORD = /[A-Za-z][A-Za-z']*/g;
+
+export function countPersonalWords(texts: Iterable<string>): ComposerPersonalWords["words"] {
+  const counts = new Map<string, number>();
+  for (const text of texts) {
+    const prose = text
+      .replace(FENCED_CODE, " ")
+      .replace(INLINE_CODE, " ")
+      .replace(LINK_OR_PATH, " ");
+    for (const match of prose.matchAll(WORD)) {
+      const word = match[0].replace(/'+$/, "").toLowerCase();
+      if (word.length < 2) continue;
+      counts.set(word, (counts.get(word) ?? 0) + 1);
+    }
+  }
+  return [...counts]
+    .filter(([, count]) => count >= MIN_COUNT)
+    .toSorted((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+    .slice(0, MAX_WORDS)
+    .map(([word, count]) => ({ word, count }));
+}
+
+export const makePersonalWordsReader = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  let cached: { readonly at: number; readonly value: ComposerPersonalWords } | null = null;
+  const read = Effect.gen(function* () {
+    // Newest first by row id: rows are appended as messages arrive, and this
+    // walks the table backwards instead of sorting it.
+    const typed = yield* sql<{ readonly text: string | null }>`
+      SELECT json_extract(payload_json, '$.text') AS text
+      FROM orchestration_v2_projection_messages
+      WHERE role = 'user'
+        AND json_extract(payload_json, '$.createdBy') = 'user'
+        AND json_extract(payload_json, '$.creationSource') IN ('web', 'mobile')
+      ORDER BY rowid DESC
+      LIMIT ${MAX_MESSAGES}
+    `.pipe(NodeSqliteClient.readOnly);
+    const replies = yield* sql<{ readonly text: string | null }>`
+      SELECT substr(json_extract(payload_json, '$.text'), 1, ${AGENT_REPLY_CHARS}) AS text
+      FROM orchestration_v2_projection_messages
+      WHERE role = 'assistant'
+      ORDER BY rowid DESC
+      LIMIT ${MAX_AGENT_REPLIES}
+    `.pipe(NodeSqliteClient.readOnly);
+    const texts = (rows: ReadonlyArray<{ readonly text: string | null }>) =>
+      rows.flatMap((row) => (typeof row.text === "string" ? [row.text] : []));
+    return {
+      words: countPersonalWords([...texts(typed), ...texts(replies)]),
+    } satisfies ComposerPersonalWords;
+  });
+  return Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    if (cached && now - cached.at < CACHE_MS) return cached.value;
+    const value = yield* read;
+    cached = { at: now, value };
+    return value;
+  });
+});

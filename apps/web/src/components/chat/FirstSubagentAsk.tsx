@@ -51,7 +51,7 @@ export function FirstSubagentAsk(props: {
   };
 
   return (
-    <div className="mb-1 flex flex-wrap items-center gap-2" data-first-subagent-ask="true">
+    <div className="mb-1 flex flex-wrap items-center gap-2 px-1" data-first-subagent-ask="true">
       <span className="text-xs text-muted-foreground">Use subagents in this chat?</span>
       <Tooltip>
         <TooltipTrigger

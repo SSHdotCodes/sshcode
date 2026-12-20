@@ -105,13 +105,11 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     setState({ status: "opened" });
     const notes: Array<string> = [];
     if (link.kind === "new" && link.provider !== null) {
-      const providers =
+      const resolved = resolvePromptLinkModelSelection(
         environments.find((environment) => environment.environmentId === project.environmentId)
-          ?.serverConfig?.providers ?? [];
-      const resolved = resolvePromptLinkModelSelection(providers, {
-        provider: link.provider,
-        model: link.model,
-      });
+          ?.serverConfig?.providers ?? [],
+        { provider: link.provider, model: link.model },
+      );
       if (resolved !== null) {
         useComposerDraftStore.getState().setModelSelection(opened.draftId, resolved.selection, {
           explicit: true,

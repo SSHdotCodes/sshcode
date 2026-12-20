@@ -1,9 +1,13 @@
 import * as ApiKeyStore from "./ApiKeyStore.ts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- mkfifo has no Node API; the test makes one.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts";
+import { ApiKeyError, ApiKeyManageInput, ThreadId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { apiKeyProvider } from "./ApiKeyProvider.ts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -11,6 +15,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
@@ -18,10 +23,16 @@ import * as ServerConfig from "../config.ts";
 import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ApiKeyVault from "./ApiKeyVault.ts";
+import {
+  registerThreadLinkAndLineageCheck,
+  unregisterThreadLinkAndLineageCheck,
+} from "../bots/botsRuntime.ts";
 
 const thread = ThreadId.make("chat-one");
 const other = ThreadId.make("chat-two");
 const fake = "obviously-fake-api-key-for-tests";
+const decodeSave = Schema.decodeUnknownSync(ApiKeyManageInput);
+const encodeSave = Schema.encodeSync(ApiKeyManageInput);
 const withStore = <A, E, R>(
   body: (
     store: ApiKeyStore.ApiKeyStore["Service"],
@@ -29,6 +40,7 @@ const withStore = <A, E, R>(
     removed: Queue.Queue<string>,
   ) => Effect.Effect<A, E, R>,
   beforeGet: () => Effect.Effect<void> = () => Effect.void,
+  afterSet: () => Effect.Effect<void, ApiKeyError> = () => Effect.void,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -40,6 +52,7 @@ const withStore = <A, E, R>(
         return ApiKeyVault.ApiKeyVault.of({
           ...inner,
           get: (id) => beforeGet().pipe(Effect.andThen(inner.get(id))),
+          set: (id, value) => inner.set(id, value).pipe(Effect.andThen(Effect.suspend(afterSet))),
           remove: (id) => inner.remove(id).pipe(Effect.tap(() => Queue.offer(removed, id))),
         });
       }),
@@ -70,6 +83,117 @@ const save = (
     expiresAt,
     value: Redacted.make(fake),
   });
+
+it.effect(
+  "saves from owner Settings, rotates only the selected entry and rejects stale updates",
+  () =>
+    withStore((store, dir) =>
+      Effect.gen(function* () {
+        const enter = (replaceId: string | null, value: string) =>
+          store.manage(
+            decodeSave(
+              encodeSave({
+                action: "save",
+                name: "FAKE_API_KEY",
+                secret: Redacted.make(value),
+                replaceId,
+              }),
+            ),
+          );
+        const chat = yield* save(store, "chat");
+        const created = yield* enter(null, fake);
+        const initial = created.find((item) => item.scope === "all")!;
+        assert.equal(initial.threadId, null);
+        assert.equal(initial.expiresAt, null);
+        assert.notInclude(JSON.stringify(created), fake);
+        assert.equal((yield* enter(chat.id, "wrong").pipe(Effect.flip)).reason, "unavailable");
+        assert.equal((yield* enter(null, "collision").pipe(Effect.flip)).reason, "unavailable");
+        yield* store.updateExpiry({ id: initial.id, expiresAt: 10000 });
+        const next = yield* enter(initial.id, "another-test-value");
+        const after = next.find((item) => item.scope === "all")!;
+        assert.notEqual(initial.id, after.id);
+        assert.equal(after.expiresAt, 10000);
+        assert.equal((yield* enter(initial.id, "old").pipe(Effect.flip)).reason, "unavailable");
+        assert.isTrue(
+          Redacted.value((yield* store.shared(initial.name))!) === "another-test-value",
+        );
+        assert.equal((yield* store.list(thread)).length, 2);
+        const fs = yield* FileSystem.FileSystem;
+        const index = yield* fs.readFileString(dir + "/sshcode-api-keys.json");
+        for (const value of [fake, "another-test-value"]) assert.notInclude(index, value);
+      }),
+    ),
+);
+it.effect("rechecks private chat access before and after a ticket unlocks the vault", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* save(store, "all");
+      const first = yield* store.prepare("FAKE_API_KEY", thread);
+      assert.equal(
+        (yield* store.redeem(first, () => false).pipe(Effect.flip)).reason,
+        "invalid_ticket",
+      );
+      const next = yield* store.prepare("FAKE_API_KEY", thread);
+      let n = 0;
+      assert.equal(
+        (yield* store.redeem(next, () => ++n === 1).pipe(Effect.flip)).reason,
+        "invalid_ticket",
+      );
+      assert.equal(n, 2);
+    }),
+  ),
+);
+it.effect(
+  "never exchanges for raw keys, and invalidates a grant if the key rotates or sharing changes",
+  () =>
+    withStore((store) =>
+      Effect.gen(function* () {
+        let shared = false;
+        const links = { isLive: () => true, isLinked: () => shared, lineageOf: () => undefined };
+        registerThreadLinkAndLineageCheck(links);
+        try {
+          yield* save(store, "all");
+          const unknown = yield* store.prepare("FAKE_API_KEY", thread);
+          assert.equal(
+            (yield* store.exchange(unknown).pipe(Effect.flip)).reason,
+            "invalid_connection",
+          );
+          const name = "OPENROUTER_API_KEY";
+          const write = (value: string) =>
+            store.save({
+              name,
+              label: "Fake",
+              scope: "all",
+              threadId: null,
+              expiresAt: null,
+              value: Redacted.make(value),
+            });
+          yield* write(fake);
+          const lease = yield* store.exchange(yield* store.prepare(name, thread));
+          assert.notInclude(JSON.stringify(lease), fake);
+          assert.deepEqual(Object.keys(lease).sort(), ["base", "name", "token"]);
+          assert.match(lease.base, /^http:\/\/127\.0\.0\.1:\d+$/);
+          yield* write("fake replacement");
+          const status = ({ base, token }: typeof lease) =>
+            Effect.promise(async () => {
+              // @effect-diagnostics-next-line globalFetchInEffect:off -- Disposable local listener, no upstream request allowed.
+              const response = await fetch(base + "/models", {
+                headers: { authorization: "Bearer " + token },
+              });
+              return response.status;
+            });
+          assert.equal(yield* status(lease), 403);
+          const closing = yield* store.exchange(yield* store.prepare(name, thread));
+          const waiting = yield* store.prepare(name, thread);
+          shared = true;
+          assert.equal(yield* status(closing), 403);
+          assert.equal((yield* store.exchange(waiting).pipe(Effect.flip)).reason, "invalid_ticket");
+        } finally {
+          unregisterThreadLinkAndLineageCheck(links);
+        }
+      }),
+    ),
+);
 
 it.effect("enforces scope and gives metadata only; chat keys override shared keys", () =>
   withStore((store, directory) =>
@@ -283,4 +407,556 @@ it.effect(
         }
       }),
     ),
+);
+
+it.effect(
+  "keys copied from the Mac reach every chat but not Settings, only from owner-only files, until they expire",
+  () =>
+    withStore((store, directory) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const copiedValue = "obviously-fake-copied-key";
+        const copied = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+          id,
+          name,
+          label: "Copied fake service",
+          scope: "all",
+          threadId: null,
+          createdAt: 1,
+          expiresAt: 2_000,
+          ...extra,
+        });
+        const valueFile = (item: { readonly id: string; readonly expiresAt: number | null }) =>
+          `${directory}/secrets/${ApiKeyStore.copiedApiKeySecretName(item)}.bin`;
+        const listFile = `${directory}/secrets/${ApiKeyStore.COPIED_API_KEYS_SECRET}.bin`;
+        const keys = [
+          copied("mac-one", "COPIED_KEY"),
+          copied("mac-two", "FAKE_API_KEY"),
+          // Only all-session keys are copied; anything else in the list is ignored.
+          copied("mac-chat", "CHAT_ONLY_KEY", { scope: "chat", threadId: thread }),
+        ];
+        const list = JSON.stringify(keys);
+        yield* fs.writeFileString(listFile, list, { mode: 0o600 });
+        for (const item of keys)
+          yield* fs.writeFileString(valueFile(item), copiedValue, { mode: 0o600 });
+        const names = (items: ReadonlyArray<{ readonly name: string }>) =>
+          items.map((item) => item.name);
+        const redeem = (name: string, threadId: typeof thread) =>
+          store.prepare(name, threadId).pipe(Effect.flatMap(store.redeem));
+
+        // Every chat sees them, like a key saved for all sessions; Settings lists only this
+        // server's own keys, since the Mac's Settings own the copies.
+        assert.deepEqual(names(yield* store.list(thread)), ["COPIED_KEY", "FAKE_API_KEY"]);
+        assert.deepEqual(names(yield* store.list(other)), ["COPIED_KEY", "FAKE_API_KEY"]);
+        assert.lengthOf(yield* store.list(), 0);
+        assert.equal(
+          Redacted.value((yield* redeem("COPIED_KEY", other)).value),
+          "obviously-fake-copied-key",
+        );
+        assert.equal(
+          (yield* redeem("CHAT_ONLY_KEY", thread).pipe(Effect.flip)).reason,
+          "unavailable",
+        );
+        const shared = yield* store.shared("COPIED_KEY");
+        assert.equal(shared === undefined ? undefined : Redacted.value(shared), copiedValue);
+        // A key saved here wins over the Mac's copy of the same name, and hides it in the list.
+        yield* save(store, "all");
+        assert.equal(Redacted.value((yield* redeem("FAKE_API_KEY", other)).value), fake);
+        assert.deepEqual(names(yield* store.list(other)), ["FAKE_API_KEY", "COPIED_KEY"]);
+
+        // Copies are the Mac's to change: nothing here edits or deletes them.
+        assert.equal(
+          (yield* store.updateExpiry({ id: "mac-one", expiresAt: null }).pipe(Effect.flip)).reason,
+          "unavailable",
+        );
+        yield* store.remove("mac-one");
+        assert.isTrue(yield* fs.exists(valueFile(keys[0]!)));
+
+        // A value file others can read is refused, not used.
+        yield* fs.chmod(valueFile(keys[0]!), 0o644);
+        assert.equal((yield* redeem("COPIED_KEY", thread).pipe(Effect.flip)).reason, "storage");
+        yield* fs.chmod(valueFile(keys[0]!), 0o600);
+
+        // A newer copy extended the first key's expiry: its value sits under a new name, so the
+        // sweep of the expired one (from the list it read before) never deletes it.
+        const extended = { ...keys[0]!, expiresAt: 9_000 };
+        yield* fs.writeFileString(valueFile(extended), copiedValue, { mode: 0o600 });
+
+        // Past its expiry a copy is gone for every chat, even with the Mac away, and the
+        // sweep takes its value off the disk; the list itself stays the copy's.
+        yield* TestClock.adjust(2_000);
+        assert.deepEqual(names(yield* store.list(thread)), ["FAKE_API_KEY"]);
+        assert.equal((yield* redeem("COPIED_KEY", thread).pipe(Effect.flip)).reason, "unavailable");
+        assert.isUndefined(yield* store.shared("COPIED_KEY"));
+        yield* store.sweep;
+        assert.isFalse(yield* fs.exists(valueFile(keys[0]!)));
+        assert.isFalse(yield* fs.exists(valueFile(keys[1]!)));
+        assert.equal(yield* fs.readFileString(listFile), list);
+        yield* fs.writeFileString(listFile, JSON.stringify([extended]), { mode: 0o600 });
+        assert.equal(Redacted.value((yield* redeem("COPIED_KEY", thread)).value), copiedValue);
+
+        // An unreadable or unsafe list never hides this server's own keys, and never blocks:
+        // not a parse error, not a list others can read, not a FIFO.
+        const ownOnly = Effect.map(store.list(thread), names);
+        yield* fs.writeFileString(listFile, "{", { mode: 0o600 });
+        assert.deepEqual(yield* ownOnly, ["FAKE_API_KEY"]);
+        yield* fs.writeFileString(listFile, JSON.stringify([extended]));
+        yield* fs.chmod(listFile, 0o644);
+        assert.deepEqual(yield* ownOnly, ["FAKE_API_KEY"]);
+        yield* fs.remove(listFile);
+        NodeChildProcess.execFileSync("mkfifo", [listFile]);
+        assert.deepEqual(yield* ownOnly, ["FAKE_API_KEY"]);
+      }),
+    ),
+);
+
+it.effect(
+  "includeShared=false hides and refuses all-session and Mac-copied keys while keeping chat keys",
+  () =>
+    withStore((store, directory) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        yield* save(store, "chat");
+        yield* store.save({
+          name: "SHARED_ALL_KEY",
+          label: "All",
+          scope: "all",
+          threadId: thread,
+          expiresAt: null,
+          value: Redacted.make("fake-all-key"),
+        });
+        const copiedItem = {
+          id: "mac-copied-hidden",
+          name: "MAC_COPIED_KEY",
+          label: "Copied",
+          scope: "all" as const,
+          threadId: null,
+          createdAt: 1,
+          expiresAt: null,
+        };
+        yield* fs.writeFileString(
+          `${directory}/secrets/${ApiKeyStore.COPIED_API_KEYS_SECRET}.bin`,
+          JSON.stringify([copiedItem]),
+          { mode: 0o600 },
+        );
+        yield* fs.writeFileString(
+          `${directory}/secrets/${ApiKeyStore.copiedApiKeySecretName(copiedItem)}.bin`,
+          "fake-mac-copied",
+          { mode: 0o600 },
+        );
+
+        assert.deepEqual(
+          (yield* store.list(thread, { includeShared: false })).map((item) => item.name),
+          ["FAKE_API_KEY"],
+        );
+        const chatTicket = yield* store.prepare("FAKE_API_KEY", thread, { includeShared: false });
+        assert.equal(Redacted.value((yield* store.redeem(chatTicket)).value), fake);
+        assert.equal(
+          (yield* store
+            .prepare("SHARED_ALL_KEY", thread, { includeShared: false })
+            .pipe(Effect.flip)).reason,
+          "unavailable",
+        );
+        assert.equal(
+          (yield* store
+            .prepare("MAC_COPIED_KEY", thread, { includeShared: false })
+            .pipe(Effect.flip)).reason,
+          "unavailable",
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "enforces requestId/label bounds, prevents retry scope widening, and stores metadata 0600",
+  () =>
+    withStore((store, directory) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        assert.equal(
+          (yield* store
+            .save({
+              requestId: "../bad-id",
+              name: "FAKE_API_KEY",
+              label: "Bad id",
+              scope: "chat",
+              threadId: thread,
+              expiresAt: null,
+              value: Redacted.make(fake),
+            })
+            .pipe(Effect.flip)).reason,
+          "invalid_key",
+        );
+        assert.equal(
+          (yield* store
+            .save({
+              name: "FAKE_API_KEY",
+              label: "   ",
+              scope: "chat",
+              threadId: thread,
+              expiresAt: null,
+              value: Redacted.make(fake),
+            })
+            .pipe(Effect.flip)).reason,
+          "invalid_key",
+        );
+        assert.equal(
+          (yield* store
+            .save({
+              name: "FAKE_API_KEY",
+              label: "x".repeat(513),
+              scope: "chat",
+              threadId: thread,
+              expiresAt: null,
+              value: Redacted.make(fake),
+            })
+            .pipe(Effect.flip)).reason,
+          "invalid_key",
+        );
+        const saved = yield* store.save({
+          requestId: "req-chat-only",
+          name: "FAKE_API_KEY",
+          label: "Chat only",
+          scope: "chat",
+          threadId: thread,
+          expiresAt: null,
+          value: Redacted.make(fake),
+        });
+        assert.equal(
+          (yield* store
+            .save({
+              requestId: "req-chat-only",
+              name: "FAKE_API_KEY",
+              label: "Chat only",
+              scope: "all",
+              threadId: null,
+              expiresAt: null,
+              value: Redacted.make(fake),
+            })
+            .pipe(Effect.flip)).reason,
+          "unavailable",
+        );
+        assert.equal(
+          (yield* store
+            .save({
+              requestId: "req-chat-only",
+              name: "FAKE_API_KEY",
+              label: "Chat only",
+              scope: "chat",
+              threadId: other,
+              expiresAt: null,
+              value: Redacted.make(fake),
+            })
+            .pipe(Effect.flip)).reason,
+          "unavailable",
+        );
+        assert.equal(
+          (yield* store
+            .manage({
+              action: "connect",
+              id: saved.id,
+              connection: {
+                device: "Mac",
+                kind: "api",
+                tool: "api",
+                variable: "API_KEY",
+                target: "https://proxy.example.invalid/v1",
+                providerProxy: true,
+                delivery: "env",
+              },
+            })
+            .pipe(Effect.flip)).reason,
+          "invalid_connection",
+        );
+        const info = yield* fs.stat(`${directory}/sshcode-api-keys.json`);
+        assert.equal(info.mode & 0o777, 0o600);
+        assert.isFalse(
+          (yield* fs.readFileString(`${directory}/sshcode-api-keys.json`)).includes(fake),
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "a key's card provider must fit its name, survives a Settings replacement and syncs",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-key-provider-" });
+      const store = yield* Effect.provide(
+        ApiKeyStore.ApiKeyStore,
+        ApiKeyStore.layerForDevice("Mac").pipe(
+          Layer.provide(Layer.fresh(ApiKeyVault.layerMemory)),
+          Layer.provide(ServerConfig.layerTest(dir, dir)),
+        ),
+      );
+      const name = "ASIDE_OPENROUTER_API_KEY";
+      const card = {
+        name,
+        label: "Aside key",
+        scope: "all" as const,
+        threadId: null,
+        expiresAt: null,
+        value: Redacted.make(fake),
+      };
+      const wrong = yield* store.save({ ...card, provider: "ANTHROPIC_API_KEY" }).pipe(Effect.flip);
+      assert.equal(wrong.reason, "invalid_key");
+      const first = yield* store.save({ ...card, provider: "OPENROUTER_API_KEY" });
+      const replaced = yield* store.manage(
+        decodeSave(
+          encodeSave({
+            action: "save",
+            name,
+            secret: Redacted.make("another-test-value"),
+            replaceId: first.id,
+          }),
+        ),
+      );
+      const rotated = replaced.find((row) => row.name === name)!;
+      assert.notEqual(rotated.id, first.id);
+      assert.equal(rotated.provider, "OPENROUTER_API_KEY");
+      assert.equal(apiKeyProvider(rotated, "Mac"), "https://openrouter.ai");
+      const synced = () =>
+        store.peer!.index.pipe(Effect.map((rows) => rows.find((row) => row.name === name)));
+      assert.equal((yield* synced())?.provider, "OPENROUTER_API_KEY");
+      yield* store.remove(rotated.id);
+      assert.isUndefined((yield* synced())?.provider);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+it.effect(
+  "sanitizes legacy copied entries against injected proxies, ignores them on Mac, and validates values",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const runWithDevice = (device?: "Mac" | "Remote") =>
+        Effect.gen(function* () {
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-legacy-guard-" });
+          const store = yield* Effect.provide(
+            ApiKeyStore.ApiKeyStore,
+            ApiKeyStore.layerForDevice(device).pipe(
+              Layer.provide(Layer.fresh(ApiKeyVault.layerMemory)),
+              Layer.provide(ServerConfig.layerTest(dir, dir)),
+            ),
+          );
+          assert.equal(store.browserImports !== undefined, device === "Mac");
+          assert.equal(store.browserPeer !== undefined, device === "Remote");
+          const secretsDir = `${dir}/userdata/secrets`;
+          yield* fs.makeDirectory(secretsDir, { recursive: true, mode: 0o700 });
+          const injected = {
+            id: "legacy-openrouter",
+            name: "OPENROUTER_API_KEY",
+            label: "Legacy OpenRouter",
+            scope: "all",
+            threadId: null,
+            createdAt: 1,
+            expiresAt: null,
+            connections: [
+              {
+                device: "Remote",
+                kind: "api",
+                tool: "api",
+                variable: "API_KEY",
+                target: "https://unapproved.example.invalid/v1",
+                providerProxy: true,
+                delivery: "env",
+              },
+            ],
+          };
+          const badThread = {
+            id: "legacy-bad-thread",
+            name: "BAD_THREAD_KEY",
+            label: "Bad",
+            scope: "all",
+            threadId: thread,
+            createdAt: 1,
+            expiresAt: null,
+          };
+          const badId = {
+            id: "../escape",
+            name: "BAD_ID_KEY",
+            label: "Bad",
+            scope: "all",
+            threadId: null,
+            createdAt: 1,
+            expiresAt: null,
+          };
+          yield* fs.writeFileString(
+            `${secretsDir}/${ApiKeyStore.COPIED_API_KEYS_SECRET}.bin`,
+            JSON.stringify([injected, badThread, badId]),
+            { mode: 0o600 },
+          );
+          yield* fs.writeFileString(
+            `${secretsDir}/${ApiKeyStore.copiedApiKeySecretName(injected)}.bin`,
+            "synthetic-legacy-value",
+            { mode: 0o600 },
+          );
+          return { store, secretsDir, injected };
+        });
+      const remote = yield* runWithDevice("Remote");
+      const listed = yield* remote.store.list(thread);
+      assert.deepEqual(
+        listed.map((row) => row.name),
+        ["OPENROUTER_API_KEY"],
+      );
+      assert.isUndefined(listed[0]!.connections);
+      assert.equal(apiKeyProvider(listed[0]!, "Remote"), "https://openrouter.ai");
+      // A legacy value containing NUL bytes is rejected as storage corruption.
+      yield* fs.writeFileString(
+        `${remote.secretsDir}/${ApiKeyStore.copiedApiKeySecretName(remote.injected)}.bin`,
+        "bad\0value",
+        { mode: 0o600 },
+      );
+      assert.equal(
+        (yield* remote.store.shared("OPENROUTER_API_KEY").pipe(Effect.flip)).reason,
+        "storage",
+      );
+      // Mac never reads Remote's legacy copied key files.
+      const mac = yield* runWithDevice("Mac");
+      assert.lengthOf(yield* mac.store.list(thread), 0);
+      assert.isUndefined(yield* mac.store.shared("OPENROUTER_API_KEY"));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+
+it.effect("shared() refuses a key that expires while unlocking the vault", () =>
+  Effect.gen(function* () {
+    const unlocking = yield* Deferred.make<void>();
+    const unlocked = yield* Deferred.make<void>();
+    let waitForUnlock = false;
+    yield* withStore(
+      (store) =>
+        Effect.gen(function* () {
+          yield* save(store, "all", 1_000);
+          waitForUnlock = true;
+          const reading = yield* store.shared("FAKE_API_KEY").pipe(Effect.forkChild);
+          yield* Deferred.await(unlocking);
+          yield* TestClock.adjust(1_000);
+          yield* Deferred.succeed(unlocked, undefined);
+          assert.isUndefined(yield* Fiber.join(reading));
+          assert.lengthOf(yield* store.list(), 0);
+        }),
+      () =>
+        waitForUnlock
+          ? Deferred.succeed(unlocking, undefined).pipe(Effect.andThen(Deferred.await(unlocked)))
+          : Effect.void,
+    );
+  }),
+);
+
+it.effect("layerLive never enables key replication on Raspberry Pi, QA, dev, or cloned state", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const check = (input: {
+      readonly platform: NodeJS.Platform;
+      readonly env: Record<string, string | undefined>;
+      readonly argv?: readonly string[];
+      readonly devUrl?: URL;
+      readonly stateDir?: string;
+    }) =>
+      Effect.gen(function* () {
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-live-gate-" });
+        const stateDir = input.stateDir ?? `${dir}/data/userdata`;
+        const baseConfig = yield* Effect.provide(
+          ServerConfig.ServerConfig,
+          ServerConfig.layerTest(dir, dir),
+        );
+        const config = { ...baseConfig, stateDir, devUrl: input.devUrl };
+        return yield* Effect.provide(
+          ApiKeyStore.ApiKeyStore,
+          ApiKeyStore.layerLive.pipe(
+            Layer.provide(Layer.succeed(ServerConfig.ServerConfig, config)),
+            Layer.provide(Layer.succeed(HostProcess.Platform, input.platform)),
+            Layer.provide(Layer.succeed(HostProcess.Environment, input.env)),
+            Layer.provide(
+              Layer.succeed(HostProcess.Arguments, input.argv ?? ["node", "/opt/sshcode/bin.mjs"]),
+            ),
+          ),
+        );
+      });
+    // Generic Linux host (e.g. Raspberry Pi): no T3CODE_REMOTE_MACHINE -> no peer/mirror.
+    const piLike = yield* check({
+      platform: "linux",
+      env: { HOME: "/home/pi" },
+    });
+    assert.isUndefined(piLike.peer);
+    assert.isUndefined(piLike.mirror);
+    assert.isUndefined(piLike.browserPeer);
+    assert.isUndefined(piLike.browserImports);
+    // Non-"1" flag, relative root, QA sandbox, dev URL, and non-bin.mjs all stay unenrolled.
+    for (const bad of [
+      {
+        platform: "linux" as const,
+        env: { T3CODE_REMOTE_MACHINE: "0", SSHCODE_REMOTE_ROOT: "/opt/remote" },
+        stateDir: "/opt/remote/data/userdata",
+      },
+      {
+        platform: "linux" as const,
+        env: { T3CODE_REMOTE_MACHINE: "1", SSHCODE_REMOTE_ROOT: "relative/remote" },
+        stateDir: "relative/remote/data/userdata",
+      },
+      {
+        platform: "linux" as const,
+        env: {
+          T3CODE_REMOTE_MACHINE: "1",
+          SSHCODE_REMOTE_ROOT: "/opt/remote",
+          T3CODE_QA_SANDBOX: "1",
+        },
+        stateDir: "/opt/remote/data/userdata",
+      },
+      {
+        platform: "darwin" as const,
+        env: { HOME: "/Users/owner" },
+        stateDir: "/Users/owner/.t3/userdata",
+        devUrl: new URL("http://127.0.0.1:5173"),
+      },
+      {
+        platform: "darwin" as const,
+        env: { HOME: "/Users/owner" },
+        stateDir: "/Users/owner/cloned-userdata",
+      },
+    ]) {
+      const store = yield* check(bad);
+      assert.isUndefined(store.peer);
+      assert.isUndefined(store.mirror);
+      assert.isUndefined(store.browserPeer);
+      assert.isUndefined(store.browserImports);
+    }
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+
+it.effect(
+  "rolls back both Modal writes on a late second vault failure and keeps the previous selection",
+  () => {
+    let writes = 0;
+    const paste = decodeSave({
+      action: "modal-default",
+      previous: null,
+      selection: {
+        kind: "paste",
+        tokenId: "example-test-id",
+        tokenSecret: "example-test-secret",
+        expiresAt: null,
+      },
+    });
+    return withStore(
+      (store, directory, removed) =>
+        Effect.gen(function* () {
+          if (paste.action !== "modal-default") return assert.fail();
+          assert.isFalse(JSON.stringify(paste).includes("example-test-"));
+          const saved = yield* store.manage(paste);
+          const previous = saved[0]!.projectKey!.pairId!;
+          const failed = yield* store.manage({ ...paste, previous }).pipe(Effect.flip);
+          assert.equal(failed.reason, "storage");
+          assert.equal(yield* Queue.size(removed), 2);
+          const retired = yield* Queue.takeAll(removed);
+          assert.isFalse(saved.some((item) => retired.includes(item.id)));
+          assert.deepStrictEqual(yield* store.list(), saved);
+          const fs = yield* FileSystem.FileSystem;
+          const data = yield* fs.readFileString(directory + "/sshcode-api-keys.json");
+          assert.isFalse(data.includes("example-test-"));
+          assert.isFalse(data.includes('"staged"'));
+        }),
+      () => Effect.void,
+      () => (++writes === 4 ? Effect.fail(new ApiKeyError({ reason: "storage" })) : Effect.void),
+    );
+  },
 );

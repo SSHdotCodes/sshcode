@@ -11,6 +11,7 @@ import * as Electron from "electron";
 import { type DesktopSnapShotEvent, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 
 import * as DesktopIpc from "../ipc/DesktopIpc.ts";
+import { isDesktopApplicationSchemeUrl, isTrustedDesktopOriginUrl } from "../ipc/trustedOrigin.ts";
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
@@ -224,11 +225,10 @@ export function isSameOriginRendererNavigation(input: {
   readonly applicationUrl: string;
   readonly navigationUrl: string;
 }): boolean {
-  try {
-    return new URL(input.applicationUrl).origin === new URL(input.navigationUrl).origin;
-  } catch {
-    return false;
-  }
+  return isTrustedDesktopOriginUrl({
+    expectedOriginUrl: input.applicationUrl,
+    candidateUrl: input.navigationUrl,
+  });
 }
 
 export function isRetryableDevelopmentRendererLoadFailure(input: {
@@ -429,7 +429,12 @@ export const make = Effect.gen(function* () {
         backgroundThrottling: false,
         contextIsolation: true,
         nodeIntegration: false,
+        nodeIntegrationInSubFrames: false,
+        nodeIntegrationInWorker: false,
         sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        navigateOnDragDrop: false,
         webviewTag: true,
         // A preview guest's fullscreen request is mirrored onto this embedder,
         // which would otherwise put the whole window into OS fullscreen. With
@@ -438,7 +443,7 @@ export const make = Effect.gen(function* () {
       },
     });
 
-    yield* ipc.registerWindow(window);
+    yield* ipc.registerWindow(window, { allowedOriginUrl: applicationUrl });
     yield* rendererHistory.register(window.webContents, { surface: "main" });
     if (environment.platform === "darwin") {
       window.setAutoHideCursor(false);
@@ -533,8 +538,13 @@ export const make = Effect.gen(function* () {
     yield* previewManager.setMainWindow(window);
     window.webContents.on("will-attach-webview", (event, webPreferences, params) => {
       if (
+        !isSameOriginRendererNavigation({
+          applicationUrl,
+          navigationUrl: window.webContents.getURL(),
+        }) ||
         typeof params.partition !== "string" ||
-        !previewManager.isBrowserPartition(params.partition)
+        !previewManager.isBrowserPartition(params.partition) ||
+        isDesktopApplicationSchemeUrl(params.src)
       ) {
         event.preventDefault();
         return;
@@ -544,17 +554,21 @@ export const make = Effect.gen(function* () {
       webPreferences.sandbox = true;
       webPreferences.nodeIntegration = false;
       webPreferences.nodeIntegrationInSubFrames = false;
+      webPreferences.nodeIntegrationInWorker = false;
       webPreferences.contextIsolation = false;
+      webPreferences.webSecurity = true;
+      webPreferences.allowRunningInsecureContent = false;
+      webPreferences.webviewTag = false;
+      webPreferences.navigateOnDragDrop = false;
+      webPreferences.experimentalFeatures = false;
+      delete webPreferences.enableBlinkFeatures;
       webPreferences.disableHtmlFullscreenWindowResize = true;
       // Default mode keys zoom by host across the partition and resets it to app zoom on every
       // cross-document commit; isolated keeps each tab's zoom on its own frame across navigations.
       webPreferences.zoomMode = "isolated";
-      if (previewPasskeys.bridgeEnabled) {
-        webPreferences.additionalArguments = [
-          ...(webPreferences.additionalArguments ?? []),
-          PASSKEY_BRIDGE_ARGUMENT,
-        ];
-      }
+      webPreferences.additionalArguments = previewPasskeys.bridgeEnabled
+        ? [PASSKEY_BRIDGE_ARGUMENT]
+        : [];
     });
 
     const contextMenuContents = new WeakSet<Electron.WebContents>();
@@ -659,6 +673,21 @@ export const make = Effect.gen(function* () {
       if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
         void runPromise(electronShell.openExternal(url));
       }
+    });
+    window.webContents.on("will-redirect", (event) => {
+      if (!event.isMainFrame) {
+        return;
+      }
+      if (
+        isSameOriginRendererNavigation({
+          applicationUrl,
+          navigationUrl: event.url,
+        })
+      ) {
+        return;
+      }
+
+      event.preventDefault();
     });
 
     // Electron's windowMenu close role owns CmdOrCtrl+W. Holding the
@@ -952,9 +981,19 @@ export const make = Effect.gen(function* () {
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
+        nodeIntegrationInSubFrames: false,
+        nodeIntegrationInWorker: false,
         sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        navigateOnDragDrop: false,
+        webviewTag: false,
       },
     });
+    splash.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    splash.webContents.on("will-navigate", (event) => event.preventDefault());
+    splash.webContents.on("will-redirect", (event) => event.preventDefault());
+    splash.webContents.on("will-attach-webview", (event) => event.preventDefault());
     yield* rendererHistory.register(splash.webContents, { surface: "splash" });
     yield* Ref.set(splashWindowRef, Option.some(splash));
     splash.once("closed", () => {

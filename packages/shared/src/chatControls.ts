@@ -5,6 +5,9 @@
  * the server still stores old overrides, but nothing reads them for placement.
  */
 
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+
 export const SUBAGENT_ORCHESTRATION_TOOLS = [
   "delegate_task",
   "council",
@@ -42,7 +45,7 @@ export interface LongRunningFacts {
   readonly nowMs: number;
 }
 
-function formatElapsedLabel(elapsedMs: number): string {
+export function formatElapsedLabel(elapsedMs: number): string {
   const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
@@ -50,11 +53,132 @@ function formatElapsedLabel(elapsedMs: number): string {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-/**
- * A working turn reads as quiet once nothing has happened in it for this long. Longer than a
- * single tool call may run, so a slow command does not trip it.
- */
+/** The sidebar dims a silent turn before Overview offers to intervene. */
 export const QUIET_TURN_AFTER_MS = 15 * 60_000;
+export const NO_PROGRESS_AFTER_MS = 30 * 60_000;
+
+export function hasBackgroundWork(shell: OrchestrationV2ThreadShell): boolean {
+  const work = shell.longRunningWork;
+  return (
+    (shell.pendingBackgroundTasks?.length ?? 0) > 0 ||
+    (work !== undefined &&
+      work.monitorCount + work.backgroundTaskCount + work.runningSubagentCount > 0)
+  );
+}
+
+/**
+ * The step label of Codex's interruptible `clock.sleep` tool: "Wait 2100s" while it runs,
+ * "Waited 2100s" after. Lists read it back with `turnWait`, so the two stay one format.
+ */
+export function codexSleepLabel(durationMs: number, completed: boolean): string {
+  const ms = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
+  const duration = ms < 1000 ? `${ms}ms` : `${ms / 1000}s`;
+  return `${completed ? "Waited" : "Wait"} ${duration}`;
+}
+
+const RUNNING_CODEX_SLEEP = /^Wait (\d+(?:\.\d+)?)(ms|s)$/;
+
+/** A running Codex sleep step's duration, or null for every other step. */
+function runningCodexSleepMs(step: OrchestrationV2ThreadShell["currentStep"]): number | null {
+  if (!step?.running || step.itemType !== "dynamic_tool" || step.detail === null) return null;
+  const match = RUNNING_CODEX_SLEEP.exec(step.detail);
+  if (match === null) return null;
+  const amount = Number(match[1]);
+  return match[2] === "ms" ? amount : amount * 1000;
+}
+
+/** A running turn that only waits; see `turnWait`. */
+export interface TurnWait {
+  /** The chat's running subagents: what the turn waits on. 0 when that isn't known. */
+  readonly subagents: number;
+  /** When a timed wait runs out, epoch ms. A sleep can end sooner, never later. */
+  readonly endsAtMs: number | null;
+  /** When the wait began, epoch ms, when known. */
+  readonly sinceMs: number | null;
+}
+
+/**
+ * A running turn that is only waiting, so chat lists show it calm instead of working. Null while
+ * it needs the user, and as soon as it does anything else.
+ *
+ * Servers that send `turnWait` decide it over everything the turn has in progress (sleeps, waits
+ * for agents or chats, foreground subagents; any other work next to them keeps it working).
+ * Older servers: its latest step is Codex's sleep, or every step it has in progress waits on
+ * other chats (`blockedOnThreadWait`).
+ */
+export function turnWait(
+  shell: Pick<
+    OrchestrationV2ThreadShell,
+    | "activityRunStatus"
+    | "currentStep"
+    | "blockedOnThreadWait"
+    | "longRunningWork"
+    | "pendingRuntimeRequest"
+    | "turnWait"
+  >,
+): TurnWait | null {
+  if (shell.activityRunStatus !== "running" || shell.pendingRuntimeRequest !== null) return null;
+  if (shell.turnWait !== undefined) {
+    if (shell.turnWait === null) return null;
+    const at = (value: string | undefined) => {
+      const ms = value === undefined ? Number.NaN : Date.parse(value);
+      return Number.isFinite(ms) ? ms : null;
+    };
+    return {
+      subagents: shell.turnWait.subagents ?? 0,
+      endsAtMs: at(shell.turnWait.until),
+      sinceMs: at(shell.turnWait.since),
+    };
+  }
+  const step = shell.currentStep;
+  const sleepMs = runningCodexSleepMs(step);
+  if (sleepMs === null && shell.blockedOnThreadWait !== true) return null;
+  const sinceMs =
+    step?.running && step.startedAt != null ? DateTime.toEpochMillis(step.startedAt) : null;
+  return {
+    subagents: shell.longRunningWork?.runningSubagentCount ?? 0,
+    endsAtMs: sleepMs !== null && sinceMs !== null ? sinceMs + sleepMs : null,
+    sinceMs,
+  };
+}
+
+/** "Waiting on 2 subagents", "Waiting on 1 subagent", or "Waiting" when the count is unknown. */
+export function turnWaitLabel(wait: TurnWait): string {
+  return wait.subagents > 0
+    ? `Waiting on ${wait.subagents} ${wait.subagents === 1 ? "subagent" : "subagents"}`
+    : "Waiting";
+}
+
+/**
+ * The wait's clock: "23m left" on a timed wait, otherwise how long it has waited ("12m").
+ * Null when neither is known, or once a timed wait's time is up.
+ */
+export function turnWaitClock(wait: TurnWait, nowMs: number): string | null {
+  if (wait.endsAtMs !== null) {
+    const left = wait.endsAtMs - nowMs;
+    return left >= 1000 ? `${formatElapsedLabel(left)} left` : null;
+  }
+  return wait.sinceMs === null ? null : formatElapsedLabel(nowMs - wait.sinceMs);
+}
+
+/** A running step or a live background task can be silent indefinitely. Only count
+ * time without a sign of life when there is no such work in the shell. */
+export function quietTurnSince(
+  shell: OrchestrationV2ThreadShell,
+  updatedAtMs: number = DateTime.toEpochMillis(shell.updatedAt),
+): number | null {
+  if (shell.currentStep?.running || hasBackgroundWork(shell)) return null;
+  const at = (value: DateTime.Utc | null | undefined) =>
+    value == null ? -Infinity : DateTime.toEpochMillis(value);
+  const latest = Math.max(
+    Number.isFinite(updatedAtMs) ? updatedAtMs : -Infinity,
+    at(shell.activityRunStartedAt ?? shell.latestRunStartedAt ?? shell.latestRunRequestedAt),
+    at(shell.latestVisibleMessage?.updatedAt),
+    at(shell.currentStep?.startedAt),
+    shell.liveProgress?.reportedAt ?? -Infinity,
+  );
+  return Number.isFinite(latest) ? latest : null;
+}
 
 /** How long until a turn last active at `lastActivityMs` reads as quiet; 0 once it does. */
 export function msUntilQuietTurn(lastActivityMs: number, now: number): number {

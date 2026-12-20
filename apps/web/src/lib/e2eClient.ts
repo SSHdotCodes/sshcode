@@ -23,6 +23,22 @@ function primitives(): NoisePrimitives | undefined {
   }
 }
 
+function currentCodeOrigin(
+  location: Pick<Location, "origin" | "protocol" | "host"> | undefined,
+): string | undefined {
+  if (!location) return undefined;
+  if (location.protocol === "t3code:" || location.protocol === "t3code-dev:") {
+    return location.host ? `${location.protocol}//${location.host}` : undefined;
+  }
+  const origin = location.origin;
+  return typeof origin === "string" &&
+    origin.length > 0 &&
+    origin !== "null" &&
+    origin.length <= 255
+    ? origin
+    : undefined;
+}
+
 /**
  * The browser's platform. Where it cannot keep keys (no IndexedDB, Web Locks or
  * BroadcastChannel) its store holds nothing and it has no primitives: direct routes connect as
@@ -31,6 +47,7 @@ function primitives(): NoisePrimitives | undefined {
 export function browserE2ePlatform(input: {
   readonly desktop: boolean;
   readonly appVersion: string;
+  readonly codeOrigin?: string;
 }): E2ePlatform {
   let trust: E2ePlatform["trust"] | undefined;
   try {
@@ -38,13 +55,20 @@ export function browserE2ePlatform(input: {
   } catch {
     trust = undefined;
   }
+  const codeOrigin =
+    input.codeOrigin ??
+    currentCodeOrigin(typeof window === "undefined" ? undefined : window.location);
   return {
     trust: trust ?? createUnavailableTrustStore(),
     primitives: trust === undefined ? undefined : primitives(),
     enrolledAt: () => new Date().toISOString(),
     // oxlint-disable-next-line t3code/no-plaintext-environment-io -- This is the encrypted socket itself.
     openSocket: (url) => wireFromWebSocket(new WebSocket(url)),
-    client: { surface: input.desktop ? "desktop" : "web", appVersion: input.appVersion },
+    client: {
+      surface: input.desktop ? "desktop" : "web",
+      appVersion: input.appVersion,
+      ...(codeOrigin === undefined ? {} : { codeOrigin }),
+    },
   };
 }
 

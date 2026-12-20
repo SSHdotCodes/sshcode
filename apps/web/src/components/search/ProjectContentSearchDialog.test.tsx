@@ -129,3 +129,13 @@ it.each(["pointer", "keyboard"])(
     expect(onOpenChange).not.toHaveBeenCalled();
   },
 );
+
+it("uses singular nouns when a search finds one result in one file", async () => {
+  const root = await openSearch();
+  await act(() => root.findByType("section").props.onValueChange("match"));
+  const statusTexts = root
+    .findAllByType("div")
+    .flatMap((node) => node.children)
+    .filter((child): child is string => typeof child === "string");
+  expect(statusTexts).toContain("1 result in 1 file");
+});

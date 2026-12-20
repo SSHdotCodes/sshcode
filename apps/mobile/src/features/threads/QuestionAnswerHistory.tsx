@@ -9,6 +9,7 @@ import { getQuestionAnswerText } from "@t3tools/client-runtime/work-log/user-inp
 import { AppText as Text } from "../../components/AppText";
 import { assetImageSource } from "../../lib/assetImageSource";
 import { useMediaAssetUrl } from "../../state/useMediaAssetUrl";
+import { PickedImageThumbnails } from "./QuestionImageTiles";
 
 function AnswerFile(props: {
   environmentId: EnvironmentId;
@@ -63,6 +64,10 @@ export function QuestionAnswerHistory(props: {
               {getQuestionAnswerText(props.answer.answers[questionId])}
             </Text>
           ) : null}
+          <PickedImageThumbnails
+            environmentId={props.environmentId}
+            images={props.answer.pickedImagesByQuestionId?.[questionId] ?? []}
+          />
           {(props.answer.attachmentsByQuestionId[questionId] ?? []).map((attachment) => (
             <AnswerFile
               key={attachment.id}

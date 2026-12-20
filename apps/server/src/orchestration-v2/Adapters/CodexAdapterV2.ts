@@ -1,3 +1,4 @@
+import { codexAudioInputs } from "./CodexAudio.ts";
 import {
   SubagentsEnabled,
   currentAgentBehavior,
@@ -32,6 +33,7 @@ import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapsh
 import type { CodexEffectiveRuntime } from "../../provider/CodexManagedRuntime.ts";
 import {
   buildCodexInitializeParams,
+  codexAcceptsAudio,
   codexAppServerEnvironment,
 } from "../../provider/CodexProvider.ts";
 import {
@@ -648,6 +650,15 @@ export const projectCodexDynamicToolItem = Effect.fn("CodexAdapterV2.projectDyna
   },
 );
 
+/** A Codex tool call that only waits: its `clock.sleep`, or its collab `wait` for agents. */
+type CodexWait = { readonly durationMs: number } | { readonly agents: number };
+
+/** A Codex wait for its agents, as a step: "Wait for 2 agents", then "Waited for 2 agents". */
+function codexAgentWaitLabel(agents: number, completed: boolean): string {
+  const who = agents === 1 ? "1 agent" : agents > 1 ? `${agents} agents` : "agents";
+  return `${completed ? "Waited" : "Wait"} for ${who}`;
+}
+
 function codexNativeItemRef(nativeItemId: string) {
   return {
     driver: CODEX_PROVIDER,
@@ -983,7 +994,7 @@ export function buildCodexTurnStartParams(input: {
             t3_code_tool_catalog: {
               kind: "application" as const,
               value: input.toolDiscoveryCatalog
-                ? `Available t3-code MCP tools. For a deferred schema, use tool_search with its exact name and limit 1, or filter ALL_TOOLS by name in Code Mode.\n${input.toolDiscoveryCatalog}`
+                ? `Available t3-code MCP tools. Load deferred schemas via tool_search (exact name, limit 1) or ALL_TOOLS in Code Mode.\n${input.toolDiscoveryCatalog}`
                 : "No t3-code MCP tools are currently enabled.",
             },
           }
@@ -1726,6 +1737,13 @@ export const CODEX_THREAD_CONFIG = {
   mcp_optional_startup_grace_ms: 10_000,
 } as const;
 
+// Codex keeps the work after its cut, discards stale results and swaps at
+// a step boundary. Avoid a warning for the same feature on every load.
+const CODEX_BACKGROUND_COMPACTION_CONFIG = {
+  "features.async_compaction": true,
+  suppress_unstable_features_warning: true,
+} as const;
+
 // T3 wait tools can block for up to an hour. Keep Codex's MCP timeout above
 // that limit so the server's own wait timeout ends a long call.
 const CODEX_T3_MCP_TOOL_TIMEOUT_SEC = 65 * 60;
@@ -1746,6 +1764,7 @@ export function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<str
 }
 
 export function codexThreadRuntimeParams(input: {
+  readonly backgroundCompaction?: boolean;
   /**
    * Commands get their chat id here because the account shares one app-server.
    */
@@ -1774,6 +1793,7 @@ export function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(input.backgroundCompaction ? CODEX_BACKGROUND_COMPACTION_CONFIG : {}),
       ...(effort === undefined ? {} : { model_reasoning_effort: effort }),
       // A dotted key adds to the user's own `shell_environment_policy.set` and leaves the rest.
       ...(input.chatId == null
@@ -2310,6 +2330,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               );
         const environment = resolvedRuntime?.environment ?? adapterOptions.environment;
+        const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
         const codexZone = codexTimeZone(environment);
         const prepareChatTempDir = (threadId: ThreadId | null) =>
           prepareChatEnvironment({
@@ -2526,6 +2547,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         ) {
           return codexThreadRuntimeParams({
             ...options,
+            backgroundCompaction: yield* backgroundCompactionEnabled,
             chatId,
             mcpSession: yield* readMcpSession(chatId),
             chatTempDir: yield* prepareChatTempDir(chatId),
@@ -2668,7 +2690,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const runningDynamicToolsByTurn = yield* Ref.make(
           new Map<string, Map<string, CodexDynamicToolItem>>(),
         );
-        const runningSleepsByTurn = new Map<string, Map<string, number>>();
+        // Sleeps and waits for agents still open, by native turn, so a turn's end settles them.
+        const runningWaitsByTurn = new Map<string, Map<string, CodexWait>>();
         const runningImagesByTurn = new Map<string, Map<string, CodexImageGenerationItem>>();
         const runningWebSearchesByTurn = new Map<string, Map<string, CodexWebSearchItem>>();
         const interruptingNativeTurns = yield* Ref.make(new Set<string>());
@@ -4068,11 +4091,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           });
 
         const toCodexInput = (
-          turnInput: Pick<
-            | ProviderAdapter.ProviderAdapterV2TurnInput
-            | ProviderAdapter.ProviderAdapterV2SteerInput,
-            "message"
-          >,
+          turnInput: Pick<ProviderAdapter.ProviderAdapterV2TurnInput, "message" | "modelSelection">,
         ) =>
           Effect.gen(function* () {
             const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
@@ -4094,6 +4113,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               { concurrency: 1 },
             );
             inputItems.push(...attachmentItems);
+            if (turnInput.message.attachments.length > 0) {
+              inputItems.push(
+                ...(yield* codexAudioInputs(
+                  turnInput.message.attachments,
+                  codexAcceptsAudio(client, turnInput.modelSelection.model),
+                  fileSystem,
+                  serverConfig.attachmentsDir,
+                )),
+              );
+            }
             if (inputItems.length === 0) {
               return yield* toProtocolError("Turn requires non-empty text or attachments.");
             }
@@ -5885,10 +5914,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           });
         });
 
-        const emitSleepItem = Effect.fn("CodexAdapterV2.emitSleepItem")(function* (
+        const emitWaitItem = Effect.fn("CodexAdapterV2.emitWaitItem")(function* (
           context: ActiveCodexTurnContext,
           nativeItemId: string,
-          durationMs: number,
+          wait: CodexWait,
           status: "running" | "completed" | "interrupted" | "failed" | "cancelled",
           nativeStartedAt?: DateTime.Utc,
         ) {
@@ -5941,7 +5970,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               parentItemId: null,
               ordinal,
               type: "dynamic_tool",
-              toolName: codexSleepLabel(durationMs, status === "completed"),
+              toolName:
+                "durationMs" in wait
+                  ? codexSleepLabel(wait.durationMs, status === "completed")
+                  : codexAgentWaitLabel(wait.agents, status === "completed"),
+              // Lists show a turn whose open steps only wait as waiting.
+              wait:
+                "durationMs" in wait
+                  ? {
+                      until: DateTime.formatIso(
+                        DateTime.add(startedAt, { milliseconds: Math.max(0, wait.durationMs) }),
+                      ),
+                    }
+                  : { agents: wait.agents },
               input: null,
               title: null,
               status,
@@ -6052,14 +6093,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
 
-            if (payload.item.type === "sleep") {
-              const sleeps = runningSleepsByTurn.get(payload.turnId) ?? new Map<string, number>();
-              sleeps.set(payload.item.id, payload.item.durationMs);
-              runningSleepsByTurn.set(payload.turnId, sleeps);
-              yield* emitSleepItem(
+            if (
+              payload.item.type === "sleep" ||
+              (payload.item.type === "collabAgentToolCall" && payload.item.tool === "wait")
+            ) {
+              const wait: CodexWait =
+                payload.item.type === "sleep"
+                  ? { durationMs: payload.item.durationMs }
+                  : { agents: payload.item.receiverThreadIds.length };
+              const waits = runningWaitsByTurn.get(payload.turnId) ?? new Map<string, CodexWait>();
+              waits.set(payload.item.id, wait);
+              runningWaitsByTurn.set(payload.turnId, waits);
+              yield* emitWaitItem(
                 context,
                 payload.item.id,
-                payload.item.durationMs,
+                wait,
                 "running",
                 DateTime.makeUnsafe(payload.startedAtMs),
               );
@@ -6220,6 +6268,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             if (payload.item.type === "collabAgentToolCall" && payload.item.tool !== "spawnAgent") {
               yield* updateSubagentStates({ item: payload.item });
+              const wait = runningWaitsByTurn.get(payload.turnId)?.get(payload.item.id);
+              if (wait !== undefined) {
+                runningWaitsByTurn.get(payload.turnId)?.delete(payload.item.id);
+                if (runningWaitsByTurn.get(payload.turnId)?.size === 0)
+                  runningWaitsByTurn.delete(payload.turnId);
+                const waited = yield* resolveItemEventContext(payload.turnId);
+                if (waited !== undefined) {
+                  yield* emitWaitItem(
+                    waited.context,
+                    payload.item.id,
+                    wait,
+                    payload.item.status === "failed" ? "failed" : "completed",
+                  );
+                }
+              }
               return;
             }
             const resolved = yield* resolveItemEventContext(payload.turnId);
@@ -6244,10 +6307,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
 
             if (payload.item.type === "sleep") {
-              runningSleepsByTurn.get(payload.turnId)?.delete(payload.item.id);
-              if (runningSleepsByTurn.get(payload.turnId)?.size === 0)
-                runningSleepsByTurn.delete(payload.turnId);
-              yield* emitSleepItem(context, payload.item.id, payload.item.durationMs, "completed");
+              runningWaitsByTurn.get(payload.turnId)?.delete(payload.item.id);
+              if (runningWaitsByTurn.get(payload.turnId)?.size === 0)
+                runningWaitsByTurn.delete(payload.turnId);
+              yield* emitWaitItem(
+                context,
+                payload.item.id,
+                { durationMs: payload.item.durationMs },
+                "completed",
+              );
               return;
             }
 
@@ -7550,10 +7618,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 input.status === "interrupted" || input.status === "failed"
                   ? input.status
                   : "cancelled";
-              const sleeps = runningSleepsByTurn.get(input.nativeTurnId);
-              runningSleepsByTurn.delete(input.nativeTurnId);
-              for (const [itemId, durationMs] of sleeps ?? []) {
-                yield* emitSleepItem(input.context, itemId, durationMs, dynamicToolStatus);
+              const waits = runningWaitsByTurn.get(input.nativeTurnId);
+              runningWaitsByTurn.delete(input.nativeTurnId);
+              for (const [itemId, wait] of waits ?? []) {
+                yield* emitWaitItem(input.context, itemId, wait, dynamicToolStatus);
               }
               const images = runningImagesByTurn.get(input.nativeTurnId);
               runningImagesByTurn.delete(input.nativeTurnId);
@@ -8556,7 +8624,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 });
               }
 
-              const codexInput = yield* toCodexInput(turnInput);
+              const codexInput = yield* toCodexInput({
+                message: turnInput.message,
+                modelSelection: activeTurn.input.modelSelection,
+              });
               // Register before sending: Codex can record the steer before it answers the request.
               const clientUserMessageId = turnInput.message.messageId;
               const pendingSteers = (activeTurn.pendingSteers ??= new Map());
@@ -9568,6 +9639,9 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
       kind: "side" as const,
       ask: ({ prompt, onUpdate }) =>
         Effect.gen(function* () {
+          const modelSelection = sideInput.current
+            ? ((yield* sideInput.current).modelSelection ?? sideInput.modelSelection)
+            : sideInput.modelSelection;
           const turn: CodexSideTurn = {
             onUpdate,
             done: yield* Deferred.make<string, ProviderAdapter.ProviderAdapterV2Error>(),
@@ -9580,11 +9654,11 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
             nativeThreadId: forkedThreadId,
             codexInput: [{ type: "text", text: prompt }],
             runtimePolicy: { ...sideInput.runtimePolicy, interactionMode: "default" },
-            modelSelection: sideInput.modelSelection,
+            modelSelection,
             hasT3Mcp: mcpSession !== undefined,
             chatTempDir,
             configuredReasoningEffort: needsCodexConfiguredEffort(
-              sideInput.modelSelection,
+              modelSelection,
               "default",
               mcpSession !== undefined,
             )

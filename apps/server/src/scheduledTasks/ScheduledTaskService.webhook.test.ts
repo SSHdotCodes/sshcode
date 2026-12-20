@@ -24,6 +24,7 @@ import * as Metric from "effect/Metric";
 import * as Queue from "effect/Queue";
 import * as EffectScheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
@@ -79,6 +80,7 @@ const requestFor = (
 const withService = <A, E>(
   body: (input: {
     readonly service: ScheduledTaskService.ScheduledTaskService["Service"];
+    readonly sql: SqlClient.SqlClient;
     readonly launches: Queue.Queue<LaunchInput>;
     /** Secrets the user entered for an agent, by ref; consuming one removes it. */
     readonly secretsByRef: Map<string, string>;
@@ -116,7 +118,7 @@ const withService = <A, E>(
     );
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      return yield* body({ service, launches, secretsByRef });
+      return yield* body({ service, launches, secretsByRef, sql: yield* SqlClient.SqlClient });
     }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
   }).pipe(
     Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
@@ -245,7 +247,7 @@ it.effect("rotating the token retires the old URL and saving keeps it", () =>
 );
 
 it.effect("checks the configured signature and keeps the secret write-only", () =>
-  withService(({ service }) =>
+  withService(({ service, sql }) =>
     Effect.gen(function* () {
       const { task } = yield* service.upsert(
         yield* webhookTaskInput({
@@ -266,6 +268,19 @@ it.effect("checks the configured signature and keeps the secret write-only", () 
         maxDeliveryAgeMinutes: null,
       });
       assert.isTrue(task.webhook?.hasSecret);
+      const [stored] = yield* sql<{
+        webhook_token: string;
+        webhook_secret: string;
+        schedule_json: string;
+      }>`SELECT webhook_token,webhook_secret,schedule_json FROM scheduled_tasks WHERE task_id=${task.id}`;
+      assert.match(stored!.webhook_secret, /^hook:v1:[a-f0-9]{64}$/);
+      assert.match(stored!.webhook_token, /^hook:v1:[a-f0-9]{64}$/);
+      assert.notInclude(stored!.schedule_json, "s3cret");
+      assert.notEqual(stored!.webhook_token, requestFor(task).token);
+      assert.equal(
+        (yield* service.triggerWebhook({ ...requestFor(task), token: stored!.webhook_token }))._tag,
+        "not_found",
+      );
 
       const unsigned = yield* service.triggerWebhook(requestFor(task));
       assert.equal(unsigned._tag, "rejected_signature");

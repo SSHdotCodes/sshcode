@@ -20,6 +20,8 @@ function createList(bundle: string) {
   );
   const frames: Array<() => void> = [];
   const values = new Map<string, unknown>();
+  let now = 0;
+  values.set("adaptiveRender", "normal");
   const scrollTo = vi.fn();
   const onLoad = vi.fn();
   const state = {
@@ -44,11 +46,12 @@ function createList(bundle: string) {
     `${renderState}\n${watchdog}\n({ start: startInsetEndSettleWatchdog, complete: setInitialRenderState })`,
     {
       requestAnimationFrame: (callback: () => void) => frames.push(callback),
+      performance: { now: () => now },
       getContentSize: () => contentSize,
       getContentInsetStartAdjustment: () => inset,
       peek$: (_ctx: unknown, key: string) => values.get(key),
       set$: (_ctx: unknown, key: string, value: unknown) => values.set(key, value),
-      setAdaptiveRender: vi.fn(),
+      setAdaptiveRender: (_ctx: unknown, mode: string) => values.set("adaptiveRender", mode),
       scheduleFullDrawDistancePrewarm: vi.fn(),
       INITIAL_DRAW_DISTANCE: 250,
     },
@@ -69,8 +72,10 @@ function createList(bundle: string) {
     setInset: (value: number) => {
       inset = value;
     },
-    advance(count: number) {
+    startLight: () => values.set("adaptiveRender", "light"),
+    advance(count: number, msPerFrame = 0) {
       for (let index = 0; index < count; index++) {
+        now += msPerFrame;
         const batch = frames.splice(0);
         for (const frame of batch) frame();
       }
@@ -81,6 +86,46 @@ function createList(bundle: string) {
 describe.each(["react-native.js", "react-native.mjs"])(
   "initial inset end reveal (%s)",
   (bundle) => {
+    it("reveals an already normal chat on its first stable landing", () => {
+      const list = createList(bundle);
+      list.state.lastNativeScroll = 400;
+      list.complete();
+      list.advance(2, 16);
+      expect(list.ready()).toBe(false);
+      list.advance(1, 16);
+      expect(list.ready()).toBe(true);
+      expect(list.onLoad).toHaveBeenCalledTimes(1);
+    });
+
+    it("still waits for the heavier render if the list really starts light", () => {
+      const list = createList(bundle);
+      list.startLight();
+      list.state.lastNativeScroll = 400;
+      list.complete();
+      list.advance(3, 16);
+      expect(list.ready()).toBe(false);
+      list.resize(1250);
+      list.state.lastNativeScroll = 450;
+      list.advance(1, 16);
+      expect(list.ready()).toBe(false);
+      list.advance(2, 16);
+      expect(list.ready()).toBe(true);
+    });
+
+    it("bounds blank time on a busy phone and still corrects the end when UIKit catches up", () => {
+      const list = createList(bundle);
+      list.state.lastNativeScroll = undefined;
+      list.complete();
+      list.advance(2, 50);
+      expect(list.ready()).toBe(false);
+      list.advance(1, 50);
+      expect(list.ready()).toBe(true);
+      list.state.lastNativeScroll = 375;
+      list.advance(1, 50);
+      expect(list.scrollTo).toHaveBeenCalledWith({ animated: false, x: 0, y: 400 });
+      expect(list.onLoad).toHaveBeenCalledTimes(1);
+    });
+
     it("waits for the native offset instead of the optimistic scroll target", () => {
       const list = createList(bundle);
       list.start();

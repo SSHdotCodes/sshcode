@@ -13,7 +13,7 @@ export function AutoModelSettingRow() {
     <>
       <SettingsRow
         {...searchableSetting("auto-model")}
-        description="On a new chat's first message, offer a faster model for a simple task or a stronger one for a hard task. One click applies it; the model never changes by itself. Also the Auto chip in the model picker."
+        description="For a new chat, Auto suggests a model based on the task, your choices over the last 30 days, and remaining usage limits. You decide whether to switch."
         control={
           <Switch
             checked={enabled}
@@ -39,7 +39,7 @@ function AutoModelDecisionRow() {
     <SettingsRow
       serverScoped
       {...searchableSetting("auto-model-decision")}
-      description="Auto also sends your first message to a model on OpenRouter for a second opinion. Nothing is stored there. Needs an OpenRouter key. When off, Auto decides on this Mac only."
+      description="Auto checks the first message with Perplexity on OpenRouter using zero data retention. If unavailable, Gemini Decision 2 can use your Ultra key on Google AI Studio. Google may retain prompts for abuse checks. Turn off to keep decisions on this computer."
       settingKeys={["autoModelDecision"]}
       control={
         <ScopedSwitch

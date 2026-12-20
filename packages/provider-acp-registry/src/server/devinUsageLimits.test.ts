@@ -575,4 +575,73 @@ describe("makeDevinUsageLimitsProbe", () => {
       expect(methods).toEqual(["initialize"]);
     }).pipe(Effect.provide(ProbeTestLayer)),
   );
+
+  it.effect(
+    "backs off repeat probe failures exponentially and still notices a fresh disk cache",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cacheRoot = yield* fs.makeTempDirectoryScoped({ prefix: "devin-usage-backoff-" });
+        const cliCacheDir = path.join(cacheRoot, "devin", "cli");
+        yield* fs.makeDirectory(cliCacheDir, { recursive: true });
+
+        const nowSecs = 1795232020;
+        yield* TestClock.setTime(nowSecs * 1000);
+
+        let refreshCalls = 0;
+        const probe = yield* makeDevinUsageLimitsProbe({
+          settings: devinSettings,
+          cwd: cacheRoot,
+          environment: { XDG_CACHE_HOME: cacheRoot },
+          refreshCache: () =>
+            Effect.sync(() => {
+              refreshCalls += 1;
+              return undefined;
+            }),
+        }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, stubCatalog()));
+
+        // 1st failure -> 1m backoff.
+        expect((yield* probe.probe).unavailable?.reason).toBe("probeFailed");
+        expect(refreshCalls).toBe(1);
+
+        // +1m: 2nd failure -> 2m backoff.
+        yield* TestClock.adjust("1 minute");
+        expect((yield* probe.probe).unavailable?.reason).toBe("probeFailed");
+        expect(refreshCalls).toBe(2);
+
+        // +1m (inside 2m backoff): skipped without spawning initialize.
+        yield* TestClock.adjust("1 minute");
+        expect((yield* probe.probe).unavailable?.reason).toBe("probeFailed");
+        expect(refreshCalls).toBe(2);
+
+        // +1m (2m elapsed): 3rd failure -> 4m backoff.
+        yield* TestClock.adjust("1 minute");
+        expect((yield* probe.probe).unavailable?.reason).toBe("probeFailed");
+        expect(refreshCalls).toBe(3);
+
+        // +1m into 4m backoff: an interactive turn writes a fresh disk cache -> recovered without initialize.
+        yield* TestClock.adjust("1 minute");
+        const freshNowSecs = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+        yield* fs.writeFileString(
+          path.join(cliCacheDir, "user_status.fresh01.bin"),
+          makeDevinCacheEnvelope({
+            fetchedAtSecs: freshNowSecs - 5,
+            payload: makeDevinUserStatusPayload({
+              dailyRemainingPercent: 60,
+              weeklyRemainingPercent: 80,
+              dailyResetAtUnix: 1795248000,
+              weeklyResetAtUnix: 1795334400,
+            }),
+          }),
+        );
+        const recovered = yield* probe.probe;
+        expect(refreshCalls).toBe(3);
+        expect(recovered.unavailable).toBeUndefined();
+        expect(recovered.windows.map((w) => [w.label, w.usedPercent])).toEqual([
+          ["Daily", 40],
+          ["Weekly", 20],
+        ]);
+      }).pipe(Effect.provide(ProbeTestLayer)),
+  );
 });

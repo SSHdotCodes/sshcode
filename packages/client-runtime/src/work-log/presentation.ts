@@ -222,13 +222,12 @@ function resolveT3McpToolPresentation(
   };
 }
 
-/** Only active or completed calls can inherit the live group’s present tense. */
-export function liveActivityToolStatus(status: string | undefined, presentTense: boolean) {
-  if (status === "failed" || status === "declined" || status === "stopped" || status === "idle") {
-    return status;
-  }
-  if (presentTense || status === "inProgress") return "inProgress";
-  return "completed";
+/** Only legacy entries without a status inherit the group's tense. */
+export function liveActivityToolStatus(
+  status: WorkLogToolLifecycleStatus | undefined,
+  presentTense: boolean,
+) {
+  return status ?? (presentTense ? "inProgress" : "completed");
 }
 
 const GENERIC_COMMAND_TITLES = new Set(["Ran command", "Run command", "Command"]);

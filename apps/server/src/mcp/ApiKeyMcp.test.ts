@@ -1,4 +1,8 @@
 import { expect, it } from "@effect/vitest";
+import {
+  registerThreadLinkAndLineageCheck,
+  unregisterThreadLinkAndLineageCheck,
+} from "../bots/botsRuntime.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -7,10 +11,14 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestratorMcpRequestSecretInput,
+  type ProjectKeyAccess,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as ProjectService from "../project/ProjectService.ts";
+import type { Project } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
@@ -77,6 +85,7 @@ it.effect(
                 }),
             }),
             Layer.mock(ApiKeyStore.ApiKeyStore)({
+              projectCommands: undefined,
               list: (thread) =>
                 Effect.sync(() => {
                   listed.push(thread);
@@ -127,7 +136,7 @@ it.effect(
         ]);
         const list = yield* invoke("list_api_keys", {});
         expect(list.isError).toBe(false);
-        expect(listed).toEqual([threadId]);
+        expect(listed).toEqual([threadId, threadId]);
         expect(list.structuredContent).toEqual({
           keys: [{ name: "FAKE_API_KEY", scope: "chat", expiresAt: 123_000 }],
         });
@@ -191,6 +200,356 @@ it.effect(
 );
 
 it.effect(
+  "prepares one project command for two approved defaults and never lets a relay use it",
+  () =>
+    Effect.gen(function* () {
+      const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+        prefix: "approved-command-",
+      });
+      const sharing = () => false;
+      const index = { isLive: () => true, isLinked: sharing, lineageOf: () => undefined };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          registerThreadLinkAndLineageCheck(index);
+        }),
+        () =>
+          Effect.sync(() => {
+            unregisterThreadLinkAndLineageCheck(index);
+          }),
+      );
+      const cards: ProjectKeyAccess[] = [];
+      const layer = McpHttpServer.toolkitRegistration(OrchestratorToolkit, Handlers.layer).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            liveThreadsLayer,
+            Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+            Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+            Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+              keyCaller: () =>
+                Effect.succeed({
+                  thread: threadId,
+                  project: { id: "id", name: "Sample" },
+                  chat: { id: threadId, device: "Mac" as const, title: "Sample" },
+                  privateNow: () => true,
+                  current: async () => true,
+                }),
+              requestSecret: (_, input) =>
+                Effect.sync(() => {
+                  if (input.apiKey?.access) cards.push(input.apiKey.access);
+                  return { status: "asked", clientRequestId: "sample", note: "Awaiting approval." };
+                }),
+            }),
+            ApiKeyStore.layerForDevice("Mac").pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ApiKeyVault.layerMemory,
+                  ServerConfig.layerTest(directory, directory),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const store = yield* ApiKeyStore.ApiKeyStore;
+        const names = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+        for (const provider of names) {
+          const saved = yield* store.save({
+            threadId,
+            label: "Sample",
+            name: "MY_" + provider,
+            scope: "all",
+            expiresAt: null,
+            value: Redacted.make("fixture-private-only"),
+          });
+          yield* store.manage({
+            action: "assign",
+            id: saved.id,
+            previous: null,
+            replaceId: null,
+            projectKey: { provider },
+          });
+        }
+        const use = (proxy = false) =>
+          server
+            .callTool({ name: "prepare_api_key", arguments: { names } })
+            .pipe(
+              Effect.provideService(
+                McpInvocationContext.McpInvocationContext,
+                proxy ? { ...scope, arrivedThroughProxy: true } : scope,
+              ),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+        expect((yield* use(true)).isError).toBe(true);
+        expect(cards.length).toBe(0);
+        const result = yield* use();
+        expect(result.structuredContent).toMatchObject({ status: "asked" });
+        expect(cards).toHaveLength(1);
+        expect(cards[0]?.keys.map((k) => k.variable)).toEqual(names);
+        const approval = yield* store.projectCommands!.approve(threadId, cards[0]!);
+        const command = yield* use();
+        expect(command.structuredContent).toMatchObject({
+          command: expect.stringContaining("secret project --ticket"),
+        });
+        expect((yield* use()).isError).toBe(false);
+        expect(cards).toHaveLength(1);
+        expect((yield* use(true)).isError).toBe(true);
+        expect(JSON.stringify([command, cards])).not.toContain("fixture-private-only");
+        yield* store.manage({ action: "revoke-project", approvalId: approval });
+        expect((yield* use()).structuredContent).toMatchObject({ status: "asked" });
+      }).pipe(Effect.provide(layer));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          McpServer.McpServer.layer,
+          NodeHttpServer.layerTest,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect("tells a subagent its access card closes with its task and approves nothing", () =>
+  Effect.gen(function* () {
+    const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "subagent-access-note-",
+    });
+    const sharing = () => false;
+    const index = { isLive: () => true, isLinked: sharing, lineageOf: () => undefined };
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        registerThreadLinkAndLineageCheck(index);
+      }),
+      () =>
+        Effect.sync(() => {
+          unregisterThreadLinkAndLineageCheck(index);
+        }),
+    );
+    let ancestors: ThreadId[] = [];
+    let cards = 0;
+    const layer = McpHttpServer.toolkitRegistration(OrchestratorToolkit, Handlers.layer).pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          liveThreadsLayer,
+          Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+          Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+          Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+            keyCaller: () =>
+              Effect.sync(() => ({
+                thread: threadId,
+                project: { id: "id", name: "Sample" },
+                chat: { id: threadId, device: "Remote" as const, title: "Sample" },
+                ancestors,
+                privateNow: () => true,
+                current: async () => true,
+              })),
+            requestSecret: () =>
+              Effect.sync(() => {
+                cards++;
+                return { status: "asked", clientRequestId: "sample", note: "Awaiting approval." };
+              }),
+          }),
+          ApiKeyStore.layerForDevice("Remote").pipe(
+            Layer.provide(
+              Layer.mergeAll(ApiKeyVault.layerMemory, ServerConfig.layerTest(directory, directory)),
+            ),
+          ),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const store = yield* ApiKeyStore.ApiKeyStore;
+      const saved = yield* store.save({
+        threadId,
+        label: "Sample",
+        name: "MY_OPENAI_API_KEY",
+        scope: "all",
+        expiresAt: null,
+        value: Redacted.make("fixture-private-only"),
+      });
+      yield* store.manage({
+        action: "assign",
+        id: saved.id,
+        previous: null,
+        replaceId: null,
+        projectKey: { provider: "OPENAI_API_KEY" },
+      });
+      const prepare = server
+        .callTool({ name: "prepare_api_key", arguments: { name: "OPENAI_API_KEY" } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.map((result) => result.structuredContent as { status: string; note: string }),
+        );
+      // A chat's card outlives its turn, so it can wait.
+      const chat = yield* prepare;
+      expect(chat).toMatchObject({ status: "asked" });
+      expect(chat.note).toContain("Wait for their reply");
+      // A subagent's card closes when its task finishes. Its lead's approval covers it.
+      ancestors = [ThreadId.make("api-key-lead")];
+      const subagent = yield* prepare;
+      expect(subagent).toMatchObject({ status: "asked" });
+      expect(subagent.note).toContain("closes if this task finishes");
+      expect(subagent.note).toContain("tell your lead");
+      expect(subagent.note).not.toContain("Wait for their reply");
+      expect(cards).toBe(2);
+      expect((yield* store.list()).flatMap((key) => key.projectPermissions ?? [])).toEqual([]);
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        McpServer.McpServer.layer,
+        NodeHttpServer.layerTest,
+        NodeServices.layer,
+        NodeCrypto.layer,
+      ),
+    ),
+    Effect.scoped,
+  ),
+);
+
+it.effect(
+  "a custom-named key saved from its card is ready for prepare_api_key without a second value card",
+  () =>
+    Effect.gen(function* () {
+      const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+        prefix: "custom-key-provider-",
+      });
+      const sharing = () => false;
+      const index = { isLive: () => true, isLinked: sharing, lineageOf: () => undefined };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          registerThreadLinkAndLineageCheck(index);
+        }),
+        () =>
+          Effect.sync(() => {
+            unregisterThreadLinkAndLineageCheck(index);
+          }),
+      );
+      let current = threadId;
+      const cards: OrchestratorMcpRequestSecretInput[] = [];
+      const layer = McpHttpServer.toolkitRegistration(OrchestratorToolkit, Handlers.layer).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            liveThreadsLayer,
+            Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+            Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+            Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+              keyCaller: () =>
+                Effect.sync(() => ({
+                  thread: current,
+                  project: { id: "id", name: "Sample" },
+                  chat: { id: current, device: "Remote" as const, title: "Sample" },
+                  privateNow: () => true,
+                  current: async () => true,
+                })),
+              requestSecret: (_, input) =>
+                Effect.sync(() => {
+                  cards.push(input);
+                  return { status: "asked", clientRequestId: "sample", note: "Awaiting owner." };
+                }),
+            }),
+            ApiKeyStore.layerForDevice("Remote").pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ApiKeyVault.layerMemory,
+                  ServerConfig.layerTest(directory, directory),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const store = yield* ApiKeyStore.ApiKeyStore;
+        const call = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+        const name = "ASIDE_OPENROUTER_API_KEY";
+        const ask = (args: Record<string, unknown>) =>
+          call("request_api_key", { label: "Aside key", reason: "Budget routing", ...args });
+        expect((yield* ask({ name, suggestedScope: "chat" })).isError).toBe(false);
+        // The provider defaults from the name and is shown on the owner's card.
+        expect(cards[0]?.apiKey).toMatchObject({
+          name,
+          provider: "OPENROUTER_API_KEY",
+          suggestedScope: "chat",
+        });
+        expect((yield* ask({ name, provider: "ANTHROPIC_API_KEY" })).isError).toBe(true);
+        expect((yield* ask({ name: "SIDE_KEY", provider: "EXAMPLE_API_KEY" })).isError).toBe(true);
+        expect(cards).toHaveLength(1);
+        // What the owner's save stores from that card.
+        yield* store.save({
+          name,
+          provider: cards[0]!.apiKey!.provider,
+          label: "Aside key",
+          scope: "chat",
+          threadId,
+          expiresAt: null,
+          value: Redacted.make("fixture-private-only"),
+        });
+        const prepare = call("prepare_api_key", { names: [name] });
+        expect((yield* prepare).structuredContent).toMatchObject({ status: "asked" });
+        // The only new card is the usual Key access card, never one for the value.
+        const access = cards[1]?.apiKey?.access;
+        expect(access?.keys).toEqual([
+          expect.objectContaining({ name, title: "OpenRouter", endpoint: "https://openrouter.ai" }),
+        ]);
+        yield* store.projectCommands!.approve(threadId, access!);
+        const ready = yield* prepare;
+        expect(ready.structuredContent).toMatchObject({
+          command: expect.stringContaining("secret project --ticket"),
+        });
+        expect(JSON.stringify([ready, cards])).not.toContain("fixture-private-only");
+        current = ThreadId.make("api-key-other-chat");
+        expect((yield* prepare).isError).toBe(true);
+        current = threadId;
+        // A key saved without a provider tells the agent how to fix it, then gets a new card.
+        yield* store.save({
+          name: "SIDE_KEY",
+          label: "Side key",
+          scope: "chat",
+          threadId,
+          expiresAt: null,
+          value: Redacted.make("fixture-private-only"),
+        });
+        const stuck = yield* call("prepare_api_key", { name: "SIDE_KEY" });
+        expect(stuck.isError).toBe(true);
+        expect(JSON.stringify(stuck)).toContain(
+          "call request_api_key again with its name and provider",
+        );
+        expect((yield* ask({ name: "SIDE_KEY", provider: "OPENROUTER_API_KEY" })).isError).toBe(
+          false,
+        );
+        expect(cards.at(-1)?.apiKey).toMatchObject({
+          name: "SIDE_KEY",
+          provider: "OPENROUTER_API_KEY",
+        });
+        expect(cards.at(-1)?.apiKey?.access).toBeUndefined();
+      }).pipe(Effect.provide(layer));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          McpServer.McpServer.layer,
+          NodeHttpServer.layerTest,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
   "batched prepare_api_key tickets stay single-use, expire, and never carry key values",
   () =>
     Effect.gen(function* () {
@@ -205,6 +564,12 @@ it.effect(
         Layer.provideMerge(
           Layer.mergeAll(
             liveThreadsLayer,
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (id) =>
+                Effect.succeed(
+                  Option.some({ id, title: "Project from the current chat" } as Project),
+                ),
+            }),
             Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
             Layer.mock(MonitorMcpService.MonitorMcpService)({}),
             Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({}),
@@ -264,6 +629,72 @@ it.effect(
         expect(second.name).toBe("SECOND_API_KEY");
         expect(Redacted.value(second.value)).toBe("obviously-fake-second-value");
         expect((yield* store.redeem(tickets[1]!).pipe(Effect.flip)).reason).toBe("invalid_ticket");
+        const call = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+        const alias = "OPENROUTER_API_KEY";
+        yield* store.manage({
+          action: "add-project",
+          expiresAt: null,
+          name: "ROUTER_TEST_KEY",
+          projectKey: { provider: alias },
+          replaceId: null,
+          secret: Redacted.make("very-private-fixture"),
+        });
+        const list = yield* call("list_api_keys", {});
+        const firstRow = (
+          list.structuredContent as { keys: { name: string; rule?: string; savedAs?: string }[] }
+        ).keys[0]!;
+        expect(firstRow.name).toBe(alias);
+        expect(firstRow.savedAs).toBe("ROUTER_TEST_KEY");
+        expect(firstRow).not.toHaveProperty("rule");
+        // requestSecret is a failing mock here. A real card would fail the test.
+        const reused = yield* call("request_api_key", {
+          name: alias,
+          label: "OpenRouter",
+          reason: "Test",
+        });
+        expect(reused.structuredContent).toMatchObject({
+          status: "api_key_saved",
+          note: "Project key ready. Use prepare_api_key with OPENROUTER_API_KEY.",
+        });
+        const prep = yield* call("prepare_api_key", { name: alias });
+        expect(prep.structuredContent).toMatchObject({
+          command: expect.stringContaining("--env OPENROUTER_API_KEY"),
+        });
+        expect(prep.structuredContent).not.toHaveProperty("rule");
+        expect(JSON.stringify([list, reused, prep])).not.toContain("very-private-fixture");
+        const command = (prep.structuredContent as { command: string }).command;
+        const redeemed = yield* store.redeem(/--ticket '([^']+)'/.exec(command)![1]!);
+        expect(redeemed.project).toEqual({
+          id: "project:mcp-test",
+          name: "Project from the current chat",
+        });
+        expect(command).not.toContain("Project from the current chat");
+        const ownerNote = "Use for integration tests only.";
+        yield* store.manage({
+          action: "assign",
+          id: redeemed.item.id,
+          previous: { provider: alias },
+          projectKey: { provider: alias, note: ownerNote },
+          replaceId: null,
+        });
+        const batchWithNote = yield* call("prepare_api_key", { names: [alias, "ROUTER_TEST_KEY"] });
+        const listedWithNote = yield* call("list_api_keys", {});
+        const requestWithNote = yield* call("request_api_key", {
+          name: alias,
+          label: "OpenRouter",
+          reason: "Test",
+        });
+        for (const response of [batchWithNote, listedWithNote, requestWithNote]) {
+          expect(response.isError).toBe(false);
+          expect(JSON.stringify(response.structuredContent)).not.toContain(ownerNote);
+          expect(JSON.stringify(response.structuredContent)).not.toContain('"rule"');
+        }
         // The batch keeps the same 60-second expiry as a single ticket.
         const single = yield* server
           .callTool({ name: "prepare_api_key", arguments: { name: "FIRST_API_KEY" } })
@@ -292,7 +723,7 @@ it.effect(
 );
 
 it.effect(
-  "linked chats keep chat-scoped keys and cannot list or prepare environment-wide keys",
+  "D-1: linked chats get no keys, while unlinked chats keep working",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -362,10 +793,33 @@ it.effect(
         // Baseline: private chat sees and can prepare both keys.
         expect(yield* listedNames).toEqual(["CHAT_KEY", "ALL_KEY"]);
         expect((yield* invoke("prepare_api_key", { name: "ALL_KEY" })).isError).toBe(false);
+        // A linked chat cannot list or prepare any credential, including a key saved locally in that chat.
+        const denied = Effect.gen(function* () {
+          const list = yield* invoke("list_api_keys", {});
+          expect(list.isError).toBe(true);
+          expect(list.structuredContent).toBeUndefined();
+          expect(
+            (yield* invoke("request_secret", {
+              label: "Test secret",
+              reason: "Fixture",
+              delivery: "file",
+            })).isError,
+          ).toBe(true);
+          for (const name of ["CHAT_KEY", "ALL_KEY"]) {
+            expect((yield* invoke("prepare_api_key", { name })).isError).toBe(true);
+          }
+          expect(
+            (yield* invoke("request_api_key", {
+              name: "NEW_KEY",
+              label: "Example",
+              reason: "Fixture",
+            })).isError,
+          ).toBe(true);
+        });
         state.linked = true;
-        expect(yield* listedNames).toEqual(["CHAT_KEY"]);
+        yield* denied;
+        state.linked = false;
         expect((yield* invoke("prepare_api_key", { name: "CHAT_KEY" })).isError).toBe(false);
-        expect((yield* invoke("prepare_api_key", { name: "ALL_KEY" })).isError).toBe(true);
       }).pipe(Effect.provide(layerToolkit));
     }).pipe(
       Effect.provide(

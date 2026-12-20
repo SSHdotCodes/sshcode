@@ -19,6 +19,7 @@ import { useServerConfigs } from "../../state/entities";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 
 export interface ModelDescription {
+  readonly model: string;
   readonly name: string;
   readonly driverKind: ProviderDriverKind;
   readonly instanceName: string;
@@ -105,6 +106,7 @@ export function describeModel(
     model?.capabilities,
   );
   return {
+    model: slug,
     name: [model?.shortName ?? model?.name ?? prettifyModelSlug(slug), effort]
       .filter(Boolean)
       .join(" · "),

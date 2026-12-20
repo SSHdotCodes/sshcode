@@ -27,7 +27,7 @@ import { listDueTasks } from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 it.effect(
-  "routes scheduler discovery and the shell watermark to the reader and preserves transaction visibility",
+  "routes scheduler, shell watermark and thread replay reads to the reader and preserves transaction visibility",
   () =>
     Effect.gen(function* () {
       const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
@@ -94,6 +94,38 @@ it.effect(
             assert.isAbove(history, match);
           }
         }
+        spans.length = 0;
+        const replay = {
+          threadId: ThreadId.make("thread:replay"),
+          afterSequence: 0,
+          maxEvents: 500,
+        };
+        yield* Effect.all([
+          events.getAgentReplayStats({ ...replay, throughSequence: 501 }),
+          events.getAgentReplayStats({ ...replay, throughSequence: 500 }),
+        ]).pipe(
+          Effect.withTracer(tracer),
+          Effect.provideService(Statement.SpanPropagationEnabled, true),
+        );
+        const replayReads = spans.filter((span) => span.name === "sqlite");
+        // One extra probe for a large global gap, none for an ordinary resume.
+        assert.deepEqual(
+          replayReads.map((span) => span.attributes.get("db.connection")),
+          Array(3).fill("reader"),
+        );
+        const probe = replayReads
+          .map((span) => span.attributes.get("db.query.text"))
+          .find(
+            (statement): statement is string =>
+              typeof statement === "string" && statement.includes("OFFSET"),
+          );
+        assert.isDefined(probe);
+        const replayPlan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${probe}`);
+        assert.lengthOf(replayPlan, 1);
+        assert.include(
+          replayPlan[0]!.detail,
+          "USING COVERING INDEX idx_orchestration_events_agent_stream_sequence",
+        );
         const before = yield* events.latestApplicationSequence;
         yield* Effect.flip(
           sql.withTransaction(
@@ -173,6 +205,40 @@ it.effect(
         ),
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("reads a Workstation turn start's run, the live runs and their activity on the reader", () =>
+  Effect.gen(function* () {
+    const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const database = Sqlite.layerFromPath(dir + "/workstation-reads.sqlite");
+    yield* Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      // Every turn start reads its run's model; Workstation's slot lines read the live runs and
+      // their attempts. None of them should queue behind the writer.
+      const runId = RunId.make("run:workstation-reads");
+      yield* Effect.all([
+        store.getRunModel(ThreadId.make("thread:workstation-reads"), runId),
+        store.getLiveThreadRuns(),
+        store.getRunActivity([runId]),
+      ]).pipe(
+        Effect.withTracer(tracer),
+        Effect.provideService(Statement.SpanPropagationEnabled, true),
+      );
+      const connections = spans
+        .filter((span) => span.name === "sqlite")
+        .map((span) => span.attributes.get("db.connection"));
+      assert.lengthOf(connections, 4);
+      assert.deepEqual([...new Set(connections)], ["reader"]);
+    }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -469,6 +535,7 @@ it.effect("keeps an idle subagent's reply preview on a family read", () =>
 // An idle chat an agent created over MCP, whose row previews the agent's latest reply.
 const withMcpChatPreview = <A, E>(
   use: (chat: {
+    readonly threadId: ThreadId;
     readonly store: ProjectionStore.ProjectionStoreV2["Service"];
     readonly sql: SqlClient.SqlClient;
     readonly reply: (text: string) => OrchestrationV2DomainEvent;
@@ -544,6 +611,7 @@ const withMcpChatPreview = <A, E>(
       });
       yield* store.apply(reply("First draft"));
       return yield* use({
+        threadId,
         store,
         sql,
         reply,
@@ -561,6 +629,57 @@ const withMcpChatPreview = <A, E>(
       });
     }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+it.effect(
+  "keeps turn startup and the pull request sweep off the writer and out of message history",
+  () =>
+    withMcpChatPreview(({ threadId, store, sql }) =>
+      Effect.gen(function* () {
+        const spans: Tracer.NativeSpan[] = [];
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            spans.push(span);
+            return span;
+          },
+        });
+        yield* Effect.all([
+          store.getTurnStartContext(threadId, RunId.make("first")),
+          store.getTurnStartHistory(threadId),
+          store.getThreadsWithPullRequests(),
+        ]).pipe(
+          Effect.withTracer(tracer),
+          Effect.provideService(Statement.SpanPropagationEnabled, true),
+        );
+        const connections = spans
+          .filter((span) => span.name === "sql.transaction" || span.name === "sqlite")
+          .flatMap((span) => span.attributes.get("db.connection") ?? []);
+        assert.isAtLeast(connections.length, 3);
+        assert.deepEqual([...new Set(connections)], ["reader"]);
+
+        const statements = spans.flatMap((span) => {
+          const query = span.attributes.get("db.query.text");
+          return typeof query === "string" ? [query] : [];
+        });
+        for (const [needle, lookups] of [
+          [
+            "$.promptRecoveryOfRunId",
+            ["messages_1 (message_id=?)", "messages_compact_idx (thread_id=?)"],
+          ],
+          ["$.attachments", ["messages_latest_user_idx (thread_id=?)"]],
+          ["$.pullRequests", ["threads_pull_requests_idx"]],
+        ] as const) {
+          const query = statements.find((text) => text.includes(needle));
+          assert.isDefined(query, needle);
+          const plan = (yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
+            .map((row) => row.detail)
+            .join(", ");
+          for (const lookup of lookups) assert.include(plan, lookup);
+          assert.notInclude(plan, "SCAN orchestration_v2_projection_messages");
+        }
+      }),
+    ),
+);
 
 it.effect(
   "does not keep a chat preview a reader cached while a message write was uncommitted",

@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect } from "vite-plus/test
 
 import {
   builtinFetchUsesHttp2,
+  directHttpClient,
   extendConnectionAttemptTimeout,
   installHttp1FetchDispatcher,
 } from "./outboundHttp.ts";
@@ -73,6 +74,23 @@ const versionViaBuiltinFetch = () =>
     Effect.flatMap((response) => response.text),
     Effect.provide(FetchHttpClient.layer),
   );
+
+it("uses the direct credential dispatcher with real fetch even when the global agent refuses traffic", async () => {
+  const blocked = new Undici.MockAgent();
+  blocked.disableNetConnect();
+  Undici.setGlobalDispatcher(blocked);
+  const client = directHttpClient(globalThis.fetch);
+  try {
+    // @effect-diagnostics-next-line globalFetch:off -- Exercise Node's built-in dispatcher on loopback.
+    await expect(fetch(origin)).rejects.toThrow();
+    const reply = await client.send(new URL(origin), { method: "POST", body: "fixture" });
+    expect(await reply.text()).toBe("1.1");
+    expect(Undici.getGlobalDispatcher()).toBe(blocked);
+  } finally {
+    await client.destroy();
+    await blocked.close();
+  }
+});
 
 describe("installHttp1FetchDispatcher", () => {
   it("makes the global dispatcher negotiate HTTP/1.1 and keeps the env proxy agent", async () => {

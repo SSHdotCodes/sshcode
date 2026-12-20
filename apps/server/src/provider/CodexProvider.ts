@@ -1,5 +1,9 @@
 import * as DateTime from "effect/DateTime";
+import { enabledDesktopPlugins } from "@t3tools/shared/harnessDefaults";
+import { codexCompaction, CodexCacheRow, withModelCompaction } from "./modelCompaction.ts";
+import { configuredCompactLimit, homeInstructions } from "./harnessProfile.ts";
 import { applyNativeModelDefaults, resolveNativeModel } from "./nativeModelDefaults.ts";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -35,6 +39,7 @@ import {
   codexModelFamily,
   createModelCapabilities,
   formatCodexModelName,
+  reportedContextWindow,
 } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
@@ -88,6 +93,8 @@ const CODEX_PRESENTATION = {
 } as const;
 
 export interface CodexAppServerProviderSnapshot {
+  readonly nativeAutoCompactTokens?: ServerProvider["nativeAutoCompactTokens"];
+  readonly desktopPlugins?: ServerProvider["desktopPlugins"];
   readonly account: CodexSchema.V2GetAccountResponse;
   readonly rateLimits?: CodexRateLimitsProbe;
   readonly version: string | undefined;
@@ -255,6 +262,8 @@ export function mapCodexModelCapabilities(
 
   return createModelCapabilities({
     optionDescriptors,
+    contextWindow: reportedContextWindow(model),
+    ...(model.inputModalities?.includes("audio") ? { audioInput: true } : {}),
   });
 }
 
@@ -304,7 +313,11 @@ function appendCustomCodexModels(
   models: ReadonlyArray<ServerProviderModel>,
   customModels: ReadonlyArray<CustomModelSetting>,
 ): ReadonlyArray<ServerProviderModel> {
-  const fallbackCapabilities = models.find((model) => model.capabilities)?.capabilities ?? null;
+  // A custom slug may borrow the menus, never another model's input modalities.
+  const descriptors = models.find((model) => model.capabilities)?.capabilities?.optionDescriptors;
+  const fallbackCapabilities = descriptors
+    ? createModelCapabilities({ optionDescriptors: descriptors })
+    : null;
   return providerModelsFromSettings(models, customModels, fallbackCapabilities);
 }
 
@@ -362,23 +375,38 @@ const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
   return models;
 });
 
-const decodeCodexModelsCacheStamp = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ fetched_at: Schema.String })),
+/** Ask only when sending audio. The active Codex process is authoritative even
+ * immediately after a login switch or when a custom model borrows its menus. */
+export const codexAcceptsAudio = (
+  client: CodexClient.CodexAppServerClient["Service"],
+  model: string,
+) =>
+  requestAllCodexModels(client).pipe(
+    Effect.map((models) => resolveNativeModel(models, model)?.capabilities?.audioInput === true),
+    Effect.timeout("5 seconds"),
+    Effect.catch(() => Effect.succeed(false)),
+  );
+
+const isCacheRow = Schema.is(CodexCacheRow);
+const decodeCodexModelsCache = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      fetched_at: Schema.String,
+      // A malformed neighbor must not discard a valid refresh stamp or
+      // the limits of other models. Validate rows once, after the poll.
+      models: Schema.optional(Schema.Array(Schema.Unknown)),
+    }),
+  ),
 );
 
-/** When Codex last wrote `models_cache.json`, in epoch millis; NaN when unreadable. */
-const readCodexModelsCacheFetchedAt = Effect.fn("readCodexModelsCacheFetchedAt")(function* (
-  codexHome: string,
-) {
+/** Keep the window limits from the same refresh. Never wait on a second file read. */
+const readCodexModelsCache = Effect.fn("readCodexModelsCache")(function* (codexHome: string) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const text = yield* fileSystem
     .readFileString(path.join(codexHome, "models_cache.json"))
     .pipe(Effect.option);
-  return Option.flatMap(text, decodeCodexModelsCacheStamp).pipe(
-    Option.flatMap((stamp) => DateTime.make(stamp.fetched_at)),
-    Option.match({ onNone: () => Number.NaN, onSome: DateTime.toEpochMillis }),
-  );
+  return Option.getOrUndefined(Option.flatMap(text, decodeCodexModelsCache));
 });
 
 const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
@@ -418,10 +446,14 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
   );
   if (models === undefined) return undefined;
   const refreshed = yield* withCodexDiscoveryDeadline(
-    readCodexModelsCacheFetchedAt(input.codexHome).pipe(
+    readCodexModelsCache(input.codexHome).pipe(
       Effect.repeat({
         schedule: Schedule.spaced(CODEX_CATALOG_REFRESH_POLL),
-        until: (fetchedAtMs) => fetchedAtMs >= input.spawnedAtMs,
+        until: (cache) =>
+          cache !== undefined &&
+          DateTime.make(cache.fetched_at).pipe(
+            Option.exists((at) => DateTime.toEpochMillis(at) >= input.spawnedAtMs),
+          ),
       }),
     ),
     input.deadlineMs,
@@ -431,12 +463,14 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
     yield* Effect.logWarning(
       "Codex did not refresh its model catalog in time; using the cached catalog.",
     );
-    return models;
+    return { models, limits: undefined };
   }
-  return (
-    (yield* withCodexDiscoveryDeadline(requestAllCodexModels(input.client), input.deadlineMs)) ??
-    models
-  );
+  return {
+    models:
+      (yield* withCodexDiscoveryDeadline(requestAllCodexModels(input.client), input.deadlineMs)) ??
+      models,
+    limits: new Map(refreshed.models?.filter(isCacheRow).map((row) => [row.slug, row] as const)),
+  };
 });
 
 /**
@@ -522,6 +556,13 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
   );
+  // Register before the handshake. With a warm cache Codex can send this
+  // notification before the first list returns.
+  const skillsChanged = yield* Deferred.make<void>();
+  yield* client.handleServerNotification("skills/changed", () =>
+    Deferred.succeed(skillsChanged, undefined).pipe(Effect.asVoid),
+  );
+  const initialSyncDeadline = DateTime.toEpochMillis(yield* DateTime.now) + 3500;
   const initialize = yield* client.request("initialize", buildCodexInitializeParams()).pipe(
     // npm can leave a runnable JS wrapper without its optional native binary.
     // Exiting before initialize is a startup failure, even though spawn worked.
@@ -536,7 +577,49 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
     }),
   );
   yield* client.notify("initialized", undefined);
-  return { client, initialize };
+  // Newly launched helpers can return just local skills while Codex
+  // retrieves its account plugins. Wait for its event alongside model/list
+  // and retry at most once. Never resurrect stale entries from another
+  // account or interpret a plugin directory as an enabled skill.
+  const readSkills = Effect.fn("readCodexSkills")(function* (
+    cwd: string,
+    forceReload = false,
+    allowRemote = true,
+    deadline = Infinity,
+  ) {
+    const first = yield* client.request("skills/list", {
+      cwds: [cwd],
+      ...(forceReload ? { forceReload: true } : {}),
+    });
+    if (
+      !allowRemote ||
+      first.data.length === 0 ||
+      first.data.some((row) =>
+        row.skills.some(
+          (skill) =>
+            skill.pluginId?.endsWith("@openai-curated-remote") ||
+            /[\\/]plugins[\\/]cache[\\/]openai-curated-remote[\\/]/.test(skill.path),
+        ),
+      )
+    )
+      return first;
+    if (!first.data.some((row) => row.skills.some((skill) => skill.scope !== "repo"))) return first;
+    const stop = Math.min(initialSyncDeadline, deadline - 1000);
+    if (
+      (yield* withCodexDiscoveryDeadline(
+        Deferred.await(skillsChanged).pipe(Effect.as(true)),
+        stop,
+      )) !== true
+    )
+      return first;
+    const again = yield* withCodexDiscoveryDeadline(
+      client.request("skills/list", { cwds: [cwd], forceReload: true }),
+      deadline - 100,
+      2000,
+    ).pipe(Effect.orElseSucceed(() => undefined));
+    return again?.data.some((row) => row.cwd === cwd && !row.errors.length) ? again : first;
+  });
+  return { client, initialize, readSkills };
 });
 
 const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(function* (input: {
@@ -549,7 +632,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   readonly skipNativeUsage?: boolean;
 }) {
   const spawnedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
-  const { client, initialize } = yield* withCodexAppServerClient(input);
+  const { client, initialize, readSkills } = yield* withCodexAppServerClient(input);
 
   // Extract the version string after the first '/' in userAgent, up to the next space or the end
   const versionMatch = initialize.userAgent.match(/\/([^\s]+)/);
@@ -566,12 +649,10 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   }
 
   const deadlineMs = spawnedAtMs + CODEX_AUTH_PROBE_TIMEOUT_MS - CODEX_DISCOVERY_MARGIN_MS;
-  const [skillsResponse, models, rateLimits, nativeConfig] = yield* Effect.all(
+  const [skillsResponse, listing, rateLimits, nativeConfig] = yield* Effect.all(
     [
       withCodexDiscoveryDeadline(
-        client.request("skills/list", {
-          cwds: [input.cwd],
-        }),
+        readSkills(input.cwd, false, accountResponse.account?.type === "chatgpt", deadlineMs),
         deadlineMs,
       ),
       accountResponse.account?.type === "chatgpt"
@@ -581,7 +662,9 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
             spawnedAtMs,
             deadlineMs,
           })
-        : withCodexDiscoveryDeadline(requestAllCodexModels(client), deadlineMs),
+        : withCodexDiscoveryDeadline(requestAllCodexModels(client), deadlineMs).pipe(
+            Effect.map((models) => ({ models, limits: undefined })),
+          ),
       // Usage is an enrichment: a failure or a slow answer degrades to "no
       // usage this probe" rather than costing the account and models.
       input.skipNativeUsage
@@ -622,8 +705,24 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
 
   // New threads start on what Codex itself is configured to use; T3's own
   // ranking only applies when config.toml names no model.
-  const catalog = appendCustomCodexModels(models ?? [], input.customModels ?? []);
+  const { models, limits } = listing ?? {};
+  const catalog = appendCustomCodexModels(
+    nativeConfig
+      ? (models ?? []).map((model) =>
+          withModelCompaction(
+            model,
+            codexCompaction(
+              nativeConfig,
+              model.capabilities?.contextWindow,
+              limits?.get(model.slug),
+            ),
+          ),
+        )
+      : (models ?? []),
+    input.customModels ?? [],
+  );
   const nativeModel = nativeConfig?.model ?? undefined;
+  const desktop = enabledDesktopPlugins(nativeConfig?.plugins);
   const withNativeDefaults = applyNativeModelDefaults(catalog, {
     model: nativeModel,
     options: {
@@ -634,6 +733,14 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   return {
     account: accountResponse,
     ...(rateLimits ? { rateLimits } : {}),
+    ...(desktop.length ? { desktopPlugins: desktop } : {}),
+    ...(nativeConfig
+      ? {
+          nativeAutoCompactTokens: configuredCompactLimit(
+            nativeConfig.model_auto_compact_token_limit,
+          ),
+        }
+      : {}),
     version,
     models:
       models === undefined
@@ -652,8 +759,8 @@ export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(functi
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv;
 }) {
-  const { client } = yield* withCodexAppServerClient(input);
-  const skillsResponse = yield* client.request("skills/list", { cwds: [input.cwd] });
+  const { readSkills } = yield* withCodexAppServerClient(input);
+  const skillsResponse = yield* readSkills(input.cwd);
   return parseCodexSkillsListResponse(skillsResponse, input.cwd);
 });
 
@@ -671,7 +778,7 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
       readonly environment: NodeJS.ProcessEnv;
     }) =>
       withCodexAppServerClient({ ...launch, cwd: process.cwd() }).pipe(
-        Effect.map(({ client }) => client),
+        Effect.map(({ readSkills }) => readSkills),
       ),
     idleTimeToLive: CODEX_SKILLS_HELPER_IDLE_TTL,
   });
@@ -693,7 +800,7 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
     );
     yield* Effect.forEach(stale, (key) => RcMap.invalidate(helpers, key), { discard: true });
     const skillsResponse = yield* RcMap.get(helpers, launch).pipe(
-      Effect.flatMap((client) => client.request("skills/list", { cwds: [cwd], forceReload: true })),
+      Effect.flatMap((readSkills) => readSkills(cwd, true)),
       Effect.scoped,
       // RcMap keeps a failed spawn, and a dead helper keeps failing; drop it so the retry respawns.
       Effect.onError(() => RcMap.invalidate(helpers, launch)),
@@ -919,10 +1026,18 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
             checkedAt,
           });
 
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  const folder = codexSettings.homePath
+    ? expandHomePath(codexSettings.homePath, home)
+    : resolvedEnvironment.CODEX_HOME || path.join(home, ".codex");
   return buildServerProvider({
     presentation: CODEX_PRESENTATION,
     enabled: codexSettings.enabled,
     checkedAt,
+    nativeAutoCompactTokens: snapshot.nativeAutoCompactTokens,
+    desktopPlugins: snapshot.desktopPlugins,
+    homeInstructions: yield* homeInstructions(folder, "codex"),
     models: snapshot.models ?? emptyModels,
     skills: snapshot.skills,
     slashCommands: CODEX_SLASH_COMMANDS,

@@ -54,6 +54,7 @@ import type {
 import {
   ConnectionBlockedError,
   ConnectionTransientError as ConnectionTransientErrorClass,
+  displayBaseUrl,
 } from "../connection/model.ts";
 import {
   applyServerConfigProjection,
@@ -565,7 +566,13 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               },
               onEnd: (outcome) => {
                 const login = connection.session !== undefined;
-                if (login) e2e.value.sessionMode.ended(connection.environmentId, outcome);
+                if (login) {
+                  e2e.value.sessionMode.ended(
+                    connection.environmentId,
+                    displayBaseUrl(connection),
+                    outcome,
+                  );
+                }
                 e2eFailure = e2eConnectionError(outcome, connection.label, { login }) ?? undefined;
                 e2e.value.sessions.ended(connection.environmentId, e2eFailure, e2eSession);
               },

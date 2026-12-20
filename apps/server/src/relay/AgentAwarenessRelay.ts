@@ -22,14 +22,18 @@ import {
   signRelayJwt,
 } from "@t3tools/shared/relayJwt";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
@@ -83,8 +87,19 @@ function isTurnItemPayload(
 }
 
 export function shouldPublishAgentAwarenessEvent(
-  event: Pick<OrchestrationV2DomainEvent, "type"> & { readonly payload?: unknown },
+  event: Pick<OrchestrationV2DomainEvent, "type" | "cleanup"> & { readonly payload?: unknown },
 ): boolean {
+  // A queued message taking an agent's next-turn pick is not activity. Publishing it would
+  // relabel the current run or re-alert a finished chat with the new model.
+  if (
+    event.type === "run.updated" &&
+    event.cleanup === true &&
+    typeof event.payload === "object" &&
+    event.payload !== null &&
+    "status" in event.payload &&
+    event.payload.status === "queued"
+  )
+    return false;
   if (
     event.type === "thread.created" &&
     typeof event.payload === "object" &&
@@ -116,14 +131,22 @@ export function shouldPublishAgentAwarenessEvent(
     case "thread.metadata-updated":
     case "thread.pull-request-link-updated":
     case "thread.pull-request-synced":
-    case "thread.model-selection-updated":
-    case "thread.provider-switched":
     case "run.created":
     case "run.updated":
     case "runtime-request.updated":
     case "subagent.updated":
     case "provider-thread.updated":
       return true;
+    case "thread.model-selection-updated":
+    case "thread.provider-switched":
+      // A next-turn pick changes the model title in the relay identity. Publishing
+      // it now could re-alert a completed chat or relabel the current run.
+      return !(
+        typeof event.payload === "object" &&
+        event.payload !== null &&
+        "agentSelectionAfterRunId" in event.payload &&
+        event.payload.agentSelectionAfterRunId !== undefined
+      );
     case "thread.settled":
     case "thread.unsettled":
     case "thread.snoozed":
@@ -386,9 +409,14 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
     .map((thread) => thread.id);
 }
 
+/** Longest relay secrets stay cached while their backing `.bin` file stats are unchanged. */
+export const RELAY_SECRET_CACHE_MAX_AGE_MS = 5 * 60_000;
+
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const pathOption = yield* Effect.serviceOption(Path.Path);
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
@@ -401,14 +429,56 @@ export const make = Effect.gen(function* () {
   const catchUpRequests = yield* Queue.dropping<void>(1);
   const publishedStateByThreadRef = yield* Ref.make(new Map<ThreadId, string>());
 
+  const statSecretFile = (name: string): Effect.Effect<string | null> => {
+    const dir = secrets.directory;
+    if (dir === undefined || Option.isNone(fileSystemOption) || Option.isNone(pathOption)) {
+      return Effect.succeed(null);
+    }
+    const filePath = pathOption.value.join(dir, `${name}.bin`);
+    return fileSystemOption.value.stat(filePath).pipe(
+      Effect.map(
+        ({ dev, ino, size, mtime }) =>
+          `E:${[dev, Option.getOrNull(ino), size, Option.getOrNull(mtime)?.getTime()].join(":")}`,
+      ),
+      Effect.catch((error) =>
+        error instanceof PlatformError.PlatformError && error.reason._tag === "NotFound"
+          ? Effect.succeed("M")
+          : Effect.succeed(null),
+      ),
+    );
+  };
+
+  const cachedSecretStrings = new Map<
+    string,
+    {
+      readonly fingerprint: string;
+      readonly readAt: number;
+      readonly value: string | null;
+    }
+  >();
+
   const readSecretString = (name: string) =>
-    secrets
-      .get(name)
-      .pipe(
-        Effect.map((bytes) =>
-          Option.isSome(bytes) ? new TextDecoder().decode(bytes.value) : null,
-        ),
-      );
+    Effect.gen(function* () {
+      // Stat before reading so a concurrent write shows up on the next check.
+      const fingerprint = yield* statSecretFile(name);
+      const now = yield* Clock.currentTimeMillis;
+      const cached = fingerprint === null ? undefined : cachedSecretStrings.get(name);
+      if (
+        cached !== undefined &&
+        cached.fingerprint === fingerprint &&
+        now - cached.readAt < RELAY_SECRET_CACHE_MAX_AGE_MS
+      ) {
+        return cached.value;
+      }
+      const bytes = yield* secrets.get(name);
+      const value = Option.isSome(bytes) ? new TextDecoder().decode(bytes.value) : null;
+      if (fingerprint !== null) {
+        cachedSecretStrings.set(name, { fingerprint, readAt: now, value });
+      } else {
+        cachedSecretStrings.delete(name);
+      }
+      return value;
+    });
 
   const readRelayConfig = Effect.gen(function* () {
     const [url, issuer, environmentCredential] = yield* Effect.all([
@@ -881,7 +951,10 @@ export const make = Effect.gen(function* () {
   return AgentAwarenessRelay.of({
     publishThread,
     drain: worker.drain,
-    requestCatchUp: () => Queue.offer(catchUpRequests, undefined).pipe(Effect.asVoid),
+    requestCatchUp: () =>
+      Effect.sync(() => {
+        cachedSecretStrings.clear();
+      }).pipe(Effect.andThen(Queue.offer(catchUpRequests, undefined)), Effect.asVoid),
     start,
   });
 });

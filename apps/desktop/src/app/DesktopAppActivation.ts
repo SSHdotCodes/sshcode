@@ -23,8 +23,10 @@ import * as Scope from "effect/Scope";
 
 import type * as Electron from "electron";
 
+import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL } from "../ipc/channels.ts";
+import { isTrustedDesktopOriginUrl } from "../ipc/trustedOrigin.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import { DesktopAppActivationBroker } from "./DesktopAppActivationBroker.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -326,6 +328,18 @@ export const make = Effect.gen(function* () {
   });
   let registeredWebContents: Electron.WebContents | null = null;
   let detachRendererListeners: (() => void) | null = null;
+  const expectedOriginUrl = ElectronProtocol.getDesktopUrl(desktopEnvironment.isDevelopment);
+
+  const isTrustedOrigin = (url: unknown): boolean =>
+    isTrustedDesktopOriginUrl({ expectedOriginUrl, candidateUrl: url });
+
+  const isTrustedRenderer = (webContents: Electron.WebContents): boolean => {
+    try {
+      return !webContents.isDestroyed() && isTrustedOrigin(webContents.getURL());
+    } catch {
+      return false;
+    }
+  };
 
   const broker = new DesktopAppActivationBroker({
     requestTimeoutMs: REQUEST_TIMEOUT_MS,
@@ -375,9 +389,15 @@ export const make = Effect.gen(function* () {
         return;
       }
       const main = yield* electronWindow.main;
-      if (Option.isNone(main)) return;
+      if (Option.isNone(main)) {
+        clearRegisteredRenderer();
+        return;
+      }
       const webContents = main.value.webContents;
-      if (webContents.isDestroyed()) return;
+      if (!isTrustedRenderer(webContents)) {
+        clearRegisteredRenderer();
+        return;
+      }
 
       if (registeredWebContents !== webContents) {
         clearRegisteredRenderer();
@@ -386,7 +406,9 @@ export const make = Effect.gen(function* () {
         const onNavigation = (
           event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>,
         ) => {
-          if (event.isMainFrame && !event.isSameDocument) clearRegisteredRenderer();
+          if (event.isMainFrame && (!event.isSameDocument || !isTrustedOrigin(event.url))) {
+            clearRegisteredRenderer();
+          }
         };
         webContents.on("did-start-navigation", onNavigation);
         webContents.on("render-process-gone", onUnavailable);
@@ -399,6 +421,10 @@ export const make = Effect.gen(function* () {
       }
 
       broker.registerRenderer((request) => {
+        if (!isTrustedRenderer(webContents)) {
+          clearRegisteredRenderer();
+          return;
+        }
         webContents.send(DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL, request);
       });
     }),

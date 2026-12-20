@@ -22,6 +22,23 @@ const AnimatedPath = Animated.createAnimatedComponent(Path);
 // The check "M5 12.5l5 5 9-10" is 7.1 + 13.5 long in its 24-unit box.
 const CHECK_LENGTH = 21;
 
+function glyphBox(size: number) {
+  const box = size + 4;
+  return { width: box, height: box, alignItems: "center", justifyContent: "center" } as const;
+}
+
+function CopyIcon(props: { readonly size: number; readonly tintColor?: ColorValue | undefined }) {
+  return (
+    <SymbolView
+      name={{ ios: "doc.on.doc", android: "content_copy" }}
+      size={props.size}
+      tintColor={props.tintColor}
+      tintColorClassName={props.tintColor ? undefined : "accent-foreground"}
+      type="monochrome"
+    />
+  );
+}
+
 /**
  * The copy icon, and the check that is drawn over it once the text is on the clipboard: the
  * icon steps back, the stroke runs from the short leg to the long one and lands with a small
@@ -76,15 +93,9 @@ function CopyGlyph(props: {
   }));
   const box = props.size + 4;
   return (
-    <View style={{ width: box, height: box, alignItems: "center", justifyContent: "center" }}>
+    <View style={glyphBox(props.size)}>
       <Animated.View style={copyStyle}>
-        <SymbolView
-          name={{ ios: "doc.on.doc", android: "content_copy" }}
-          size={props.size}
-          tintColor={props.tintColor}
-          tintColorClassName={props.tintColor ? undefined : "accent-foreground"}
-          type="monochrome"
-        />
+        <CopyIcon size={props.size} tintColor={props.tintColor} />
       </Animated.View>
       <Animated.View pointerEvents="none" style={[{ position: "absolute" }, checkStyle]}>
         <Svg width={box} height={box} viewBox="0 0 24 24">
@@ -122,7 +133,9 @@ export const CopyTextButton = memo(function CopyTextButton(
     readonly buttonSize?: number;
   },
 ) {
-  const [copied, setCopied] = useState(false);
+  // Null until the first copy. A feed shows this button on every message, so the animated
+  // check, with its shared values, worklets and SVG path, is only built once it is used.
+  const [copied, setCopied] = useState<boolean | null>(null);
   const resetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -177,12 +190,18 @@ export const CopyTextButton = memo(function CopyTextButton(
         opacity: pressed ? 0.52 : 1,
       })}
     >
-      <CopyGlyph
-        copied={copied}
-        size={props.iconSize ?? 13}
-        tintColor={props.tintColor}
-        copiedTintColor={props.copiedTintColor}
-      />
+      {copied === null ? (
+        <View style={glyphBox(props.iconSize ?? 13)}>
+          <CopyIcon size={props.iconSize ?? 13} tintColor={props.tintColor} />
+        </View>
+      ) : (
+        <CopyGlyph
+          copied={copied}
+          size={props.iconSize ?? 13}
+          tintColor={props.tintColor}
+          copiedTintColor={props.copiedTintColor}
+        />
+      )}
     </Pressable>
   );
 });

@@ -70,6 +70,8 @@ vi.mock("./use-thread-detail", () => ({
   useSelectedThreadPendingRequests: () => commands.pending,
 }));
 
+import { Alert } from "react-native";
+import { PendingAnswerConflict } from "./pending-send-model";
 import { appAtomRegistry } from "./atom-registry";
 import { pendingSends, acknowledgedUserInputKeysAtom } from "./pending-sends";
 import { useSelectedThreadRequests } from "./use-selected-thread-requests";
@@ -271,6 +273,19 @@ describe("pending question actions", () => {
 });
 
 describe("composer answers", () => {
+  it("keeps the revised answer in the composer when an earlier answer is already queued", async () => {
+    commands.text = "Keep my new answer";
+    commands.answer.mockRejectedValueOnce(new PendingAnswerConflict());
+    await act(async () => {
+      await actions.onSubmitUserInput();
+    });
+    expect(commands.text).toBe("Keep my new answer");
+    expect(Alert.alert).toHaveBeenCalledWith(
+      "Could not save your answer",
+      expect.stringContaining("already waiting"),
+    );
+  });
+
   it("adopts a draft on arrival and sends the latest text in one tap", async () => {
     commands.pending = { approvals: [], userInputs: [] };
     render();

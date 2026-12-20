@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as AcpWireSchema from "effect-acp/schema-v1";
 
 import {
@@ -10,7 +11,10 @@ import {
   antigravityApprovalOptions,
   antigravitySubagentOutput,
   isAntigravitySubagentReplayStart,
+  antigravityPromptFailure,
   antigravityPromptStopFailure,
+  antigravityMediaLimitReply,
+  ANTIGRAVITY_MEDIA_LIMIT_CODE,
   classifyAntigravitySubagentToolCall,
   isAntigravityUserInputRequest,
   makeAntigravityUserInputResponse,
@@ -923,6 +927,104 @@ describe("Antigravity CLI quota stops", () => {
     expect(
       antigravityPromptStopFailure({ stopReason: "end_turn", replyText, now }),
     ).toBeUndefined();
+  });
+});
+
+describe("Antigravity media-limit stops", () => {
+  const now = DateTime.makeUnsafe("2026-12-15T21:52:58.990Z");
+  const detail =
+    "resolving message[205] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824";
+  // agy 1.5.31, 2026-12-15: the whole reply, wrapped in newlines, on end_turn.
+  const reply = `\n⚠ agent executor error: generating and executing: ${detail}\n`;
+  // The same session's /compact.
+  const summarizing = `⚠ agent executor error: pre-invocation hook: context summarization: ${detail}`;
+  const expected = {
+    class: "provider_error",
+    code: ANTIGRAVITY_MEDIA_LIMIT_CODE,
+    retryable: false,
+  };
+
+  it.each([reply, summarizing, `${summarizing}\nError ID: 4deb0bab-0266-4e73-b09c-9832e171ca9a`])(
+    "fails an end_turn whose whole reply is the warning: %j",
+    (replyText) => {
+      expect(antigravityMediaLimitReply(replyText)).toBe("25165824");
+      for (const stopReason of ["end_turn", "refusal"] as const) {
+        const failure = antigravityPromptStopFailure({ stopReason, replyText, now });
+        expect(failure).toMatchObject(expected);
+        // The sweep finds it by the gateway wording.
+        expect(failure?.message).toContain("media exceeds limit 25165824");
+      }
+    },
+  );
+
+  it.each([undefined, false, true])(
+    "fails a native error whatever the model saw (%s)",
+    (reached) => {
+      for (const message of [
+        `agent executor error: generating and executing: ${detail}`,
+        `Internal error: ${detail}`,
+      ]) {
+        expect(
+          antigravityPromptStopFailure({
+            stopReason: "error",
+            replyText: undefined,
+            now,
+            error: { code: -32603, message },
+            ...(reached === undefined ? {} : { reachedModel: reached }),
+          }),
+        ).toMatchObject(expected);
+      }
+    },
+  );
+
+  it.each([
+    `The CLI printed "${reply.trim()}" and stopped.`,
+    `${reply.trim()}\nI downscaled the screenshots and will try again.`,
+    `\`\`\`\n${reply.trim()}\n\`\`\``,
+    `> ${reply.trim()}`,
+    "⚠ agent executor error: generating and executing: request media exceeds limit 25165824",
+    "⚠ agent executor error: mediaresolve: request inline media budget exceeded",
+    detail,
+  ])("leaves %j to the generic handling", (replyText) => {
+    expect(antigravityMediaLimitReply(replyText)).toBeUndefined();
+    expect(
+      antigravityPromptStopFailure({ stopReason: "end_turn", replyText, now }),
+    ).toBeUndefined();
+  });
+
+  it("maps JSON-RPC prompt errors carrying agy's media limit and leaves other RPC errors alone", () => {
+    const direct = antigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: `Internal error: ${detail}`,
+      }),
+    );
+    expect(direct).toMatchObject(expected);
+    expect(direct.message).toContain("media exceeds limit 25165824");
+
+    const nested = antigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "Internal error",
+        data: { details: `agent executor error: ${detail}` },
+      }),
+    );
+    expect(nested).toMatchObject(expected);
+    expect(nested.message).toContain("media exceeds limit 25165824");
+
+    expect(
+      antigravityPromptFailure(
+        new EffectAcpErrors.AcpRequestError({
+          code: -32603,
+          errorMessage: "Internal error",
+          data: { details: "temporary upstream timeout" },
+        }),
+      ),
+    ).toMatchObject({
+      class: "provider_error",
+      code: "-32603",
+      message: "temporary upstream timeout",
+    });
   });
 });
 

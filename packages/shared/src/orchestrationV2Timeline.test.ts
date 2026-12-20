@@ -129,3 +129,23 @@ describe.each([
     ).toBe(true);
   });
 });
+
+it("checks the newest streamed item without walking settled runs", () => {
+  let inspected = 0;
+  const previous = {
+    get id() {
+      inspected++;
+      return RunId.make("previous");
+    },
+    status: "completed" as const,
+  };
+  expect(
+    isOrchestrationV2TurnItemVisible({
+      item: { type: "assistant_message", runId, nodeId },
+      runs: [previous, { id: runId, status: "running" }],
+      attempts: [],
+      items: [],
+    }),
+  ).toBe(true);
+  expect(inspected).toBe(0);
+});

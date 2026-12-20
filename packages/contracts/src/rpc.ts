@@ -1,5 +1,5 @@
 import { ThreadAppearanceCommand, ThreadAppearanceError } from "./threadAppearance.ts";
-import { AutoModelDecision, AutoModelDecisionInput, AutoModelFeedback } from "./autoModel.ts";
+import { AutoModelAdvice, AutoModelDecisionInput, AutoModelFeedback } from "./autoModel.ts";
 import { XPostPreview } from "./xPostPreview.ts";
 import { BenchmarkFeed } from "./benchmarkFeed.ts";
 import {
@@ -122,6 +122,21 @@ import {
   EnvironmentAuthorizationError,
 } from "./auth.ts";
 import {
+  E2eDeviceError,
+  E2eDeviceListResult,
+  E2eDeviceRemoveInput,
+  E2eDeviceRemoveResult,
+} from "./e2eDevices.ts";
+import {
+  OwnerPhoneClaimInput,
+  OwnerPhoneClaimResult,
+  OwnerPhoneError,
+  OwnerPhoneListResult,
+  OwnerPhonePairingCode,
+  OwnerPhoneRemoveInput,
+  OwnerPhoneRemoveResult,
+} from "./ownerPhones.ts";
+import {
   BackgroundPolicySnapshot,
   ClientActivityReportInput,
   HostPowerSnapshot,
@@ -226,7 +241,8 @@ import {
   HarnessDefaultsPatch,
   HarnessDefaultsError,
 } from "./harnessDefaults.ts";
-import { DraftFrame, DraftSyncError, WriteDraft } from "./composerSync.ts";
+import { ComposerPersonalWords, DraftFrame, DraftSyncError, WriteDraft } from "./composerSync.ts";
+import { MacAppError, MacAppInput, MacAppStatus } from "./macApps.ts";
 import { NoteOperation, NotesError, NotesState } from "./notes.ts";
 import {
   SubagentRankingsSnapshot,
@@ -311,6 +327,7 @@ import {
   OrchestrationV2RpcSchemas,
   OrchestrationV2ThreadLaunchError,
   OrchestrationV2StartSubagentError,
+  OrchestrationV2TakeOverSubagentsError,
 } from "./orchestrationV2.ts";
 import {
   ProjectCreateNewInput,
@@ -422,6 +439,8 @@ import {
 } from "./providerUsageLimits.ts";
 import {
   AgentTokenCost,
+  UsageContributors,
+  UsageContributorsInput,
   ThreadUsage,
   ThreadUsageInput,
   UsagePricing,
@@ -498,6 +517,8 @@ export const WS_METHODS = {
 
   // Shell methods
   shellOpenInEditor: "shell.openInEditor",
+  shellMacAppStatus: "shell.macAppStatus",
+  shellOpenMacApp: "shell.openMacApp",
 
   // Filesystem methods
   filesystemBrowse: "filesystem.browse",
@@ -530,6 +551,7 @@ export const WS_METHODS = {
 
   draftsSubscribe: "drafts.subscribe",
   draftsWrite: "drafts.write",
+  composerPersonalWords: "composer.personalWords",
   // Notes
   outsideAgentsSubscribe: "outsideAgents.subscribe",
   outsideAgentsCommand: "outsideAgents.command",
@@ -686,6 +708,7 @@ export const WS_METHODS = {
   serverReportHostPowerState: "server.reportHostPowerState",
   serverGetBackgroundPolicy: "server.getBackgroundPolicy",
   serverGetUsageSummary: "server.getUsageSummary",
+  serverGetUsageContributors: "server.getUsageContributors",
   serverGetThreadUsage: "server.getThreadUsage",
   serverGetAgentTokenCost: "server.getAgentTokenCost",
   serverRefreshUsageRates: "server.refreshUsageRates",
@@ -702,6 +725,12 @@ export const WS_METHODS = {
   scheduledTasksRotateWebhookToken: "scheduledTasks.rotateWebhookToken",
   apiKeysManage: "apiKeys.manage",
   secretsAnswerRequest: "secrets.answerRequest",
+  e2eDevicesList: "e2eDevices.list",
+  e2eDevicesRemove: "e2eDevices.remove",
+  ownerPhonesList: "ownerPhones.list",
+  ownerPhonesRemove: "ownerPhones.remove",
+  ownerPhonesStartPairing: "ownerPhones.startPairing",
+  ownerPhonesClaim: "ownerPhones.claim",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
   scheduledTasksGetWebhookDelivery: "scheduledTasks.getWebhookDelivery",
 
@@ -988,10 +1017,10 @@ const WsServerRecordAutoModelFeedbackRpc = Rpc.make(WS_METHODS.serverRecordAutoM
   error: EnvironmentAuthorizationError,
 });
 
-/** Null when no decision model is set up, it is switched off, or none answered in time. */
+/** Without a decision, clients that requested local preferences can still use them. */
 const WsServerDecideAutoModelTaskRpc = Rpc.make(WS_METHODS.serverDecideAutoModelTask, {
   payload: AutoModelDecisionInput,
-  success: Schema.NullOr(AutoModelDecision),
+  success: Schema.NullOr(AutoModelAdvice),
   error: EnvironmentAuthorizationError,
 });
 
@@ -1001,6 +1030,40 @@ const WsServerGetBenchmarkFeedRpc = Rpc.make(WS_METHODS.serverGetBenchmarkFeed, 
   error: EnvironmentAuthorizationError,
 });
 
+const WsE2eDevicesListRpc = Rpc.make(WS_METHODS.e2eDevicesList, {
+  payload: Schema.Struct({}),
+  success: E2eDeviceListResult,
+  error: Schema.Union([E2eDeviceError, EnvironmentAuthorizationError]),
+});
+
+const WsE2eDevicesRemoveRpc = Rpc.make(WS_METHODS.e2eDevicesRemove, {
+  payload: E2eDeviceRemoveInput,
+  success: E2eDeviceRemoveResult,
+  error: Schema.Union([E2eDeviceError, EnvironmentAuthorizationError]),
+});
+const WsOwnerPhonesListRpc = Rpc.make(WS_METHODS.ownerPhonesList, {
+  payload: Schema.Struct({}),
+  success: OwnerPhoneListResult,
+  error: Schema.Union([OwnerPhoneError, EnvironmentAuthorizationError]),
+});
+
+const WsOwnerPhonesRemoveRpc = Rpc.make(WS_METHODS.ownerPhonesRemove, {
+  payload: OwnerPhoneRemoveInput,
+  success: OwnerPhoneRemoveResult,
+  error: Schema.Union([OwnerPhoneError, EnvironmentAuthorizationError]),
+});
+
+const WsOwnerPhonesStartPairingRpc = Rpc.make(WS_METHODS.ownerPhonesStartPairing, {
+  payload: Schema.Struct({}),
+  success: OwnerPhonePairingCode,
+  error: Schema.Union([OwnerPhoneError, EnvironmentAuthorizationError]),
+});
+
+const WsOwnerPhonesClaimRpc = Rpc.make(WS_METHODS.ownerPhonesClaim, {
+  payload: OwnerPhoneClaimInput,
+  success: OwnerPhoneClaimResult,
+  error: Schema.Union([OwnerPhoneError, EnvironmentAuthorizationError]),
+});
 const WsServerGetSettingsRpc = Rpc.make(WS_METHODS.serverGetSettings, {
   payload: Schema.Struct({}),
   success: ServerSettings,
@@ -1144,6 +1207,12 @@ const WsServerCheckOtlpEndpointRpc = Rpc.make(WS_METHODS.serverCheckOtlpEndpoint
   payload: OtlpEndpointCheckInput,
   success: OtlpEndpointCheckResult,
   error: EnvironmentAuthorizationError,
+});
+
+const WsServerGetUsageContributorsRpc = Rpc.make(WS_METHODS.serverGetUsageContributors, {
+  payload: UsageContributorsInput,
+  success: UsageContributors,
+  error: Schema.Union([EnvironmentAuthorizationError, UsageReadError]),
 });
 
 const WsServerGetThreadUsageRpc = Rpc.make(WS_METHODS.serverGetThreadUsage, {
@@ -1523,6 +1592,18 @@ const WsShellOpenInEditorRpc = Rpc.make(WS_METHODS.shellOpenInEditor, {
   error: Schema.Union([ExternalLauncherError, EnvironmentAuthorizationError]),
 });
 
+const WsShellMacAppStatusRpc = Rpc.make(WS_METHODS.shellMacAppStatus, {
+  payload: MacAppInput,
+  success: MacAppStatus,
+  error: Schema.Union([MacAppError, EnvironmentAuthorizationError]),
+});
+
+const WsShellOpenMacAppRpc = Rpc.make(WS_METHODS.shellOpenMacApp, {
+  payload: MacAppInput,
+  success: Schema.Struct({}),
+  error: Schema.Union([MacAppError, EnvironmentAuthorizationError]),
+});
+
 const WsFilesystemGetMetadataRpc = Rpc.make(WS_METHODS.filesystemGetMetadata, {
   payload: FilesystemGetMetadataInput,
   success: FilesystemGetMetadataResult,
@@ -1693,6 +1774,12 @@ const WsDraftsSubscribeRpc = Rpc.make(WS_METHODS.draftsSubscribe, {
 const WsDraftsWriteRpc = Rpc.make(WS_METHODS.draftsWrite, {
   payload: WriteDraft,
   success: Schema.Boolean,
+  error: Schema.Union([DraftSyncError, EnvironmentAuthorizationError]),
+});
+
+const WsComposerPersonalWordsRpc = Rpc.make(WS_METHODS.composerPersonalWords, {
+  payload: Schema.Struct({}),
+  success: ComposerPersonalWords,
   error: Schema.Union([DraftSyncError, EnvironmentAuthorizationError]),
 });
 
@@ -2201,6 +2288,15 @@ const WsOrchestrationV2GetArchivedShellSnapshotRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2GetThreadCatchUpRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.getThreadCatchUp,
+  {
+    payload: OrchestrationV2RpcSchemas.getThreadCatchUp.input,
+    success: OrchestrationV2RpcSchemas.getThreadCatchUp.output,
+    error: Schema.Union([OrchestrationV2GetThreadProjectionError, EnvironmentAuthorizationError]),
+  },
+);
+
 const WsOrchestrationV2GetThreadShellRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.getThreadShell, {
   payload: OrchestrationV2RpcSchemas.getThreadShell.input,
   success: OrchestrationV2RpcSchemas.getThreadShell.output,
@@ -2288,6 +2384,24 @@ const WsOrchestrationV2StartSubagentRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.s
   success: OrchestrationV2RpcSchemas.startSubagent.output,
   error: Schema.Union([OrchestrationV2StartSubagentError, EnvironmentAuthorizationError]),
 });
+
+const WsOrchestrationV2SubagentTakeoverSourcesRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.subagentTakeoverSources,
+  {
+    payload: OrchestrationV2RpcSchemas.subagentTakeoverSources.input,
+    success: OrchestrationV2RpcSchemas.subagentTakeoverSources.output,
+    error: Schema.Union([OrchestrationV2TakeOverSubagentsError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsOrchestrationV2TakeOverSubagentsRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.takeOverSubagents,
+  {
+    payload: OrchestrationV2RpcSchemas.takeOverSubagents.input,
+    success: OrchestrationV2RpcSchemas.takeOverSubagents.output,
+    error: Schema.Union([OrchestrationV2TakeOverSubagentsError, EnvironmentAuthorizationError]),
+  },
+);
 
 const WsOrchestrationV2SubscribeArchivedShellRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.subscribeArchivedShell,
@@ -2613,6 +2727,7 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsServerRetryResourceTelemetryRpc,
   WsServerCheckOtlpEndpointRpc,
   WsServerGetUsageSummaryRpc,
+  WsServerGetUsageContributorsRpc,
   WsServerGetThreadUsageRpc,
   WsServerGetAgentTokenCostRpc,
   WsServerRefreshUsageRatesRpc,
@@ -2628,6 +2743,12 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsScheduledTasksRotateWebhookTokenRpc,
   WsSecretsAnswerRequestRpc,
   WsApiKeysManageRpc,
+  WsE2eDevicesListRpc,
+  WsE2eDevicesRemoveRpc,
+  WsOwnerPhonesListRpc,
+  WsOwnerPhonesRemoveRpc,
+  WsOwnerPhonesStartPairingRpc,
+  WsOwnerPhonesClaimRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
   WsServerReportClientActivityRpc,
@@ -2686,6 +2807,8 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsProjectsWriteFileRpc,
   WsProjectsMutateRpc,
   WsShellOpenInEditorRpc,
+  WsShellMacAppStatusRpc,
+  WsShellOpenMacAppRpc,
   WsFilesystemBrowseRpc,
   WsFilesystemGetMetadataRpc,
   WsTerminalHandoffStatusRpc,
@@ -2715,6 +2838,7 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsOutsideAgentsCommandRpc,
   WsDraftsSubscribeRpc,
   WsDraftsWriteRpc,
+  WsComposerPersonalWordsRpc,
   WsNotesSubscribeRpc,
   WsNotesMutateRpc,
   WsSubagentRankingsSubscribeRpc,
@@ -2815,12 +2939,15 @@ const WsSessionRpcGroup = RpcGroup.make(
   WsOrchestrationV2SearchThreadRpc,
   WsOrchestrationV2SearchThreadStreamRpc,
   WsOrchestrationV2GetArchivedShellSnapshotRpc,
+  WsOrchestrationV2GetThreadCatchUpRpc,
   WsOrchestrationV2GetThreadShellRpc,
   WsOrchestrationV2GetThreadFamilyRpc,
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2StartSubagentRpc,
+  WsOrchestrationV2SubagentTakeoverSourcesRpc,
+  WsOrchestrationV2TakeOverSubagentsRpc,
   WsOrchestrationV2SubscribeArchivedShellRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,

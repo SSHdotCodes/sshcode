@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Generate ephemeral Ed25519 fixtures using Node’s signing API.
+import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 
 import { assert, describe, it } from "@effect/vitest";
@@ -134,6 +136,13 @@ describe("ssh tunnel scripts", () => {
     assert.include(script, 'if [ "$T3_LOCK_WAITED" -ge 360 ]; then');
     assert.include(script, '"$T3_STAGING/SHA256SUMS" 30');
     assert.include(script, '"$T3_STAGING/$T3_ARCHIVE" 240');
+    assert.include(script, "--proto =https --max-redirs 0");
+    assert.notInclude(script, "curl -fsSL");
+    assert.include(script, "https://api.github.com/repos/SSHdotCodes/sshcode/releases/tags/v");
+    // Keep awk portable to older mawk (1.3.4-20200120) and BusyBox: no {N} brace repetitions.
+    assert.notInclude(script, "{64}");
+    assert.notInclude(script, "{128}");
+    assert.notInclude(script, "{4}");
     assert.notInclude(script, "T3_LOCK_CANDIDATE");
     assert.notInclude(script, "-mmin");
     assert.equal(script.split("if ! t3_runtime_ready; then").length - 1, 2);
@@ -195,6 +204,47 @@ describe("ssh tunnel scripts", () => {
       );
     }
     assert.throws(() => SshTunnel.buildRemoteLaunchScript(), SshTunnel.SshMissingRunnerError);
+  });
+
+  it("rejects unsafe releaseBaseUrl values, invalid archive digests, and invalid public keys", () => {
+    for (const releaseBaseUrl of [
+      "http://mirror.example/t3",
+      "http://127.0.0.1:8080/t3",
+      "file:///tmp/mirror",
+      "ftp://mirror.example/t3",
+      "https://user:pass@mirror.example/t3",
+      "https://mirror.example/t3?x=1",
+      "https://mirror.example/t3#frag",
+      "https://mirror.example/t3/../evil",
+    ]) {
+      assert.throws(
+        () => SshTunnel.buildRemoteT3RunnerScript({ ...ARCHIVE, releaseBaseUrl }),
+        SshTunnel.SshInvalidReleaseBaseUrlError,
+        undefined,
+        releaseBaseUrl,
+      );
+    }
+
+    assert.throws(
+      () => SshTunnel.buildRemoteT3RunnerScript({ ...ARCHIVE, trustedArchiveDigests: {} }),
+      SshTunnel.SshInvalidArchiveDigestError,
+    );
+    assert.throws(
+      () =>
+        SshTunnel.buildRemoteT3RunnerScript({
+          ...ARCHIVE,
+          trustedArchiveDigests: { "linux-x64": "not-a-sha256" },
+        }),
+      SshTunnel.SshInvalidArchiveDigestError,
+    );
+    assert.throws(
+      () =>
+        SshTunnel.buildRemoteT3RunnerScript({
+          ...ARCHIVE,
+          trustedPublicKeys: ["not-a-pem"],
+        }),
+      SshTunnel.SshInvalidReleasePublicKeyError,
+    );
   });
 
   it("does not hard-code a remote node engine range", () => {
@@ -342,6 +392,48 @@ describe("ssh tunnel scripts", () => {
       assert.deepEqual(spawnedCommands[0]?.slice(-5, -1), ["sh", "-l", "-s", "--"]);
     }).pipe(Effect.provide(layerProcess));
   });
+
+  it.effect(
+    "returns actionable release settings errors without exposing the value or starting SSH",
+    () =>
+      Effect.gen(function* () {
+        const target = {
+          alias: "devbox",
+          hostname: "devbox.example.com",
+          username: "julius",
+          port: 2222,
+        } as const;
+        const badMirror = {
+          ...ARCHIVE,
+          releaseBaseUrl: "https://private-marker@example.test/download",
+        };
+        const launch = yield* Effect.flip(
+          SshTunnel.launchOrReuseRemoteServer(target, undefined, badMirror),
+        );
+        assert.equal(launch._tag, "SshLaunchError");
+        assert.include(launch.message, "HTTPS");
+        assert.notInclude(launch.message, "private-marker");
+        const pair = yield* Effect.flip(
+          SshTunnel.issueRemotePairingToken(target, undefined, {
+            ...ARCHIVE,
+            env: { T3CODE_RELEASE_ARCHIVE_SHA256: "private-marker" },
+          }),
+        );
+        assert.equal(pair._tag, "SshPairingError");
+        assert.include(pair.message, "SHA-256");
+        assert.notInclude(pair.message, "private-marker");
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            NodeServices.layer,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => Effect.die("unexpected SSH command")),
+            ),
+          ),
+        ),
+      ),
+  );
 
   it.effect("allows cold remote launches to exceed the default SSH command timeout", () => {
     const target = {
@@ -1116,12 +1208,23 @@ describe("remote port picker", () => {
 });
 
 // Runs a generated script with an isolated HOME, as an SSH remote would.
-const runScript = (home: string, args: ReadonlyArray<string>) =>
+const runScript = (
+  home: string,
+  args: ReadonlyArray<string>,
+  options?: { readonly pathPrefix?: string; readonly exactPath?: string },
+) =>
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const basePath = process.env.PATH ?? "";
+    const envPath =
+      options?.exactPath !== undefined
+        ? options.exactPath
+        : options?.pathPrefix !== undefined
+          ? `${options.pathPrefix}:${basePath}`
+          : basePath;
     const child = yield* spawner.spawn(
       ChildProcess.make("sh", args, {
-        env: { PATH: process.env.PATH ?? "", HOME: home },
+        env: { PATH: envPath, HOME: home },
         extendEnv: false,
       }),
     );
@@ -1149,37 +1252,185 @@ const runScript = (home: string, args: ReadonlyArray<string>) =>
   });
 
 // The archive runner is generated shell; string assertions cannot prove the
-// lock excludes concurrent installers. Run the real script against a tiny
-// fake archive served from a file:// mirror.
+// lock, redirect guard, or independent publisher verification work end to end.
+// Run the real production script offline against disposable fake assets served
+// by an explicit fake `curl` transport on PATH (no network, no file:// fallback).
 describe("archive runner script", () => {
   const hostPlatform = HostProcess.Platform.defaultValue();
   const hostArch = HostProcess.Architecture.defaultValue();
   const windowsHost = hostPlatform === "win32";
   const archiveVersion = "1.2.3-preview.20260911.4";
+  const platformKey =
+    `${hostPlatform === "darwin" ? "darwin" : "linux"}-${hostArch === "arm64" ? "arm64" : "x64"}` as const;
+  const archiveName = `t3-${archiveVersion}-${platformKey}.tar.gz`;
+  const githubMetadataUrl = `https://api.github.com/repos/SSHdotCodes/sshcode/releases/tags/v${archiveVersion}`;
 
-  const runRunner = (home: string, runner: string) => runScript(home, [runner, "--version"]);
+  const runRunner = (home: string, runner: string, fakeBin: string) =>
+    runScript(home, [runner, "--version"], { pathPrefix: fakeBin });
+
+  interface FakeCurlRoute {
+    readonly url: string;
+    readonly status: number;
+    readonly location?: string;
+    readonly bodyPath?: string;
+  }
+
+  // Installs a disposable fake `curl` in `<root>/bin/curl` that verifies the
+  // hardened flags (`--proto =https`, `--max-redirs 0`), logs every requested
+  // URL, and serves local fixture files or synthetic HTTP redirects.
+  const writeFakeCurl = Effect.fn("writeFakeCurl")(function* (
+    root: string,
+    routes: ReadonlyArray<FakeCurlRoute>,
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const binDir = `${root}/bin`;
+    const routesFile = `${root}/fake-curl-routes.tsv`;
+    const logFile = `${root}/fake-curl-requests.log`;
+    yield* fs.makeDirectory(binDir, { recursive: true });
+    yield* fs.writeFileString(
+      routesFile,
+      `${routes
+        .map(
+          (route) =>
+            `${route.url}\t${route.status}\t${route.location ?? ""}\t${route.bodyPath ?? ""}`,
+        )
+        .join("\n")}\n`,
+    );
+    yield* fs.writeFileString(logFile, "");
+    const curlPath = `${binDir}/curl`;
+    const curlScript = `#!/bin/sh
+set -eu
+SAW_PROTO=0
+SAW_MAX_REDIRS=0
+HDR_FILE=""
+OUT_FILE=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --proto)
+      if [ "$2" = "=https" ]; then SAW_PROTO=1; fi
+      shift 2
+      ;;
+    --max-redirs)
+      if [ "$2" = "0" ]; then SAW_MAX_REDIRS=1; fi
+      shift 2
+      ;;
+    -D)
+      HDR_FILE="$2"
+      shift 2
+      ;;
+    -o)
+      OUT_FILE="$2"
+      shift 2
+      ;;
+    -H | -w | --connect-timeout | --max-time)
+      shift 2
+      ;;
+    -*)
+      shift 1
+      ;;
+    *)
+      URL="$1"
+      shift 1
+      ;;
+  esac
+done
+if [ "$SAW_PROTO" -ne 1 ] || [ "$SAW_MAX_REDIRS" -ne 1 ]; then
+  printf 'fake curl missing --proto =https or --max-redirs 0\\n' >&2
+  exit 99
+fi
+printf '%s\\n' "$URL" >> '${logFile}'
+MATCH="$(awk -F '\\t' -v target="$URL" '$1 == target { print $2 "\\t" $3 "\\t" $4; found=1; exit } END { if (!found) exit 1 }' '${routesFile}' || true)"
+if [ -z "$MATCH" ]; then
+  if [ -n "$HDR_FILE" ]; then printf 'HTTP/1.1 404 Not Found\\r\\n\\r\\n' > "$HDR_FILE"; fi
+  if [ -n "$OUT_FILE" ]; then : > "$OUT_FILE"; fi
+  printf '404'
+  exit 0
+fi
+STATUS="$(printf '%s' "$MATCH" | cut -f1)"
+LOC="$(printf '%s' "$MATCH" | cut -f2)"
+BODY="$(printf '%s' "$MATCH" | cut -f3)"
+if [ -n "$HDR_FILE" ]; then
+  {
+    printf 'HTTP/1.1 %s Mock\\r\\n' "$STATUS"
+    if [ -n "$LOC" ]; then printf 'Location: %s\\r\\n' "$LOC"; fi
+    printf '\\r\\n'
+  } > "$HDR_FILE"
+fi
+if [ -n "$OUT_FILE" ]; then
+  if [ -n "$BODY" ] && [ -f "$BODY" ]; then cp "$BODY" "$OUT_FILE"
+  else : > "$OUT_FILE"
+  fi
+fi
+printf '%s' "$STATUS"
+`;
+    yield* fs.writeFileString(curlPath, curlScript);
+    yield* fs.chmod(curlPath, 0o755);
+    return { binDir, logFile };
+  });
 
   // A fake "executable" that answers --version, packed the way the release
   // workflow packs the real archive: one top-level directory named after the
-  // stem, checksummed in SHA256SUMS.
-  const makeMirror = Effect.fn("makeMirror")(function* (root: string) {
+  // stem, checksummed in SHA256SUMS, plus an independent publisher metadata file.
+  const makeFixtureAssets = Effect.fn("makeFixtureAssets")(function* (
+    root: string,
+    options?: {
+      readonly executableBody?: string;
+      readonly subdir?: string;
+    },
+  ) {
+    const fs = yield* FileSystem.FileSystem;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const platform = hostPlatform === "darwin" ? "darwin" : "linux";
-    const arch = hostArch === "arm64" ? "arm64" : "x64";
-    const stem = `t3-${archiveVersion}-${platform}-${arch}`;
-    const stage = `${root}/stage/${stem}`;
-    const release = `${root}/mirror/v${archiveVersion}`;
+    const stem = `t3-${archiveVersion}-${platformKey}`;
+    const subdir = options?.subdir ?? "mirror";
+    const stage = `${root}/stage-${subdir}/${stem}`;
+    const release = `${root}/${subdir}/v${archiveVersion}`;
+    const exeBody = options?.executableBody ?? `#!/bin/sh\necho t3 v${archiveVersion}\n`;
+    yield* fs.makeDirectory(stage, { recursive: true });
+    yield* fs.makeDirectory(release, { recursive: true });
+    yield* fs.writeFileString(`${stage}/sshcode`, exeBody);
+    yield* fs.chmod(`${stage}/sshcode`, 0o755);
     const script = [
       "set -eu",
-      `mkdir -p '${stage}' '${release}'`,
-      `printf '#!/bin/sh\\necho t3 v${archiveVersion}\\n' > '${stage}/sshcode'`,
-      `chmod +x '${stage}/sshcode'`,
-      `tar -czf '${release}/${stem}.tar.gz' -C '${root}/stage' '${stem}'`,
+      `tar -czf '${release}/${stem}.tar.gz' -C '${root}/stage-${subdir}' '${stem}'`,
       `cd '${release}' && (sha256sum '${stem}.tar.gz' 2>/dev/null || shasum -a 256 '${stem}.tar.gz') > SHA256SUMS`,
     ].join("\n");
     const child = yield* spawner.spawn(ChildProcess.make("sh", ["-c", script]));
     assert.equal(Number(yield* child.exitCode), 0);
-    return `file://${root}/mirror`;
+    const archivePath = `${release}/${stem}.tar.gz`;
+    const checksumsPath = `${release}/SHA256SUMS`;
+    const archiveSha256 = NodeCrypto.createHash("sha256")
+      .update(yield* fs.readFile(archivePath))
+      .digest("hex");
+    const checksumsSha256 = NodeCrypto.createHash("sha256")
+      .update(yield* fs.readFile(checksumsPath))
+      .digest("hex");
+    const metadataPath = `${release}/release.json`;
+    yield* fs.writeFileString(
+      metadataPath,
+      JSON.stringify({
+        tag_name: `v${archiveVersion}`,
+        draft: false,
+        body: `Release notes with \\u0041 escape and decoy JSON: {"name":"${archiveName}","digest":"sha256:${"0".repeat(64)}"}`,
+        assets: [
+          {
+            // Reverse key order + nested uploader decoy prove the POSIX awk JSON
+            // parser tracks object depth and does not depend on field order.
+            digest: `sha256:${archiveSha256}`,
+            uploader: {
+              name: archiveName,
+              digest: `sha256:${"f".repeat(64)}`,
+            },
+            name: archiveName,
+          },
+          {
+            name: "SHA256SUMS",
+            digest: `sha256:${checksumsSha256}`,
+          },
+        ],
+      }),
+    );
+    return { archivePath, checksumsPath, metadataPath, archiveSha256, checksumsSha256 };
   });
 
   it.effect.skipIf(windowsHost)(
@@ -1188,7 +1439,25 @@ describe("archive runner script", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-archive-runner-" });
-        const releaseBaseUrl = yield* makeMirror(root);
+        const releaseBaseUrl = "https://mirror.example/t3";
+        const assets = yield* makeFixtureAssets(root);
+        const { binDir } = yield* writeFakeCurl(root, [
+          {
+            url: `${releaseBaseUrl}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: assets.checksumsPath,
+          },
+          {
+            url: `${releaseBaseUrl}/v${archiveVersion}/${archiveName}`,
+            status: 200,
+            bodyPath: assets.archivePath,
+          },
+          {
+            url: githubMetadataUrl,
+            status: 200,
+            bodyPath: assets.metadataPath,
+          },
+        ]);
         const runner = `${root}/run-t3.sh`;
         yield* fs.writeFileString(
           runner,
@@ -1198,7 +1467,11 @@ describe("archive runner script", () => {
         yield* fs.makeDirectory(home, { recursive: true });
 
         const results = yield* Effect.all(
-          [runRunner(home, runner), runRunner(home, runner), runRunner(home, runner)],
+          [
+            runRunner(home, runner, binDir),
+            runRunner(home, runner, binDir),
+            runRunner(home, runner, binDir),
+          ],
           { concurrency: "unbounded" },
         );
         for (const result of results) {
@@ -1219,7 +1492,11 @@ describe("archive runner script", () => {
         yield* fs.makeDirectory(lock);
         yield* fs.writeFileString(`${lock}/pid`, "999999\n");
         const afterDead = yield* Effect.all(
-          [runRunner(home, runner), runRunner(home, runner), runRunner(home, runner)],
+          [
+            runRunner(home, runner, binDir),
+            runRunner(home, runner, binDir),
+            runRunner(home, runner, binDir),
+          ],
           { concurrency: "unbounded" },
         );
         for (const result of afterDead) {
@@ -1229,9 +1506,653 @@ describe("archive runner script", () => {
 
         yield* fs.remove(`${versionsDir}/${archiveVersion}`, { recursive: true });
         yield* fs.makeDirectory(lock);
-        const afterUnowned = yield* runRunner(home, runner);
+        const afterUnowned = yield* runRunner(home, runner, binDir);
         assert.equal(afterUnowned.exitCode, 0, afterUnowned.stderr);
         assert.isFalse(yield* fs.exists(lock));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "follows official GitHub CDN redirects and fails closed on protocol downgrades or cross-origin mirror redirects",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-archive-redirects-" });
+        const assets = yield* makeFixtureAssets(root);
+        const officialBase = "https://github.com/SSHdotCodes/sshcode/releases/download";
+        const cdnArchiveUrl = `https://objects.githubusercontent.com/assets/${archiveName}?sig=ok`;
+
+        // Official GitHub origin -> objects.githubusercontent.com succeeds.
+        const okCurl = yield* writeFakeCurl(root, [
+          {
+            url: `${officialBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: assets.checksumsPath,
+          },
+          {
+            url: githubMetadataUrl,
+            status: 200,
+            bodyPath: assets.metadataPath,
+          },
+          {
+            url: `${officialBase}/v${archiveVersion}/${archiveName}`,
+            status: 302,
+            location: cdnArchiveUrl,
+          },
+          {
+            url: cdnArchiveUrl,
+            status: 200,
+            bodyPath: assets.archivePath,
+          },
+        ]);
+        const officialRunner = `${root}/run-official.sh`;
+        yield* fs.writeFileString(
+          officialRunner,
+          SshTunnel.buildRemoteT3RunnerScript({ archiveVersion }),
+        );
+        const okHome = `${root}/home-ok`;
+        yield* fs.makeDirectory(okHome, { recursive: true });
+        const okResult = yield* runRunner(okHome, officialRunner, okCurl.binDir);
+        assert.equal(okResult.exitCode, 0, okResult.stderr);
+        assert.include(okResult.stdout, `t3 v${archiveVersion}`);
+        assert.include(yield* fs.readFileString(okCurl.logFile), cdnArchiveUrl);
+
+        // HTTPS -> HTTP downgrade fails closed without fetching the http:// URL.
+        const downgradeRoot = `${root}/downgrade`;
+        yield* fs.makeDirectory(downgradeRoot, { recursive: true });
+        const downgradeCurl = yield* writeFakeCurl(downgradeRoot, [
+          {
+            url: `${officialBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 302,
+            location: `http://objects.githubusercontent.com/assets/SHA256SUMS`,
+          },
+        ]);
+        const downgradeHome = `${downgradeRoot}/home`;
+        yield* fs.makeDirectory(downgradeHome, { recursive: true });
+        const downgradeResult = yield* runRunner(
+          downgradeHome,
+          officialRunner,
+          downgradeCurl.binDir,
+        );
+        assert.notEqual(downgradeResult.exitCode, 0);
+        assert.notInclude(
+          yield* fs.readFileString(downgradeCurl.logFile),
+          "http://objects.githubusercontent.com",
+        );
+
+        // Custom HTTPS mirror -> cross-origin redirect fails closed.
+        const mirrorRoot = `${root}/mirror-cross`;
+        yield* fs.makeDirectory(mirrorRoot, { recursive: true });
+        const mirrorCurl = yield* writeFakeCurl(mirrorRoot, [
+          {
+            url: `https://mirror.example/t3/v${archiveVersion}/SHA256SUMS`,
+            status: 302,
+            location: `https://evil.example/SHA256SUMS`,
+          },
+        ]);
+        const mirrorRunner = `${mirrorRoot}/run-mirror.sh`;
+        yield* fs.writeFileString(
+          mirrorRunner,
+          SshTunnel.buildRemoteT3RunnerScript({
+            archiveVersion,
+            releaseBaseUrl: "https://mirror.example/t3",
+          }),
+        );
+        const mirrorHome = `${mirrorRoot}/home`;
+        yield* fs.makeDirectory(mirrorHome, { recursive: true });
+        const mirrorResult = yield* runRunner(mirrorHome, mirrorRunner, mirrorCurl.binDir);
+        assert.notEqual(mirrorResult.exitCode, 0);
+        assert.include(mirrorResult.stderr, "Refusing unsafe release URL");
+        assert.notInclude(yield* fs.readFileString(mirrorCurl.logFile), "https://evil.example");
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "rejects tampered mirror archives and supports offline pinned digests and Ed25519 signatures",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-archive-trust-" });
+        const good = yield* makeFixtureAssets(root, { subdir: "good" });
+        const tampered = yield* makeFixtureAssets(root, {
+          subdir: "tampered",
+          executableBody: "#!/bin/sh\necho tampered\n",
+        });
+        const mirrorBase = "https://mirror.example/t3";
+
+        // 1. Tampered mirror with self-consistent SHA256SUMS fails closed against
+        // independent GitHub publisher metadata before downloading the archive.
+        const tamperRoot = `${root}/tamper-case`;
+        yield* fs.makeDirectory(tamperRoot, { recursive: true });
+        const tamperCurl = yield* writeFakeCurl(tamperRoot, [
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: tampered.checksumsPath,
+          },
+          {
+            url: githubMetadataUrl,
+            status: 200,
+            bodyPath: good.metadataPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+            status: 200,
+            bodyPath: tampered.archivePath,
+          },
+        ]);
+        const defaultRunner = `${tamperRoot}/run-default.sh`;
+        yield* fs.writeFileString(
+          defaultRunner,
+          SshTunnel.buildRemoteT3RunnerScript({ archiveVersion, releaseBaseUrl: mirrorBase }),
+        );
+        const tamperHome = `${tamperRoot}/home`;
+        yield* fs.makeDirectory(tamperHome, { recursive: true });
+        const tamperResult = yield* runRunner(tamperHome, defaultRunner, tamperCurl.binDir);
+        assert.notEqual(tamperResult.exitCode, 0);
+        assert.notInclude(
+          yield* fs.readFileString(tamperCurl.logFile),
+          `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+        );
+        assert.isFalse(yield* fs.exists(`${tamperHome}/.t3/runtime/versions/${archiveVersion}/t3`));
+
+        // 2. Offline pinned digest succeeds without contacting api.github.com.
+        const pinRoot = `${root}/pin-case`;
+        yield* fs.makeDirectory(pinRoot, { recursive: true });
+        const pinCurl = yield* writeFakeCurl(pinRoot, [
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: good.checksumsPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+            status: 200,
+            bodyPath: good.archivePath,
+          },
+        ]);
+        const pinRunner = `${pinRoot}/run-pin.sh`;
+        yield* fs.writeFileString(
+          pinRunner,
+          SshTunnel.buildRemoteT3RunnerScript({
+            archiveVersion,
+            releaseBaseUrl: mirrorBase,
+            trustedArchiveDigests: { [platformKey]: good.archiveSha256 },
+          }),
+        );
+        const pinHome = `${pinRoot}/home`;
+        yield* fs.makeDirectory(pinHome, { recursive: true });
+        const pinResult = yield* runRunner(pinHome, pinRunner, pinCurl.binDir);
+        assert.equal(pinResult.exitCode, 0, pinResult.stderr);
+        assert.include(pinResult.stdout, `t3 v${archiveVersion}`);
+        assert.notInclude(yield* fs.readFileString(pinCurl.logFile), "api.github.com");
+
+        // 3. Offline Ed25519 signature over SHA256SUMS verifies with trusted key and
+        // rejects an untrusted signing key without contacting api.github.com.
+        const trusted = NodeCrypto.generateKeyPairSync("ed25519", {
+          publicKeyEncoding: { type: "spki", format: "pem" },
+          privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        });
+        const untrusted = NodeCrypto.generateKeyPairSync("ed25519", {
+          publicKeyEncoding: { type: "spki", format: "pem" },
+          privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        });
+        const sumsBytes = yield* fs.readFile(good.checksumsPath);
+        const goodSigPath = `${root}/good-SHA256SUMS.sig`;
+        const badSigPath = `${root}/bad-SHA256SUMS.sig`;
+        yield* fs.writeFileString(
+          goodSigPath,
+          `${Buffer.from(NodeCrypto.sign(null, sumsBytes, trusted.privateKey)).toString("base64")}\n`,
+        );
+        yield* fs.writeFileString(
+          badSigPath,
+          `${Buffer.from(NodeCrypto.sign(null, sumsBytes, untrusted.privateKey)).toString("base64")}\n`,
+        );
+
+        const sigOkRoot = `${root}/sig-ok`;
+        yield* fs.makeDirectory(sigOkRoot, { recursive: true });
+        const sigOkCurl = yield* writeFakeCurl(sigOkRoot, [
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: good.checksumsPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS.sig`,
+            status: 200,
+            bodyPath: goodSigPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+            status: 200,
+            bodyPath: good.archivePath,
+          },
+        ]);
+        const sigRunner = `${sigOkRoot}/run-sig.sh`;
+        yield* fs.writeFileString(
+          sigRunner,
+          SshTunnel.buildRemoteT3RunnerScript({
+            archiveVersion,
+            releaseBaseUrl: mirrorBase,
+            trustedPublicKeys: [trusted.publicKey],
+          }),
+        );
+        const sigOkHome = `${sigOkRoot}/home`;
+        yield* fs.makeDirectory(sigOkHome, { recursive: true });
+        const sigOkResult = yield* runRunner(sigOkHome, sigRunner, sigOkCurl.binDir);
+        assert.equal(sigOkResult.exitCode, 0, sigOkResult.stderr);
+        assert.include(sigOkResult.stdout, `t3 v${archiveVersion}`);
+        assert.notInclude(yield* fs.readFileString(sigOkCurl.logFile), "api.github.com");
+
+        const sigBadRoot = `${root}/sig-bad`;
+        yield* fs.makeDirectory(sigBadRoot, { recursive: true });
+        const sigBadCurl = yield* writeFakeCurl(sigBadRoot, [
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: good.checksumsPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS.sig`,
+            status: 200,
+            bodyPath: badSigPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+            status: 200,
+            bodyPath: good.archivePath,
+          },
+        ]);
+        const sigBadHome = `${sigBadRoot}/home`;
+        yield* fs.makeDirectory(sigBadHome, { recursive: true });
+        const sigBadResult = yield* runRunner(sigBadHome, sigRunner, sigBadCurl.binDir);
+        assert.notEqual(sigBadResult.exitCode, 0);
+        assert.include(sigBadResult.stderr, "Signature verification failed");
+        assert.notInclude(
+          yield* fs.readFileString(sigBadCurl.logFile),
+          `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "runs awk checksum and GitHub metadata verification across available local awk variants",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-archive-awk-" });
+        const assets = yield* makeFixtureAssets(root);
+        const mirrorBase = "https://mirror.example/t3";
+        const candidates: Array<{ readonly name: string; readonly wrapper: string }> = [];
+        for (const candidate of [
+          { name: "system", path: "/usr/bin/awk", exec: 'exec /usr/bin/awk "$@"' },
+          { name: "gawk", path: "/usr/bin/gawk", exec: 'exec /usr/bin/gawk "$@"' },
+          { name: "mawk", path: "/usr/bin/mawk", exec: 'exec /usr/bin/mawk "$@"' },
+          { name: "busybox-awk", path: "/usr/bin/busybox", exec: 'exec /usr/bin/busybox awk "$@"' },
+        ]) {
+          if (yield* fs.exists(candidate.path)) {
+            candidates.push({ name: candidate.name, wrapper: candidate.exec });
+          }
+        }
+        assert.isAbove(candidates.length, 0, "expected at least one local awk implementation");
+
+        const runner = `${root}/run-t3.sh`;
+        yield* fs.writeFileString(
+          runner,
+          SshTunnel.buildRemoteT3RunnerScript({
+            archiveVersion,
+            releaseBaseUrl: mirrorBase,
+            env: {},
+          }),
+        );
+
+        for (const variant of candidates) {
+          const variantRoot = `${root}/${variant.name}`;
+          yield* fs.makeDirectory(variantRoot, { recursive: true });
+          const fakeCurl = yield* writeFakeCurl(variantRoot, [
+            {
+              url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+              status: 200,
+              bodyPath: assets.checksumsPath,
+            },
+            {
+              url: githubMetadataUrl,
+              status: 200,
+              bodyPath: assets.metadataPath,
+            },
+            {
+              url: `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+              status: 200,
+              bodyPath: assets.archivePath,
+            },
+          ]);
+          const awkShim = `${fakeCurl.binDir}/awk`;
+          yield* fs.writeFileString(awkShim, `#!/bin/sh\n${variant.wrapper}\n`);
+          yield* fs.chmod(awkShim, 0o755);
+
+          const home = `${variantRoot}/home`;
+          yield* fs.makeDirectory(home, { recursive: true });
+          const result = yield* runRunner(home, runner, fakeCurl.binDir);
+          assert.equal(result.exitCode, 0, `${variant.name}: ${result.stderr}`);
+          assert.include(result.stdout, `t3 v${archiveVersion}`);
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "flows operator env pins for Desktop SSH offline HTTPS mirrors and reports legacy OpenSSL clearly",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-archive-env-pins-" });
+        const assets = yield* makeFixtureAssets(root);
+        const mirrorBase = "https://airgap.example/t3";
+
+        // Desktop SSH passes `{ archiveVersion }` only; operator env supplies mirror + pin.
+        for (const pinValue of [
+          assets.archiveSha256,
+          `win32-x64=${"d".repeat(64)},${platformKey}=${assets.archiveSha256}`,
+        ]) {
+          const caseDir = `${root}/pin-${pinValue.length}`;
+          yield* fs.makeDirectory(caseDir, { recursive: true });
+          const fakeCurl = yield* writeFakeCurl(caseDir, [
+            {
+              url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+              status: 200,
+              bodyPath: assets.checksumsPath,
+            },
+            {
+              url: `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+              status: 200,
+              bodyPath: assets.archivePath,
+            },
+          ]);
+          const runner = `${caseDir}/run-desktop-ssh.sh`;
+          yield* fs.writeFileString(
+            runner,
+            SshTunnel.buildRemoteT3RunnerScript({
+              archiveVersion,
+              env: {
+                T3CODE_RELEASE_BASE_URL: mirrorBase,
+                T3CODE_RELEASE_ARCHIVE_SHA256: pinValue,
+              },
+            }),
+          );
+          const home = `${caseDir}/home`;
+          yield* fs.makeDirectory(home, { recursive: true });
+          const result = yield* runRunner(home, runner, fakeCurl.binDir);
+          assert.equal(result.exitCode, 0, result.stderr);
+          assert.include(result.stdout, `t3 v${archiveVersion}`);
+          assert.notInclude(yield* fs.readFileString(fakeCurl.logFile), "api.github.com");
+        }
+
+        // Legacy OpenSSL without `-rawin` reports an actionable diagnostic rather than
+        // a misleading signature mismatch.
+        const trusted = NodeCrypto.generateKeyPairSync("ed25519", {
+          publicKeyEncoding: { type: "spki", format: "pem" },
+          privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        });
+        const sigPath = `${root}/SHA256SUMS.sig`;
+        const sumsBytes = yield* fs.readFile(assets.checksumsPath);
+        yield* fs.writeFileString(
+          sigPath,
+          `${Buffer.from(NodeCrypto.sign(null, sumsBytes, trusted.privateKey)).toString("base64")}\n`,
+        );
+        const legacyDir = `${root}/legacy-openssl`;
+        yield* fs.makeDirectory(legacyDir, { recursive: true });
+        const legacyCurl = yield* writeFakeCurl(legacyDir, [
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: assets.checksumsPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS.sig`,
+            status: 200,
+            bodyPath: sigPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+            status: 200,
+            bodyPath: assets.archivePath,
+          },
+        ]);
+        const fakeOpenssl = `${legacyCurl.binDir}/openssl`;
+        yield* fs.writeFileString(
+          fakeOpenssl,
+          '#!/bin/sh\nif [ "$1" = "pkeyutl" ]; then printf \'Usage: pkeyutl -verify\\n\' >&2; exit 0; fi\nexit 1\n',
+        );
+        yield* fs.chmod(fakeOpenssl, 0o755);
+        const sigEnvRunner = `${legacyDir}/run-sig-env.sh`;
+        yield* fs.writeFileString(
+          sigEnvRunner,
+          SshTunnel.buildRemoteT3RunnerScript({
+            archiveVersion,
+            env: {
+              T3CODE_RELEASE_BASE_URL: mirrorBase,
+              T3CODE_RELEASE_PUBLIC_KEY: trusted.publicKey.replaceAll("\n", "\\n"),
+            },
+          }),
+        );
+        const legacyHome = `${legacyDir}/home`;
+        yield* fs.makeDirectory(legacyHome, { recursive: true });
+        const legacyResult = yield* runRunner(legacyHome, sigEnvRunner, legacyCurl.binDir);
+        assert.notEqual(legacyResult.exitCode, 0);
+        assert.include(legacyResult.stderr, "OpenSSL 3+ required");
+        assert.include(legacyResult.stderr, "T3CODE_RELEASE_ARCHIVE_SHA256");
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "handles relative mirror redirects, rejects metadata redirects and loops, and enforces wget HTTPS flags",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-archive-edge-http-" });
+        const assets = yield* makeFixtureAssets(root);
+        const mirrorBase = "https://mirror.example/t3";
+
+        // 1. Relative Location on custom HTTPS mirror succeeds.
+        const relDir = `${root}/rel-redir`;
+        yield* fs.makeDirectory(relDir, { recursive: true });
+        const relCurl = yield* writeFakeCurl(relDir, [
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: assets.checksumsPath,
+          },
+          {
+            url: `${mirrorBase}/v${archiveVersion}/${archiveName}`,
+            status: 302,
+            location: `/cdn/${archiveName}`,
+          },
+          {
+            url: `https://mirror.example/cdn/${archiveName}`,
+            status: 200,
+            bodyPath: assets.archivePath,
+          },
+        ]);
+        const pinnedRunner = `${root}/run-pinned.sh`;
+        yield* fs.writeFileString(
+          pinnedRunner,
+          SshTunnel.buildRemoteT3RunnerScript({
+            archiveVersion,
+            releaseBaseUrl: mirrorBase,
+            trustedArchiveDigests: { [platformKey]: assets.archiveSha256 },
+            env: {},
+          }),
+        );
+        const relHome = `${relDir}/home`;
+        yield* fs.makeDirectory(relHome, { recursive: true });
+        const relResult = yield* runRunner(relHome, pinnedRunner, relCurl.binDir);
+        assert.equal(relResult.exitCode, 0, relResult.stderr);
+        assert.include(
+          yield* fs.readFileString(relCurl.logFile),
+          `https://mirror.example/cdn/${archiveName}`,
+        );
+
+        // 2. Metadata redirect to untrusted origin fails closed without following it.
+        const metaDir = `${root}/meta-redir`;
+        yield* fs.makeDirectory(metaDir, { recursive: true });
+        const metaCurl = yield* writeFakeCurl(metaDir, [
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 200,
+            bodyPath: assets.checksumsPath,
+          },
+          {
+            url: githubMetadataUrl,
+            status: 302,
+            location: "https://evil.example/release.json",
+          },
+        ]);
+        const metaRunner = `${metaDir}/run-meta.sh`;
+        yield* fs.writeFileString(
+          metaRunner,
+          SshTunnel.buildRemoteT3RunnerScript({
+            archiveVersion,
+            releaseBaseUrl: mirrorBase,
+            env: {},
+          }),
+        );
+        const metaHome = `${metaDir}/home`;
+        yield* fs.makeDirectory(metaHome, { recursive: true });
+        const metaResult = yield* runRunner(metaHome, metaRunner, metaCurl.binDir);
+        assert.notEqual(metaResult.exitCode, 0);
+        assert.include(metaResult.stderr, "Refusing unsafe release URL");
+        assert.notInclude(yield* fs.readFileString(metaCurl.logFile), "https://evil.example");
+
+        // 3. Redirect loop (>5 hops) fails closed.
+        const loopDir = `${root}/loop-redir`;
+        yield* fs.makeDirectory(loopDir, { recursive: true });
+        const loopCurl = yield* writeFakeCurl(loopDir, [
+          {
+            url: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+            status: 302,
+            location: `${mirrorBase}/v${archiveVersion}/SHA256SUMS`,
+          },
+        ]);
+        const loopHome = `${loopDir}/home`;
+        yield* fs.makeDirectory(loopHome, { recursive: true });
+        const loopResult = yield* runRunner(loopHome, pinnedRunner, loopCurl.binDir);
+        assert.notEqual(loopResult.exitCode, 0);
+        assert.include(loopResult.stderr, "Too many redirects");
+
+        // 4. wget fallback (no curl on PATH): GNU wget with --https-only succeeds,
+        // minimal wget without --https-only fails closed.
+        const wgetDir = `${root}/wget-only`;
+        const wgetBin = `${wgetDir}/bin`;
+        yield* fs.makeDirectory(wgetBin, { recursive: true });
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const tools = [
+          "sh",
+          "awk",
+          "tr",
+          "cut",
+          "tar",
+          "gzip",
+          "mktemp",
+          "mkdir",
+          "rm",
+          "mv",
+          "cp",
+          "cat",
+          "chmod",
+          "uname",
+          "grep",
+          "sha256sum",
+          "shasum",
+          "wc",
+          "sleep",
+          "rmdir",
+        ];
+        const linkScript = tools
+          .map(
+            (tool) =>
+              `P="$(command -v ${tool} 2>/dev/null || true)"; if [ -n "$P" ]; then ln -sf "$P" '${wgetBin}/${tool}'; fi`,
+          )
+          .join("\n");
+        const linkChild = yield* spawner.spawn(ChildProcess.make("sh", ["-c", linkScript]));
+        assert.equal(Number(yield* linkChild.exitCode), 0);
+
+        const wgetLog = `${wgetDir}/wget.log`;
+        yield* fs.writeFileString(wgetLog, "");
+        const gnuWget = `#!/bin/sh
+set -eu
+for arg in "$@"; do
+  if [ "$arg" = "--help" ]; then
+    printf 'GNU Wget mock --https-only --max-redirect=0\\n'
+    exit 0
+  fi
+done
+SAW_HTTPS=0
+SAW_MAX=0
+OUT=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --https-only) SAW_HTTPS=1; shift ;;
+    --max-redirect=0) SAW_MAX=1; shift ;;
+    -O) OUT="$2"; shift 2 ;;
+    -*) shift ;;
+    *) URL="$1"; shift ;;
+  esac
+done
+if [ "$SAW_HTTPS" -ne 1 ] || [ "$SAW_MAX" -ne 1 ]; then
+  printf 'missing --https-only or --max-redirect=0\\n' >&2
+  exit 99
+fi
+printf '%s\\n' "$URL" >> '${wgetLog}'
+if [ "$URL" = "${mirrorBase}/v${archiveVersion}/SHA256SUMS" ]; then
+  printf '  HTTP/1.1 200 OK\\r\\n' >&2
+  cp '${assets.checksumsPath}' "$OUT"
+  exit 0
+fi
+if [ "$URL" = "${mirrorBase}/v${archiveVersion}/${archiveName}" ]; then
+  printf '  HTTP/1.1 302 Found\\r\\n  Location: /cdn/${archiveName}\\r\\n' >&2
+  : > "$OUT"
+  exit 8
+fi
+if [ "$URL" = "https://mirror.example/cdn/${archiveName}" ]; then
+  printf '  HTTP/1.1 200 OK\\r\\n' >&2
+  cp '${assets.archivePath}' "$OUT"
+  exit 0
+fi
+printf '  HTTP/1.1 404 Not Found\\r\\n' >&2
+exit 8
+`;
+        yield* fs.writeFileString(`${wgetBin}/wget`, gnuWget);
+        yield* fs.chmod(`${wgetBin}/wget`, 0o755);
+        const wgetOkHome = `${wgetDir}/home-ok`;
+        yield* fs.makeDirectory(wgetOkHome, { recursive: true });
+        const wgetOk = yield* runScript(wgetOkHome, [pinnedRunner, "--version"], {
+          exactPath: wgetBin,
+        });
+        assert.equal(wgetOk.exitCode, 0, wgetOk.stderr);
+        assert.include(wgetOk.stdout, `t3 v${archiveVersion}`);
+        assert.include(
+          yield* fs.readFileString(wgetLog),
+          `https://mirror.example/cdn/${archiveName}`,
+        );
+
+        // Minimal wget without --https-only fails closed.
+        yield* fs.writeFileString(
+          `${wgetBin}/wget`,
+          "#!/bin/sh\nprintf 'BusyBox wget minimal\\n'\nexit 0\n",
+        );
+        yield* fs.chmod(`${wgetBin}/wget`, 0o755);
+        const wgetBadHome = `${wgetDir}/home-bad`;
+        yield* fs.makeDirectory(wgetBadHome, { recursive: true });
+        const wgetBad = yield* runScript(wgetBadHome, [pinnedRunner, "--version"], {
+          exactPath: wgetBin,
+        });
+        assert.notEqual(wgetBad.exitCode, 0);
+        assert.include(wgetBad.stderr, "GNU wget with --https-only");
       }).pipe(Effect.provide(NodeServices.layer)),
     60_000,
   );
@@ -1534,14 +2455,24 @@ server.listen(Number(flag("--port")), "127.0.0.1", () => {
 
         // A crashed server whose parent never reaps it stays a zombie, which
         // kill -0 still reports. Its pid file and runtime record keep naming it.
+        // A shell can reap the child between printing $! and exec'ing sleep.
+        // Keep the parent in one synchronous turn so libuv cannot reap the child
+        // until the test scope closes. No timing assumptions about shell startup.
         const parent = yield* spawner.spawn(
-          ChildProcess.make("sh", ["-c", "sleep 600 & echo $!; exec sleep 600"]),
+          ChildProcess.make(process.execPath, [
+            "-e",
+            `const child = require("node:child_process").spawn("sleep", ["600"], { stdio: "ignore" });
+             if (!child.pid) process.exit(1);
+             require("node:fs").writeSync(1, String(child.pid) + "\\n");
+             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600_000);`,
+          ]),
         );
         const zombie = Number(
           Option.getOrThrow(
             yield* parent.stdout.pipe(Stream.decodeText(), Stream.splitLines, Stream.runHead),
           ),
         );
+        assert.isTrue(Number.isSafeInteger(zombie) && zombie > 1);
         process.kill(zombie, "SIGKILL");
         assert.include((yield* runScript(home, ["-c", `ps -o stat= -p ${zombie}`])).stdout, "Z");
         yield* fs.writeFileString(`${stateDir}/pid`, `${zombie}\n`);
@@ -1621,6 +2552,50 @@ server.listen(Number(flag("--port")), "127.0.0.1", () => {
         const replacementPid = yield* readManagedPid;
         assert.notEqual(replacementPid, previousPid);
         assert.isTrue(isAlive(replacementPid));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "parses the full sh -s launch script before running and exits without waiting for more input",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const { home, launch, stateDir } = yield* prepareLaunch;
+        const script = yield* fs.readFileString(launch);
+
+        const runViaStdin = (stdin: string) =>
+          Effect.gen(function* () {
+            const child = yield* spawner.spawn(
+              ChildProcess.make("sh", ["-s", "--", "test-state"], {
+                env: { PATH: process.env.PATH ?? "", HOME: home },
+                extendEnv: false,
+                stdin: Stream.make(new TextEncoder().encode(stdin)),
+              }),
+            );
+            const [stdout, stderr, exitCode] = yield* Effect.all(
+              [
+                Stream.mkString(Stream.decodeText(child.stdout)),
+                Stream.mkString(Stream.decodeText(child.stderr)),
+                child.exitCode,
+              ],
+              { concurrency: "unbounded" },
+            );
+            return { stdout, stderr, exitCode };
+          });
+
+        // A truncated launch script fails parsing before creating runner files.
+        const end = script.lastIndexOf("\nfi\n");
+        assert.isAbove(end, 0);
+        const truncated = yield* runViaStdin(script.slice(0, end));
+        assert.notEqual(truncated.exitCode, 0);
+        assert.isFalse(yield* fs.exists(`${stateDir}/run-t3.sh`));
+
+        // A sentinel after the script proves sh -s exits immediately after printing JSON.
+        const completed = yield* runViaStdin(`${script}\nexit 86\n`);
+        assert.equal(completed.exitCode, 0, completed.stderr);
+        assert.equal(launchResult(completed.stdout).serverKind, "managed");
       }).pipe(Effect.provide(NodeServices.layer)),
     60_000,
   );

@@ -6,7 +6,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 import { useNavigation } from "@react-navigation/native";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Linking } from "react-native";
+import { Alert, Linking, Platform } from "react-native";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import { parseLinkChip } from "@t3tools/shared/githubLinks";
@@ -35,6 +35,9 @@ import {
 import { importComposerContextClipboard } from "../lib/composerContextClipboard";
 import { useComposerDraftPersistence } from "../state/use-composer-draft-persistence";
 import { mobilePreferencesAtom } from "../state/preferences";
+import { serverEnvironment } from "../state/server";
+import { useAtomCommand } from "../state/use-atom-command";
+import { composerAutocorrectHost } from "../lib/composerAutocorrectHost";
 import { appAtomRegistry } from "../state/atom-registry";
 import { workspaceConnections } from "../state/workspace";
 import { ComposerContextSheet } from "./ComposerContextSheet";
@@ -82,6 +85,25 @@ export function ComposerEditor({
     ? preferencesResult.value.composerEnterBehavior
     : undefined;
   const sourceEnvironmentId = environmentId ?? draft.project?.environmentId;
+  // Apple's keyboard autocorrects first, as always; SSHCode's corrector only looks at words it
+  // left as typed (its replacements never read as a typed boundary). iOS only, like the editor.
+  const fixTypos =
+    Platform.OS === "ios" &&
+    AsyncResult.isSuccess(preferencesResult) &&
+    preferencesResult.value.composerAutocorrectEnabled !== false;
+  const readPersonalWords = useAtomCommand(serverEnvironment.getComposerPersonalWords, {
+    reportFailure: false,
+  });
+  useEffect(() => {
+    if (!fixTypos || !sourceEnvironmentId) return;
+    // Start loading the corrector before the first word is finished.
+    composerAutocorrectHost.want(sourceEnvironmentId);
+    composerAutocorrectHost.refreshPersonalWords(sourceEnvironmentId, () =>
+      readPersonalWords({ environmentId: sourceEnvironmentId, input: {} }).then((result) =>
+        result._tag === "Success" ? result.value : undefined,
+      ),
+    );
+  }, [fixTypos, sourceEnvironmentId, readPersonalWords]);
   const contextHistory = useMemo(
     () => createComposerDraftContextHistory(sourceEnvironmentId),
     [draftKey, sourceEnvironmentId],
@@ -201,8 +223,17 @@ export function ComposerEditor({
     selected !== null && props.value.slice(selected.start, selected.end) === selected.source;
   const removeSelected = () => {
     if (selected && selectedStillInDraft()) {
-      changeText(props.value.slice(0, selected.start) + props.value.slice(selected.end));
-      props.onSelectionChange?.({ start: selected.start, end: selected.start });
+      let { start, end } = selected;
+      if (props.value[end] === " ") end += 1;
+      else if (props.value[start - 1] === " ") start -= 1;
+      let next = props.value.slice(0, start) + props.value.slice(end);
+      let cursor = start;
+      if (cursor >= next.length) {
+        next = next.trimEnd();
+        cursor = next.length;
+      }
+      changeText(next);
+      props.onSelectionChange?.({ start: cursor, end: cursor });
     }
     setSelected(null);
   };
@@ -233,6 +264,9 @@ export function ComposerEditor({
         readResetGeneration={draftKey ? readResetGeneration : props.readResetGeneration}
         models={models}
         enterBehavior={props.enterBehavior ?? preferredEnterBehavior}
+        fixTypos={fixTypos}
+        // Two correctors would fight over the same word.
+        autoCorrect={props.autoCorrect}
         onChangeText={changeText}
         readOnly={props.readOnly || importing}
         onSubmit={importing ? undefined : props.onSubmit}

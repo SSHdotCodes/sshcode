@@ -6,6 +6,7 @@ import { v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import {
   applyHistoryPageMeta,
   clearActiveHistoryLoading,
+  createHistoryPrefetch,
   isActiveHistoryRequestCursor,
   mergeOlderHistoryIntoProjection,
   shouldShowLoadEarlierControl,
@@ -45,6 +46,44 @@ function row(index: number): OrchestrationV2ProjectedTurnItem {
 }
 
 describe("threadHistoryMerge", () => {
+  it("fetches the next page once as the reader scrolls up and re-arms after a prepend", () => {
+    const prefetch = createHistoryPrefetch();
+    const page = { historyCursor: "a", hasMoreHistory: true, loading: false, error: null };
+    const move = (top: number, cursor = "a", user = true) =>
+      prefetch("workstation:long", { ...page, historyCursor: cursor }, top, 600, user);
+    expect(move(3000, "a", false)).toBe(false);
+    expect(move(850)).toBe(false);
+    expect(move(620)).toBe(true);
+    expect(move(170)).toBe(false);
+    expect(move(0)).toBe(false);
+    expect(move(2800, "b", false)).toBe(false);
+    expect(move(450, "b", false)).toBe(false);
+    expect(move(510, "b")).toBe(false);
+    expect(move(400, "b")).toBe(true);
+    expect(prefetch("mac:long", page, 120, 600, true)).toBe(false);
+    expect(prefetch("mac:long", page, 50, 600, true)).toBe(true);
+  });
+
+  it("honors an upward gesture on a short, already top-aligned page once", () => {
+    const prefetch = createHistoryPrefetch();
+    const page = { historyCursor: "short", hasMoreHistory: true, loading: false, error: null };
+    expect(prefetch("x", page, 0, 500, false)).toBe(false);
+    expect(prefetch("x", page, 0, 500, true)).toBe(false);
+    expect(prefetch("x", page, 0, 500, true, true)).toBe(true);
+    expect(prefetch("x", page, 0, 500, true, true)).toBe(false);
+  });
+
+  it("leaves loading, failed, empty, and exhausted histories alone", () => {
+    const prefetch = createHistoryPrefetch();
+    const page = { historyCursor: "same", hasMoreHistory: true, loading: false, error: null };
+    expect(prefetch("a", undefined, 650, 500, false)).toBe(false);
+    expect(prefetch("a", { ...page, loading: true }, 610, 500, true)).toBe(false);
+    expect(prefetch("a", { ...page, error: "Offline" }, 550, 500, true)).toBe(false);
+    expect(prefetch("a", { ...page, hasMoreHistory: false }, 500, 500, true)).toBe(false);
+    expect(prefetch("a", { ...page, historyCursor: null }, 450, 500, true)).toBe(false);
+    expect(prefetch("a", page, 10, 0, true)).toBe(false);
+    expect(prefetch("a", page, -4, 500, true)).toBe(true);
+  });
   it("fills activity around partial messages in canonical order and preserves live edits", () => {
     const initial = { ...v2Projection, turnItems: [row(4).item], visibleTurnItems: [row(4)] };
     const preview = [row(1), row(3)];
@@ -90,29 +129,32 @@ describe("threadHistoryMerge", () => {
     ]);
   });
 
-  it("prepends older rows and dedupes by source identity", () => {
-    const recent = [row(2), row(3)];
-    const projection = {
-      ...v2Projection,
-      turnItems: recent.map((entry) => entry.item),
-      visibleTurnItems: recent.map((entry, position) => ({ ...entry, position })),
-    };
-    const older = [row(0), row(1), row(2)];
-    const merged = mergeOlderHistoryIntoProjection(projection, older);
-    expect(merged.visibleTurnItems.map((entry) => entry.sourceItemId)).toEqual([
-      "item-0",
-      "item-1",
-      "item-2",
-      "item-3",
-    ]);
-    expect(merged.visibleTurnItems.map((entry) => entry.position)).toEqual([0, 1, 2, 3]);
-    expect(merged.turnItems.map((item) => item.id)).toEqual([
-      "item-2",
-      "item-3",
-      "item-0",
-      "item-1",
-    ]);
-  });
+  it.each([false, true])(
+    "prepends older rows and dedupes by source identity (overlap %s)",
+    (overlap) => {
+      const recent = [row(2), row(3)];
+      const projection = {
+        ...v2Projection,
+        turnItems: recent.map((entry) => entry.item),
+        visibleTurnItems: recent.map((entry, position) => ({ ...entry, position })),
+      };
+      const older = [row(0), row(1), overlap ? row(2) : row(1)];
+      const merged = mergeOlderHistoryIntoProjection(projection, older);
+      expect(merged.visibleTurnItems.map((entry) => entry.sourceItemId)).toEqual([
+        "item-0",
+        "item-1",
+        "item-2",
+        "item-3",
+      ]);
+      expect(merged.visibleTurnItems.map((entry) => entry.position)).toEqual([0, 1, 2, 3]);
+      expect(merged.turnItems.map((item) => item.id)).toEqual([
+        "item-2",
+        "item-3",
+        "item-0",
+        "item-1",
+      ]);
+    },
+  );
 
   it("fills inherited activity without confusing identical item IDs from different source threads", () => {
     const inherited = (index: number) => ({

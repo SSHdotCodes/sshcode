@@ -1,3 +1,4 @@
+import { isReasoningOptionId } from "./model.ts";
 import { type ContinueOnHistoryEntry, type UsedModel, usedModels } from "./continueOnModel.ts";
 
 /** One subagent a chat has run: when, and on what. */
@@ -16,8 +17,8 @@ const modelKey = (model: Pick<UsedModel, "instanceId" | "model">) =>
 
 /**
  * The models offered when the user starts a subagent themselves: first the ones this chat's
- * subagents ran on in the last month, the latest first and with the options of that latest
- * run, so the picker opens on the model the chat's last subagent used. Then the ones the user
+ * subagents ran on in the last month, the latest first. Keep options like
+ * speed but leave reasoning for the user's default. Then the ones the user
  * starts chats with. Never a provider default the user has not picked.
  */
 export function subagentModelChoices(input: {
@@ -45,9 +46,12 @@ export function subagentModelChoices(input: {
         b.startedAt - a.startedAt ||
         modelKey(a.modelSelection).localeCompare(modelKey(b.modelSelection)),
     )
-    .map(({ modelSelection: { instanceId, model, options } }): UsedModel =>
-      options && options.length > 0 ? { instanceId, model, options } : { instanceId, model },
-    )
+    .map(({ modelSelection: { instanceId, model, options } }): UsedModel => {
+      const retained = options?.filter(
+        (option) => typeof option.value !== "string" || !isReasoningOptionId(option.id),
+      );
+      return retained?.length ? { instanceId, model, options: retained } : { instanceId, model };
+    })
     .filter(accepts);
   const offered = new Set(fromSubagents.map(modelKey));
   const fromChats = usedModels(input.chats, input.now).filter(

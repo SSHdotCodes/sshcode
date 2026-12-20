@@ -13,6 +13,7 @@ import {
   type ScheduledTask,
   type ServerProvider,
   type ThreadId,
+  type UserInputImage,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
@@ -56,6 +57,8 @@ export type NeedsYouAction =
       /** The text sent as the answer; the label without its "(Recommended)" mark is shown. */
       readonly answer: string;
       readonly recommended: boolean;
+      /** The option's picture, shown small above its button. */
+      readonly image?: UserInputImage;
     }
   | { readonly type: "retry"; readonly label: "Retry" }
   | { readonly type: "continue"; readonly label: "Continue" }
@@ -174,7 +177,26 @@ export function failureWords(
   const words = errorClass ? FAILURE_WORDS[errorClass] : undefined;
   if (words) return words;
   const message = lastError?.trim();
-  return message ? firstLine(message) : "Failed";
+  if (!message) return "Failed";
+  // Provider responses can include the entire rejected input. Keep the HTTP
+  // status for diagnosis without copying a response body to a compact list.
+  const status = /\b(?:status(?: code)?|http)\s*:?\s*([45]\d\d)\b/iu.exec(message)?.[1];
+  if (status) {
+    const reason =
+      status === "429"
+        ? "The provider is rate limiting requests"
+        : status === "401"
+          ? "The provider requires sign-in"
+          : status === "403"
+            ? "The provider refused access"
+            : status.startsWith("4")
+              ? "The provider rejected the request"
+              : "The provider returned an error";
+    return reason + " (" + status + ")";
+  }
+  if (/^(?:\{|\[\s*\{)|\bbody\s*:|\{\s*"error"/iu.test(message))
+    return "The provider returned an error";
+  return firstLine(message);
 }
 
 function firstLine(text: string): string {
@@ -236,6 +258,7 @@ export function answerActions(item: NeedsYouItem): ReadonlyArray<NeedsYouAction>
     label: option.label.replace(RECOMMENDED, ""),
     answer: option.value ?? option.label,
     recommended: RECOMMENDED.test(option.label),
+    ...(option.image === undefined ? {} : { image: option.image }),
   }));
   // Recommended first; a stable sort keeps the rest in the agent's order.
   return [...actions.filter((a) => a.recommended), ...actions.filter((a) => !a.recommended)];
@@ -728,6 +751,46 @@ export function waitedLabel(since: number, now: number): string {
   const hours = Math.floor(minutes / 60);
   if (hours < 48) return `${hours} h`;
   return `${Math.floor(hours / 24)} d`;
+}
+
+/** A row without answer buttons shows at most this many option pictures; "+N" opens the chat. */
+export const NEEDS_YOU_MAX_OPTION_PICTURES = 4;
+
+export interface NeedsYouPictures {
+  /** The question's own picture, shown small above the options. */
+  readonly reference: UserInputImage | null;
+  /** Option pictures shown on their own, because the row has no answer buttons to carry them. */
+  readonly options: ReadonlyArray<UserInputImage>;
+  /** Pictures the row leaves to the chat. */
+  readonly more: number;
+  /** Every picture in card order, which the viewer pages through. */
+  readonly gallery: ReadonlyArray<UserInputImage>;
+}
+
+/**
+ * The pictures a question row shows small, so the person never answers blind. Option
+ * pictures ride on their answer buttons when the row has them; null when the card has none.
+ */
+export function needsYouPictures(
+  row: Pick<NeedsYouRow, "kind" | "item" | "actions">,
+): NeedsYouPictures | null {
+  if (row.kind !== "question") return null;
+  const questions = row.item?.questions ?? [];
+  const optionImages = questions.flatMap((question) =>
+    question.options.flatMap((option) => (option.image === undefined ? [] : [option.image])),
+  );
+  const gallery = questions.flatMap((question) => [
+    ...(question.image === undefined ? [] : [question.image]),
+    ...question.options.flatMap((option) => (option.image === undefined ? [] : [option.image])),
+  ]);
+  if (gallery.length === 0) return null;
+  const reference = questions.find((question) => question.image !== undefined)?.image ?? null;
+  const onButtons = row.actions.filter(
+    (action) => action.type === "answer" && action.image !== undefined,
+  ).length;
+  const options = onButtons > 0 ? [] : optionImages.slice(0, NEEDS_YOU_MAX_OPTION_PICTURES);
+  const shown = (reference === null ? 0 : 1) + onButtons + options.length;
+  return { reference, options, more: gallery.length - shown, gallery };
 }
 
 /** The answers an option button sends, as the question card would. */

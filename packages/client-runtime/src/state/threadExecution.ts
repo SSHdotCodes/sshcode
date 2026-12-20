@@ -590,6 +590,52 @@ export function antigravityCommandWaitMessage(minutes: number): string {
   return `A command has been running ${minutes} min with no output. It may be waiting for input.`;
 }
 
+// A monitor's name is often an instruction ("Watch build and wake me ...").
+// Keep the subject on the row. The monitor sheet keeps the complete name.
+function monitorSubject(description: string, maxLength: number) {
+  const subject =
+    description
+      .replace(/^(?:watch(?:ing)?|monitor(?:ing)?)(?:\s+|:\s*)/iu, "")
+      .replace(/(?:,?\s+(?:and |then )?(?:wake (?:me|the agent)|notify me|report back)\b).*$/iu, "")
+      .replace(/\s+\(read[- ]only\)$/iu, "")
+      .trim() || description;
+  return subject.length > maxLength ? subject.slice(0, maxLength - 1).trimEnd() + "…" : subject;
+}
+
+/** A monitor's name describes what to watch. Only its notification reports a result. */
+export function monitorReport(
+  task: Extract<OrchestrationV2PendingBackgroundTask, { kind: "monitor" }>,
+) {
+  const description = task.description?.trim() || "monitor";
+  const prefix = `${description}:`;
+  const raw = task.lastEventSummary?.trim() ?? "";
+  const summary = raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : raw;
+  return { subject: monitorSubject(description, summary ? 22 : 48), summary };
+}
+
+/** A server attaches the sibling counts once per launch group. A held
+ * message is waiting for a decision and isn't a running subagent. */
+export function activeSubagentProgress(tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>) {
+  let running = 0;
+  let done = 0;
+  let failed = 0;
+  let stopped = 0;
+  let oldest: string | undefined;
+  for (const task of tasks) {
+    if (task.kind !== "subagent" || task.held) continue;
+    running++;
+    done += task.finishedSiblingCount ?? 0;
+    failed += task.failedSiblingCount ?? 0;
+    stopped += task.stoppedSiblingCount ?? 0;
+    if (task.startedAt && (!oldest || task.startedAt < oldest)) oldest = task.startedAt;
+  }
+  const issues = [failed && `${failed} failed`, stopped && `${stopped} stopped`]
+    .filter(Boolean)
+    .join(" · ");
+  const outcomes = [done && `${done} done`, issues].filter(Boolean).join(" · ");
+  return { running, done, oldest, issues, outcomes };
+}
+
 /** Compact progress for an idle lead. The id connects its line to live monitor output. */
 export function waitingChatProgress(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
@@ -604,40 +650,41 @@ export function waitingChatProgress(
     return `${Math.floor(minutes / 1440)}d`;
   };
   let monitor: Extract<OrchestrationV2PendingBackgroundTask, { kind: "monitor" }> | undefined;
-  let running = 0;
-  let done = 0;
-  let oldest: string | undefined;
   for (const task of tasks) {
     if (
       task.kind === "monitor" &&
       (!monitor || (task.lastEventAt ?? "") > (monitor.lastEventAt ?? ""))
     )
       monitor = task;
-    if (task.kind !== "subagent" || task.held) continue;
-    running++;
-    done += task.finishedSiblingCount ?? 0;
-    if (task.startedAt && (!oldest || task.startedAt < oldest)) oldest = task.startedAt;
   }
   if (monitor) {
-    const description = monitor.description?.trim() || "monitor";
-    const prefix = `${description}:`;
-    const raw = monitor.lastEventSummary?.trim() ?? "";
-    const summary = raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : raw;
+    const { subject, summary } = monitorReport(monitor);
     const elapsed = age(monitor.lastEventAt);
-    const detail = summary && elapsed ? `${elapsed}: ${summary}` : summary;
-    const short = description.length > 48 ? description.slice(0, 47).trimEnd() + "…" : description;
+    const when = elapsed === "0m" ? "just now" : `${elapsed} ago`;
+    const detail = summary && elapsed ? `${summary} · ${when}` : summary;
     return {
       taskId: monitor.taskId,
       detail,
-      line: `Watching ${short}${detail ? ` · ${detail}` : ""}`,
+      line: `Watching ${subject}${detail ? ` · ${detail}` : ""}`,
     };
   }
+  const { running, done, oldest, issues, outcomes } = activeSubagentProgress(tasks);
   if (!running) return null;
-  const elapsed = age(oldest);
+  const oldestAge = age(oldest);
+  const elapsed = oldestAge === "0m" ? "" : oldestAge;
+  const active = `${running} ${running === 1 ? "subagent" : "subagents"} running`;
+  const label = issues
+    ? `${issues} · ${running} running`
+    : done
+      ? `${done}/${running + done} subagents done`
+      : active;
+  const duration = elapsed ? ` · ${running > 1 ? "longest " : ""}${elapsed}` : "";
   return {
     taskId: null,
     detail: "",
-    line: `Subagents: ${done} of ${running + done} done${elapsed ? ` · longest ${elapsed}` : ""}`,
+    label,
+    elapsed,
+    line: (issues ? `${outcomes} · ${active}` : label) + duration,
   };
 }
 

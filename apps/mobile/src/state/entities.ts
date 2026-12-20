@@ -165,6 +165,23 @@ export function useEnvironmentServerConfig(
   );
 }
 
+/**
+ * One value from the environment's server config. The component re-renders only when that value
+ * changes, not on every config push (one per turn's provider status), so list rows read what they
+ * need through this. `select` returns a primitive or a value that stays the same object.
+ */
+export function useEnvironmentServerConfigValue<A>(
+  environmentId: EnvironmentId | null,
+  select: (config: ServerConfig | null) => A,
+): A {
+  return useAtomValue(
+    environmentId === null
+      ? EMPTY_SERVER_CONFIG_ATOM
+      : serverEnvironment.configValueAtom(environmentId),
+    select,
+  );
+}
+
 export function useServerConfigs(): ReadonlyMap<EnvironmentId, ServerConfig> {
   return useAtomValue(environmentServerConfigsAtom);
 }

@@ -188,7 +188,11 @@ function AgentCard({
         </View>
         <View className="flex-row items-center gap-1">
           {node.kind === "agent" ? (
-            <ProviderIcon provider={providerDriver ?? "unknown"} size={14} />
+            <ProviderIcon
+              model={node.model?.model}
+              provider={providerDriver ?? "unknown"}
+              size={14}
+            />
           ) : null}
           <Text numberOfLines={1} className="flex-1 text-xs text-foreground-muted">
             {node.kind === "agent"

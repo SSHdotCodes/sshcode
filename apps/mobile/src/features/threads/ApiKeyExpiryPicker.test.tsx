@@ -60,6 +60,23 @@ beforeEach(() => {
 
 afterEach(() => act(() => root.unmount()));
 
+it("selects a year after a custom date and keeps Never available", () => {
+  const buttons = [...host.querySelectorAll("button")];
+  const year = buttons.findIndex((button) => button.textContent === "1 year");
+  expect(buttons[year - 1]?.textContent).toBe("90 days");
+  expect(buttons[year + 1]?.textContent).toBe("Never");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+  try {
+    act(() => buttons[year]!.click());
+    expect(onChange).toHaveBeenLastCalledWith(Date.now() + 365 * 86_400_000);
+    expect(host.querySelector("input")).toBeNull();
+    act(() => buttons[year + 1]!.click());
+    expect(onChange).toHaveBeenLastCalledWith(null);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 describe("custom API key expiry", () => {
   it("uses the end of the selected local calendar day", () => {
     const selected = new Date(2026, 10, 15, 12, 30);

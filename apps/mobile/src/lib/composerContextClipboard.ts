@@ -139,6 +139,7 @@ async function importAttachment(
         id: uuidv4(),
         uploadedAttachmentId: undefined,
         uploadEnvironmentId: undefined,
+        originalUploaded: undefined,
       };
     if (local.fileUri) {
       const preview = await loadLocalAttachmentPreview(

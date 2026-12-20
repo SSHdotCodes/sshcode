@@ -94,7 +94,8 @@ it.each(["Enter", "ArrowDown", "ArrowUp", "Escape"])(
       );
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(container.querySelectorAll('[role="option"]')).toHaveLength(2);
+    // The Appearance page ("theme") leads the two matching settings.
+    expect(container.querySelectorAll('[role="option"]')).toHaveLength(3);
     for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
       const active = input.getAttribute("aria-activedescendant");
       const event = new KeyboardEvent("keydown", { key, ...init, bubbles: true, cancelable: true });
@@ -117,3 +118,42 @@ it.each(["Enter", "ArrowDown", "ArrowUp", "Escape"])(
     expect(navigate).toHaveBeenCalledOnce();
   },
 );
+
+function typeQuery(query: string) {
+  const input = container.querySelector<HTMLInputElement>('[aria-label="Search settings"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  return input;
+}
+
+it("opens a matching page at its top", () => {
+  const input = typeQuery("appearance");
+  expect(input.getAttribute("aria-activedescendant")).toBe("settings-search-page-appearance");
+  act(() =>
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    ),
+  );
+  expect(navigate).toHaveBeenCalledWith(
+    expect.objectContaining({ to: "/settings/appearance", hash: "" }),
+  );
+  expect(input.value).toBe("");
+});
+
+it("explains a search with no match and offers the way back to every category", () => {
+  const input = typeQuery("qwertyuiop");
+  expect(container.querySelector('[role="status"]')?.textContent).toBe(
+    "No settings match “qwertyuiop”",
+  );
+  expect(container.querySelector('[role="group"]')).toBeNull();
+  const back = [...container.querySelectorAll("button")].find(
+    (button) => button.textContent === "Show all settings",
+  )!;
+  act(() => back.click());
+  expect(input.value).toBe("");
+  expect(document.activeElement).toBe(input);
+  expect(container.querySelector('[role="status"]')).toBeNull();
+  expect(container.querySelector('[role="group"][aria-label="Basics"]')).not.toBeNull();
+});

@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderDriverKind } from "./providerInstance.ts";
 
 export const ProviderOptionDescriptorType = Schema.Literals(["select", "boolean"]);
@@ -27,6 +27,10 @@ export const SelectProviderOptionDescriptor = Schema.Struct({
   options: Schema.Array(ProviderOptionChoice),
   currentValue: Schema.optional(TrimmedNonEmptyString),
   nativeValue: Schema.optional(TrimmedNonEmptyString),
+  /** The server resolved this model's effort. Device history cannot replace it. */
+  effortSource: Schema.optionalKey(Schema.Literals(["personal", "harness", "native"])),
+  /** A supported SSHCode fallback hidden by this model's personal choice. */
+  harnessValue: Schema.optionalKey(TrimmedNonEmptyString),
   /** ACP agents may use an opaque id for the session mode config option. */
   acpSessionMode: Schema.optional(Schema.Boolean),
   promptInjectedValues: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -129,10 +133,25 @@ function canonicalSelectionsToLegacyObject(
   return out;
 }
 
+/** New-session control for this exact route, separate from a running session's usage. */
+export const ModelCompaction = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("off") }),
+  Schema.Struct({
+    kind: Schema.Literals(["limit", "estimate", "window", "budget", "body"]),
+    tokens: PositiveInt,
+  }),
+]);
+export type ModelCompaction = typeof ModelCompaction.Type;
+
 export const ModelCapabilities = Schema.Struct({
+  compaction: Schema.optional(ModelCompaction),
+  /** Exact model's advertised window in tokens. A running session reports its own limit. */
+  contextWindow: Schema.optional(PositiveInt),
   optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
   /** Whether the model reads images, where its provider says so. Absent: not known. */
   imageInput: Schema.optional(Schema.Boolean),
+  /** The provider explicitly advertises native audio input for this exact model. */
+  audioInput: Schema.optional(Schema.Boolean),
 });
 export type ModelCapabilities = typeof ModelCapabilities.Type;
 

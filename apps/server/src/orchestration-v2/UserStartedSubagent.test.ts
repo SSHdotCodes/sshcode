@@ -44,7 +44,7 @@ describe("what the lead reads about a subagent the user started", () => {
     const started = task({ createdBy: "user" });
     assert.equal(
       delegatedCompletionWakeDetail([started.id], [started]),
-      `Subagent ${taskReference(started.id)} (started by the user, who asked: Check why the build is slow): completed (codex/gpt-5.4)\nThe cache key changes on every run.`,
+      `Subagent task ${taskReference(started.id)}: completed — result available (codex/gpt-5.4) (started by the user, who asked: Check why the build is slow)\nThe cache key changes on every run.`,
     );
   });
 
@@ -75,7 +75,7 @@ describe("what the lead reads about a subagent the user started", () => {
     });
     const header = delegatedCompletionWakeDetail([started.id], [started]).split("\n")[0]!;
     assert.include(header, "who asked: Look at the build. xxx");
-    assert.include(header, "…): completed");
+    assert.include(header, "…)");
     assert.isBelow(header.length, 420);
   });
 
@@ -83,8 +83,50 @@ describe("what the lead reads about a subagent the user started", () => {
     const own = task();
     assert.equal(
       delegatedCompletionWakeDetail([own.id], [own]),
-      `Subagent ${taskReference(own.id)}: completed (codex/gpt-5.4)\nThe cache key changes on every run.`,
+      `Subagent task ${taskReference(own.id)}: completed — result available (codex/gpt-5.4)\nThe cache key changes on every run.`,
     );
+  });
+
+  it("front-loads mixed outcomes without dropping any report text", () => {
+    const completed = task({
+      id: NodeId.make("node:mixed-completed"),
+      result: "READY-TO-MERGE: targeted tests passed.",
+    });
+    const failed = task({
+      id: NodeId.make("node:mixed-failed"),
+      status: "failed",
+      result: "FAILURE: typecheck exited 2.\nExact failure details stay here.",
+    });
+    const waiting = task({
+      id: NodeId.make("node:mixed-waiting"),
+      status: "waiting",
+      result: null,
+    });
+    const wake = delegatedCompletionWakeDetail(
+      [completed.id, failed.id, waiting.id],
+      [completed, failed, waiting],
+    );
+    const sections = wake.split("\n\n");
+    assert.lengthOf(sections, 3);
+    assert.include(
+      sections[0]!,
+      `Subagent task ${taskReference(completed.id)}: completed — result available`,
+    );
+    assert.include(sections[0]!, "READY-TO-MERGE: targeted tests passed.");
+    assert.include(
+      sections[1]!,
+      `Subagent task ${taskReference(failed.id)}: FAILED — result available`,
+    );
+    assert.include(sections[1]!, "FAILURE: typecheck exited 2.\nExact failure details stay here.");
+    assert.include(sections[2]!, `Subagent task ${taskReference(waiting.id)}: NEEDS AN ANSWER`);
+    assert.include(sections[2]!, "No result text. Read");
+  });
+
+  it("writes one header when a batch repeats a task", () => {
+    const own = task({ result: "The one final summary." });
+    const wake = delegatedCompletionWakeDetail([own.id, own.id], [own]);
+    assert.lengthOf([...wake.matchAll(/Subagent task /gu)], 1);
+    assert.lengthOf([...wake.matchAll(/The one final summary\./gu)], 1);
   });
 
   it("includes a 12 KiB report in the wake without forcing a task_status follow-up", () => {

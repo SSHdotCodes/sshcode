@@ -75,6 +75,12 @@ export function latestNativeContextUsage(
     latest = {
       usage: {
         usedTokens: turn.tokenUsage.usedTokens,
+        ...(turn.tokenUsage.compactsAutomatically === undefined
+          ? {}
+          : {
+              compactsAutomatically: turn.tokenUsage.compactsAutomatically,
+              autoCompactThreshold: turn.tokenUsage.autoCompactThreshold,
+            }),
         ...(turn.tokenUsage.maxTokens != null && turn.tokenUsage.maxTokens > 0
           ? { maxTokens: turn.tokenUsage.maxTokens }
           : {}),
@@ -147,7 +153,7 @@ export function handoffBudget(input: {
   const window = Math.min(
     input.modelContextWindow ?? usage?.maxTokens ?? 128_000,
     usage?.maxTokens ?? Infinity,
-    usage?.autoCompactThreshold ?? Infinity,
+    usage?.compactsAutomatically === false ? Infinity : (usage?.autoCompactThreshold ?? Infinity),
   );
   const native = usage?.usedTokens ?? input.nativeContextEstimate;
   const current =

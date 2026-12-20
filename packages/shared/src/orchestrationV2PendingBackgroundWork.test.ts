@@ -13,6 +13,7 @@ import {
   deriveBackgroundWorkDuringRun,
   derivePendingBackgroundWork,
   deriveBlockedOnThreadWait,
+  deriveTurnWait,
   longRunningWorkForShell,
   turnItemUpdateCanEndBackgroundWork,
 } from "./orchestrationV2PendingBackgroundWork.ts";
@@ -1088,5 +1089,105 @@ describe("open-prompt background wait (agy 1.5.15+)", () => {
         turnItems: [],
       }),
     ).toEqual([task]);
+  });
+});
+
+describe("deriveTurnWait", () => {
+  const id = RunId.make("run:lead");
+  const activeRun = { id, status: "running" as const };
+  const at = (seconds: number) =>
+    DateTime.makeUnsafe(Date.parse("2026-12-18T05:00:00.000Z") + seconds * 1000);
+  const iso = (seconds: number) => DateTime.formatIso(at(seconds));
+  const sleep = {
+    runId: id,
+    type: "dynamic_tool" as const,
+    status: "running" as const,
+    startedAt: at(0),
+    toolName: "Wait 2100s",
+    wait: { until: iso(2100) },
+    nativeItemRef: { driver: "codex" },
+  };
+  const agentWait = {
+    ...sleep,
+    startedAt: at(10),
+    toolName: "Wait for 2 agents",
+    wait: { agents: 2 },
+  };
+  const command = {
+    runId: id,
+    type: "command_execution" as const,
+    status: "running" as const,
+    startedAt: at(5),
+  };
+  const child = (foreground: boolean) => ({
+    runId: id,
+    type: "subagent" as const,
+    status: "running" as const,
+    startedAt: at(20),
+    origin: "provider_native",
+    ...(foreground ? { foreground: true as const } : {}),
+  });
+  const derive = (
+    turnItems: ReadonlyArray<Parameters<typeof deriveTurnWait>[0]["turnItems"][number]>,
+    running = 3,
+  ) => deriveTurnWait({ activeRun, turnItems, runningSubagentCount: running });
+
+  it("waits through a lone sleep until its timer, naming the running subagents", () => {
+    expect(derive([sleep])).toEqual({ since: iso(0), until: iso(2100), subagents: 3 });
+    expect(derive([sleep], 0)).toEqual({ since: iso(0), until: iso(2100) });
+  });
+
+  it("keeps working when real work runs beside a sleep, whichever started first", () => {
+    expect(derive([sleep, command])).toBeNull();
+    expect(derive([command, sleep])).toBeNull();
+    const tool = { ...sleep, toolName: "Read", wait: undefined };
+    expect(derive([sleep, tool])).toBeNull();
+  });
+
+  it("names the agents a Codex wait names, with no end time", () => {
+    expect(derive([agentWait])).toEqual({ since: iso(10), subagents: 2 });
+    // A sleep beside an untimed wait has no single end.
+    expect(derive([sleep, agentWait])).toEqual({ since: iso(10), subagents: 2 });
+  });
+
+  it("waits on foreground children only, never on children left running in the background", () => {
+    expect(derive([child(true), child(true)])).toEqual({ since: iso(20), subagents: 2 });
+    // The lead works (or thinks) while background children run.
+    expect(derive([child(false)])).toBeNull();
+    expect(derive([child(false), sleep])).toEqual({
+      since: iso(0),
+      until: iso(2100),
+      subagents: 3,
+    });
+    expect(derive([{ ...child(true), origin: "app_owned" }])).toBeNull();
+  });
+
+  it("waits on other chats and blocking delegations", () => {
+    const chatWait = { ...sleep, toolName: "mcp__t3-code__t3_thread_wait", wait: undefined };
+    expect(derive([chatWait])).toEqual({ since: iso(0), subagents: 3 });
+    const delegation = { ...chatWait, toolName: "delegate_task", input: { mode: "wait" } };
+    expect(derive([delegation])).toEqual({ since: iso(0), subagents: 1 });
+  });
+
+  it("reads a Codex sleep recorded before sleeps carried their marker, from Codex only", () => {
+    const legacy = { ...sleep, wait: undefined };
+    expect(derive([legacy])).toEqual({ since: iso(0), until: iso(2100), subagents: 3 });
+    expect(derive([{ ...legacy, nativeItemRef: { driver: "claudeAgent" } }])).toBeNull();
+  });
+
+  it("is working again once the wait ends, and says nothing without a running run", () => {
+    expect(derive([{ ...sleep, status: "completed" as const }])).toBeNull();
+    expect(derive([{ ...sleep, status: "completed" as const }, command])).toBeNull();
+    expect(derive([{ ...sleep, runId: RunId.make("run:earlier") }])).toBeNull();
+    expect(
+      deriveTurnWait({
+        activeRun: { id, status: "waiting" },
+        turnItems: [sleep],
+        runningSubagentCount: 0,
+      }),
+    ).toBeUndefined();
+    expect(
+      deriveTurnWait({ activeRun: null, turnItems: [sleep], runningSubagentCount: 0 }),
+    ).toBeUndefined();
   });
 });

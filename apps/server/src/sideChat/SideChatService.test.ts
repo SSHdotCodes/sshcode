@@ -31,6 +31,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SideChatService from "./SideChatService.ts";
 
 const threadId = ThreadId.make("side-chat-test");
@@ -109,6 +110,19 @@ const makeHarness = Effect.fnUntraced(function* (
   ).pipe(Layer.provide(adapterLayer));
   const dependencies = Layer.mergeAll(
     registry,
+    Layer.mock(ProviderRegistry.ProviderRegistry)({
+      resolveTurnModelSelection: (selection) =>
+        Effect.succeed(
+          driver === "antigravity"
+            ? selection
+            : {
+                ...selection,
+                options: [
+                  { id: driver === "codex" ? "reasoningEffort" : "effort", value: "xhigh" },
+                ],
+              },
+        ),
+    }),
     RuntimePolicy.layer,
     Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
       get: () => Effect.succeed(Option.none()),
@@ -236,6 +250,8 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       harness.setSelection("new-model");
       const current = yield* harness.current();
       expect(current.modelSelection?.model).toBe("new-model");
+      if (driver !== "antigravity")
+        expect(current.modelSelection?.options?.[0]?.value).toBe("xhigh");
       expect(current.runtimePolicy?.interactionMode).toBe("plan");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );

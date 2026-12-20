@@ -1,5 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Layer from "effect/Layer";
+import * as ServerConfig from "../config.ts";
 import {
   EnvironmentId,
   EventId,
@@ -336,6 +339,28 @@ describe("AgentAwarenessRelay", () => {
     ] as const) {
       assert.isTrue(AgentAwarenessRelay.shouldPublishAgentAwarenessEvent({ type }));
     }
+  });
+
+  it("keeps next-turn model edits and their notices out of phone alerts", () => {
+    const publish = AgentAwarenessRelay.shouldPublishAgentAwarenessEvent;
+    for (const type of ["thread.model-selection-updated", "thread.provider-switched"] as const) {
+      assert.isTrue(publish({ type, payload: {} }));
+      for (const agentSelectionAfterRunId of [null, "current-run"]) {
+        assert.isFalse(publish({ type, payload: { agentSelectionAfterRunId } }));
+      }
+    }
+    assert.isFalse(
+      publish({
+        type: "turn-item.updated",
+        payload: { type: "system_notice", id: "agent-model:edit", status: "completed" },
+      }),
+    );
+    // A queued message taking the pick is quiet; a queue change or a cleaned-up run end is not.
+    assert.isFalse(publish({ type: "run.updated", cleanup: true, payload: { status: "queued" } }));
+    assert.isTrue(publish({ type: "run.updated", payload: { status: "queued" } }));
+    assert.isTrue(
+      publish({ type: "run.updated", cleanup: true, payload: { status: "completed" } }),
+    );
   });
 
   it.each(["subagent.updated", "turn-item.updated"] as const)(
@@ -1163,5 +1188,164 @@ describe("startup catch-up", { concurrent: false }, () => {
       yield* TestClock.adjust("5 seconds");
       assert.equal(catchUp.shellSnapshotReads, 1);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "caches file-backed relay secrets while .bin file stats are unchanged and reloads on change or max age",
+    () =>
+      Effect.gen(function* () {
+        const baseSecrets = yield* ServerSecretStore.ServerSecretStore;
+        const enc = new TextEncoder();
+        yield* baseSecrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, enc.encode("true"));
+        yield* baseSecrets.set(RELAY_URL_SECRET, enc.encode("https://relay.example.test"));
+        yield* baseSecrets.set(RELAY_ISSUER_SECRET, enc.encode("https://relay.example.test"));
+        yield* baseSecrets.set(RELAY_ENVIRONMENT_CREDENTIAL_SECRET, enc.encode("cred-1"));
+
+        const secretReads: Array<string> = [];
+        const countingSecrets = ServerSecretStore.ServerSecretStore.of({
+          ...baseSecrets,
+          get: (name, options) =>
+            Effect.sync(() => {
+              secretReads.push(name);
+            }).pipe(Effect.andThen(baseSecrets.get(name, options))),
+        });
+
+        const currentShell = yield* Ref.make<OrchestrationV2ThreadShell | null>(shell());
+        const threads = ThreadManagementService.ThreadManagementService.of({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          getThreadShell: () => Ref.get(currentShell),
+          getShellSnapshot: () =>
+            Effect.succeed({ schemaVersion: 2, snapshotSequence: 1, threads: [], archivedThreads: [] }),
+          readShellSnapshot: unused,
+          ensureLegacyTranscript: unused,
+          dispatch: unused,
+          searchThread: () => Effect.die("unused"),
+          searchThreadStream: () => Stream.empty,
+          getThreadHistoryPage: () => Effect.die("unused"),
+          getThreadMediaPage: () => Effect.die("unused"),
+          getTimelinePage: () => Effect.die("Unused timeline read"),
+          getMessageCount: () => Effect.die("unused message count"),
+          getTurnItem: () => Effect.die("unused turn item read"),
+          getThreadRecords: () => Effect.die("unused record read"),
+          getThreadProjection: unused,
+          getCheckpointContext: unused,
+          getThreadSnapshot: unused,
+          getThreadTranscript: unused,
+          getThreadSnapshotWindow: unused,
+          getProjectThreadRecords: () => Effect.die("unused project record read"),
+          getProjectThread: unused,
+          listProjectThreads: unused,
+          sendToThread: unused,
+          assertProviderInstanceEnabled: unused,
+          isProviderInstanceEnabledForProject: unused,
+          hasReceipt: unused,
+          withIntakeReceipt: unused,
+          waitForThreadStartup: unused,
+          waitForThread: unused,
+          settleAfterRun: unused,
+          updateChatTabs: () => Effect.void,
+          settleThread: unused,
+          interruptThread: unused,
+          stopWorkflow: () => Effect.die("unused stopWorkflow"),
+          backgroundToolCall: () => Effect.die("unused backgroundToolCall"),
+          stopDelegatedTasks: unused,
+          deleteDelegatedTasks: unused,
+          getThreadEventSequence: unused,
+          recoverCheckpointDelegation: unused,
+          recoverDelegatedTask: unused,
+          delegatedTaskResultPending: unused,
+          streamStoredEvents: Stream.empty,
+          streamStoredEventsFrom: () => Stream.empty,
+          streamDomainEvents: Stream.empty,
+        });
+
+        const authorizations: Array<string | null> = [];
+        const fetch: typeof globalThis.fetch = Object.assign(
+          (_input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]) => {
+            authorizations.push(new Headers(init?.headers).get("authorization"));
+            return Promise.resolve(Response.json({ ok: true, deliveries: [] }));
+          },
+          { preconnect: () => {} },
+        );
+
+        const relay = yield* AgentAwarenessRelay.make.pipe(
+          Effect.provideService(ServerSecretStore.ServerSecretStore, countingSecrets),
+          Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+          Effect.provideService(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("relay-env-cache")),
+            getDescriptor: unused(),
+          }),
+          Effect.provideService(ProjectService.ProjectService, {
+            create: unused,
+            bootstrap: unused,
+            update: unused,
+            delete: unused,
+            getByWorkspaceRoot: unused,
+            snapshot: Effect.succeed({ projects: [] } as never),
+            getShell: unused,
+            listShells: unused,
+            getById: () =>
+              Effect.succeed(
+                Option.some({
+                  id: PROJECT_ID,
+                  title: "Project",
+                  workspaceRoot: "/tmp/project",
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                  deletedAt: null,
+                }),
+              ),
+          }),
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
+          Effect.provide(NodeCrypto.layer),
+        );
+
+        // Clear key-pair initialization reads; measure only publishThread secret reads.
+        secretReads.length = 0;
+
+        // First publish reads the 4 relay secrets once.
+        yield* relay.publishThread(THREAD_ID);
+        assert.equal(secretReads.length, 4);
+        assert.deepStrictEqual(authorizations, ["Bearer cred-1"]);
+
+        // 50 burst publishes within max age while .bin stats are unchanged do 0 secret reads.
+        yield* TestClock.adjust(`${AgentAwarenessRelay.RELAY_SECRET_CACHE_MAX_AGE_MS - 1_000} millis`);
+        for (let i = 0; i < 50; i += 1) {
+          yield* relay.publishThread(THREAD_ID);
+        }
+        assert.equal(secretReads.length, 4);
+
+        // Rotating the credential file immediately invalidates only that secret on the next publish.
+        yield* baseSecrets.set(RELAY_ENVIRONMENT_CREDENTIAL_SECRET, enc.encode("cred-2"));
+        yield* relay.publishThread(THREAD_ID);
+        assert.equal(secretReads.length, 5);
+        assert.deepStrictEqual(authorizations, ["Bearer cred-1", "Bearer cred-2"]);
+
+        // Advancing past max age with unchanged files re-reads all 4 once.
+        yield* TestClock.adjust(`${AgentAwarenessRelay.RELAY_SECRET_CACHE_MAX_AGE_MS} millis`);
+        yield* relay.publishThread(THREAD_ID);
+        assert.equal(secretReads.length, 9);
+
+        // A catch-up request (a link or pairing change) drops every cached secret.
+        yield* relay.publishThread(THREAD_ID);
+        assert.equal(secretReads.length, 9);
+        yield* relay.requestCatchUp();
+        yield* relay.publishThread(THREAD_ID);
+        assert.equal(secretReads.length, 13);
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provideMerge(
+              Layer.fresh(
+                ServerConfig.layerTest(process.cwd(), { prefix: "t3code-relay-secret-cache-" }),
+              ),
+            ),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+        Effect.scoped,
+      ),
   );
 });

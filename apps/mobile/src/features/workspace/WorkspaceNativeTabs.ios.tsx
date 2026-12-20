@@ -1,5 +1,7 @@
 import { DISCORD_UI_THEME } from "@t3tools/shared/harnessThemes";
 import { useUiMode } from "../discord/useUiMode";
+import { WorkspaceSideBar } from "./WorkspaceSideBar.ios";
+import type { VerticalBarScreen } from "../../native/verticalBar";
 import { useNativeLayoutMetrics } from "../../native/native-layout-metrics";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { Keyboard, Platform, View, type NativeSyntheticEvent } from "react-native";
@@ -12,7 +14,10 @@ import {
 
 import { WorkspaceTabsContext, useWorkspaceTabs } from "./WorkspaceTabsContext";
 import type { WorkspaceTab } from "./workspace-tabs-state";
-import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
+import {
+  NativeWorkspaceTabActivityContext,
+  NativeWorkspaceStripContext,
+} from "../../native/v5-workspace-context";
 import { useSystemWorkspaceTabBar } from "./useSystemWorkspaceTabBar";
 import {
   WorkspaceStatusAccessory,
@@ -60,8 +65,9 @@ function RetainedWorkspaceTab(props: {
 export function WorkspaceNativeTabs(props: {
   readonly children: ReactNode;
   readonly hidden: boolean;
-  /** The chat or pull request list is the screen showing, not a chat opened from it. */
-  readonly listShowing: boolean;
+  readonly sidebarStatus: boolean;
+  /** The folded phone can show limits beside the list and an open chat. */
+  readonly statusStrip: VerticalBarScreen | null;
   readonly onSelect: () => void;
   readonly onNewTask: () => void;
 }) {
@@ -73,9 +79,16 @@ export function WorkspaceNativeTabs(props: {
   const [provenance, setProvenance] = useState(0);
   const systemTabBar = useSystemWorkspaceTabBar();
   const statusAccessoryVisible = useWorkspaceStatusAccessoryVisible();
+  const statusHidden = props.hidden || !systemTabBar || props.sidebarStatus;
+  const strip =
+    !statusHidden && props.statusStrip && metrics && (stripEdge === "left" || stripEdge === "right")
+      ? ({ edge: stripEdge, height: metrics.height, screen: props.statusStrip } as const)
+      : null;
   const renderStatusAccessory = useCallback(
-    () => <WorkspaceStatusAccessory native hidden={props.hidden || !systemTabBar} />,
-    [props.hidden, systemTabBar],
+    (mode: "regular" | "inline") => (
+      <WorkspaceStatusAccessory native inline={mode === "inline"} hidden={statusHidden} />
+    ),
+    [statusHidden],
   );
   const selectedTab = workspace.state.selectedTab;
   const request = useMemo(
@@ -96,7 +109,7 @@ export function WorkspaceNativeTabs(props: {
               : "never",
           bottomAccessory:
             phoneBar && NATIVE_LIQUID_GLASS_SUPPORTED ? renderStatusAccessory : undefined,
-          bottomAccessoryHidden: props.hidden || !systemTabBar || !statusAccessoryVisible,
+          bottomAccessoryHidden: statusHidden || !statusAccessoryVisible,
         }}
         onTabSelectionPrevented={({
           nativeEvent,
@@ -134,9 +147,11 @@ export function WorkspaceNativeTabs(props: {
               overrideScrollViewContentInsetAdjustmentBehavior: false,
             }}
           >
-            <RetainedWorkspaceTab tab={tab} active={selectedTab === tab}>
-              {props.children}
-            </RetainedWorkspaceTab>
+            <NativeWorkspaceStripContext value={strip !== null}>
+              <RetainedWorkspaceTab tab={tab} active={selectedTab === tab}>
+                {props.children}
+              </RetainedWorkspaceTab>
+            </NativeWorkspaceStripContext>
           </Tabs.Screen>
         ))}
         {phoneBar ? (
@@ -157,15 +172,9 @@ export function WorkspaceNativeTabs(props: {
         ) : null}
       </Tabs.Host>
       {phoneBar && !NATIVE_LIQUID_GLASS_SUPPORTED ? (
-        <WorkspaceStatusAccessory hidden={props.hidden || !systemTabBar} />
+        <WorkspaceStatusAccessory hidden={statusHidden} />
       ) : null}
-      {stripEdge === "left" || stripEdge === "right" ? (
-        <WorkspaceStatusAccessory
-          placement="strip"
-          stripEdge={stripEdge}
-          hidden={props.hidden || !systemTabBar || !props.listShowing}
-        />
-      ) : null}
+      {strip ? <WorkspaceSideBar {...strip} /> : null}
     </View>
   );
 }

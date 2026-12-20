@@ -1768,7 +1768,7 @@ describe("threadListV2ListItemsAreEqual", () => {
 describe("buildThreadListV2ListItems clock scoping", () => {
   const tickQueued = () => [makePendingTask("tick-queued")];
 
-  it("gives every row its time except a snoozed row's wake countdown", () => {
+  it("keeps a single clock when the row already shows a work timer or a wake countdown", () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(BASE_MS);
@@ -1789,11 +1789,19 @@ describe("buildThreadListV2ListItems clock scoping", () => {
         const item = byKey.get(key)!;
         return item.type === "v2-thread" ? item.timeLabel : "<shelf>";
       };
-      // Rows draw their latest activity, working ones too (their status sits on the second
-      // line), and settled rows the time they settled, the stamp their shelf sorts by; the
-      // wake countdown outranks the time on snoozed rows.
+      // Only resting rows show their last activity. Settled rows use the shelf's sort stamp.
       expect(label(`v2-thread:${environmentId}:tick-ready`)).toBe("5m");
-      expect(label(`v2-thread:${environmentId}:tick-working`)).toBe("5m");
+      expect(label(`v2-thread:${environmentId}:tick-working`)).toBe("");
+      vi.setSystemTime(BASE_MS + MINUTE_MS);
+      const next = itemsByThreadKey(
+        buildTickList(
+          [threads.ready, working, threads.settled, threads.snoozed],
+          BASE_MS + MINUTE_MS,
+          tickQueued(),
+        ),
+      );
+      const workKey = `v2-thread:${environmentId}:tick-working`;
+      expect(threadListV2ListItemsAreEqual(byKey.get(workKey)!, next.get(workKey)!)).toBe(true);
       expect(label(`v2-thread:${environmentId}:tick-settled`)).toBe("2d");
       expect(label(`v2-thread:${environmentId}:tick-snoozed`)).toBe("");
       const snoozed = byKey.get(`v2-thread:${environmentId}:tick-snoozed`)!;
@@ -2236,8 +2244,8 @@ describe("multi-day chats", () => {
     const workingRow = rows.find(
       (item) => item.type === "v2-thread" && item.item.thread === working,
     );
-    // A days-long working chat still shows its latest activity on the right.
-    expect(workingRow?.type === "v2-thread" && workingRow.timeLabel).not.toBe("");
+    // Activity age competes with the days-long timer and can look like a restart.
+    expect(workingRow?.type === "v2-thread" && workingRow.timeLabel).toBe("");
   });
 
   it.each([
@@ -2290,12 +2298,51 @@ describe("multi-day chats", () => {
 
     expect(layout.items.find((item) => item.thread === watching)).toMatchObject({
       pinned,
-      longRunningStatus: "Watching Build · 12m: compiling",
+      longRunningStatus: "Watching Build · compiling · 12m ago",
     });
     expect(layout.items.find((item) => item.thread === delegating)).toMatchObject({
       pinned,
       longRunningStatus: "2 subagents running",
     });
+  });
+
+  it("draws one time on a row whose progress line already says how long", () => {
+    const watching = makeThread({
+      id: ThreadId.make("watching"),
+      title: "Watching",
+      pendingBackgroundTasks: [
+        {
+          taskId: "watch",
+          kind: "monitor",
+          description: "Build",
+          lastEventAt: "2026-06-01T23:48:00Z",
+          lastEventSummary: "Build: compiling",
+        },
+      ],
+    });
+    // Counts alone carry no age, so this row keeps the time beside its title.
+    const delegating = makeThread({
+      id: ThreadId.make("delegating"),
+      title: "Delegating",
+      longRunningWork: { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 2 },
+    });
+    const layout = buildThreadListV2Items({
+      threads: [watching, delegating],
+      searchQuery: "",
+      now: NOW,
+    });
+    const timeOf = (thread: EnvironmentThreadShell) => {
+      const row = buildThreadListV2ListItems({ layout, pendingTasks: [] }).find(
+        (item) => item.type === "v2-thread" && item.item.thread === thread,
+      );
+      return row?.type === "v2-thread" ? row.timeLabel : undefined;
+    };
+
+    expect(layout.items.find((item) => item.thread === watching)?.longRunningStatus).toBe(
+      "Watching Build · compiling · 12m ago",
+    );
+    expect(timeOf(watching)).toBe("");
+    expect(timeOf(delegating)).not.toBe("");
   });
 
   it("shows a native timer and its background commands on the waiting row", () => {
@@ -2521,5 +2568,108 @@ describe("resolveThreadListV2RowState", () => {
     expect(resolveThreadListV2RowState({ ...base, working: true, backgrounds: false })).toBeNull();
     expect(resolveThreadListV2RowState({ ...base, needsYou: true, disconnected: true })).toBeNull();
     expect(resolveThreadListV2RowState(base)).toBeNull();
+  });
+});
+
+describe("chat picture stability across search and shelves", () => {
+  it("keeps the same face when searching or collapsing shelves", () => {
+    const withFace = (thread: EnvironmentThreadShell, boxFace: string): EnvironmentThreadShell => ({
+      ...thread,
+      source: { ...thread.source, boxFace },
+    });
+    const older = withFace(
+      makeThread({
+        id: ThreadId.make("older-qa"),
+        title: "qa:short fixture",
+        createdAt: "2026-06-01T10:00:00.000Z",
+        latestUserMessageAt: "2026-06-01T10:00:00.000Z",
+      }),
+      "topic-test",
+    );
+    const firstLong = withFace(
+      makeThread({
+        id: ThreadId.make("long-1"),
+        title: "qa:long first",
+        createdAt: "2026-06-01T10:01:00.000Z",
+        latestUserMessageAt: "2026-06-01T10:01:00.000Z",
+      }),
+      "topic-test",
+    );
+    const secondLong = withFace(
+      makeThread({
+        id: ThreadId.make("long-2"),
+        title: "qa:long second",
+        createdAt: "2026-06-01T10:02:00.000Z",
+        latestUserMessageAt: "2026-06-01T10:02:00.000Z",
+      }),
+      "topic-test",
+    );
+    const settledOlder = makeThread({
+      ...older,
+      settledAt: "2026-06-01T10:05:00.000Z",
+      settledOverride: "settled",
+    });
+
+    const facesFrom = (items: ReadonlyArray<ThreadListV2ListItem>) =>
+      new Map(
+        items
+          .filter((item) => item.type === "v2-thread")
+          .map((item) => [item.item.thread.id, item.face]),
+      );
+
+    const full = facesFrom(
+      buildThreadListV2ListItems({
+        layout: buildThreadListV2Items({
+          threads: [older, firstLong, secondLong],
+          searchQuery: "",
+          now: NOW,
+        }),
+        pendingTasks: [],
+      }),
+    );
+    const searched = facesFrom(
+      buildThreadListV2ListItems({
+        layout: buildThreadListV2Items({
+          threads: [older, firstLong, secondLong],
+          searchQuery: "long",
+          now: NOW,
+        }),
+        pendingTasks: [],
+      }),
+    );
+    const collapsedSettled = facesFrom(
+      buildThreadListV2ListItems({
+        layout: buildThreadListV2Items({
+          threads: [settledOlder, firstLong, secondLong],
+          searchQuery: "",
+          now: NOW,
+          settledShelfExpanded: false,
+        }),
+        pendingTasks: [],
+        settledShelfExpanded: false,
+      }),
+    );
+
+    const narrowedByTab = facesFrom(
+      buildThreadListV2ListItems({
+        layout: buildThreadListV2Items({
+          threads: [firstLong, secondLong],
+          searchQuery: "",
+          now: NOW,
+        }),
+        pendingTasks: [],
+        faceThreads: [older, firstLong, secondLong],
+      }),
+    );
+
+    expect(new Set([full.get(older.id), full.get(firstLong.id), full.get(secondLong.id)]).size).toBe(
+      3,
+    );
+    expect(searched.get(firstLong.id)).toBe(full.get(firstLong.id));
+    expect(searched.get(secondLong.id)).toBe(full.get(secondLong.id));
+    expect(collapsedSettled.get(firstLong.id)).toBe(full.get(firstLong.id));
+    expect(collapsedSettled.get(secondLong.id)).toBe(full.get(secondLong.id));
+    expect(narrowedByTab.get(firstLong.id)).toBe(full.get(firstLong.id));
+    expect(narrowedByTab.get(secondLong.id)).toBe(full.get(secondLong.id));
   });
 });

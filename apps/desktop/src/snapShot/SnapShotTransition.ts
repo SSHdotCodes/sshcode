@@ -120,9 +120,19 @@ function createWindow(
       backgroundThrottling: false,
       contextIsolation: true,
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      nodeIntegrationInWorker: false,
       sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      navigateOnDragDrop: false,
+      webviewTag: false,
     },
   });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-navigate", (event) => event.preventDefault());
+  window.webContents.on("will-redirect", (event) => event.preventDefault());
+  window.webContents.on("will-attach-webview", (event) => event.preventDefault());
   if (alwaysOnTopLevel) window.setAlwaysOnTop(true, alwaysOnTopLevel);
   window.setIgnoreMouseEvents(true);
   return window;
@@ -139,7 +149,7 @@ function transitionHtml(
     width: sourceBounds.width,
     height: sourceBounds.height,
   };
-  return `<!doctype html><style>
+  return `<!doctype html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"></head><style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent}
 #card{position:absolute;left:${source.x}px;top:${source.y}px;width:${source.width}px;height:${source.height}px;contain:strict;overflow:hidden;border-radius:12px;background:#fff;box-shadow:0 24px 70px rgba(0,0,0,.24);transform-origin:center;will-change:transform}
 #content{position:absolute;inset:0;overflow:hidden;border-radius:inherit;transform-origin:center;will-change:transform}

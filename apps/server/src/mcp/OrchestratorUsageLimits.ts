@@ -28,12 +28,34 @@ export const UsageLimitsInput = Schema.Struct({
 // An agent choosing a provider has no use for the day-by-day rise the Usage page prices with.
 const {
   dailyRise: _dailyRise,
+  recentUsageFlat: _flat,
+  recentPaceComparison: _comparison,
   id: _id,
   includedBudget: _includedBudget,
   payAsYouGo: _payAsYouGo,
   informational: _informational,
   ...agentWindowFields
 } = ServerProviderUsageWindow.fields;
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+/** Minute counts are only attached inside this horizon; a later run-out keeps its timestamp. */
+const RUN_OUT_MINUTES_WITHIN_MS = 3 * HOUR_MS;
+/** The limits forecast calls a reset this close "soon" rather than a later day. */
+const UNUSED_EXPIRES_WITHIN_MS = 12 * HOUR_MS;
+
+/**
+ * One account's measured pace. Figures are copied from that account's own
+ * reading: a stale, unavailable, or unmeasured reading keeps the note and
+ * omits them.
+ */
+const UsageLimitPace = Schema.Struct({
+  note: Schema.String,
+  label: Schema.optional(Schema.String),
+  pointsPerHour: Schema.optional(Schema.Number),
+  runsOutAt: Schema.optional(IsoDateTime),
+  unusedExpiresAt: Schema.optional(IsoDateTime),
+});
 
 const Reading = Schema.Struct({
   checkedAt: IsoDateTime,
@@ -53,6 +75,10 @@ const Reading = Schema.Struct({
   ),
   externalUsage: ServerProviderUsageLimits.fields.externalUsage,
   balance: Schema.optional(Schema.String),
+  pace: Schema.optional(UsageLimitPace).annotate({
+    description:
+      "Measured account pace. Stale data or missing history yields a reason and no figures.",
+  }),
 });
 
 export const UsageLimitsResult = Schema.Struct({
@@ -98,6 +124,181 @@ function isStale(checkedAt: string, now: number): boolean {
   return now - Date.parse(checkedAt) > USAGE_LIMIT_STALE_AFTER_MS;
 }
 
+function iso(ms: number): string {
+  return DateTime.formatIso(DateTime.makeUnsafe(ms));
+}
+
+/** Same minute rounding as `runOutInMinutes`, and only while that field is present. */
+function runOutMinutes(runOutAt: number, now: number): number | undefined {
+  if (runOutAt - now > RUN_OUT_MINUTES_WITHIN_MS) return undefined;
+  return Math.max(1, Math.round((runOutAt - now) / MINUTE_MS));
+}
+
+function formatPoints(rate: number): string {
+  return String(Math.round(rate * 1000) / 1000);
+}
+
+/** Same change planPace calls on the Limits page: 4 points, or a quarter of the faster half hour. */
+function paceTrend(comparison: { readonly previous: number; readonly latest: number }): string {
+  const { previous, latest } = comparison;
+  const changed = Math.abs(latest - previous) >= Math.max(4, Math.max(previous, latest) * 0.25);
+  const trend = changed ? (latest > previous ? "Picking up" : "Slowing") : "Similar pace";
+  return `${trend}, ${formatPoints(previous)} → ${formatPoints(latest)} percentage points/h`;
+}
+
+function resetMillis(resetsAt: string | undefined): number | null {
+  if (resetsAt === undefined) return null;
+  const at = Date.parse(resetsAt);
+  return Number.isFinite(at) ? at : null;
+}
+
+interface MeasuredPace {
+  readonly label: string;
+  readonly pointsPerHour?: number;
+  readonly runsOutAt?: number;
+  readonly unusedExpiresAt?: number;
+  readonly sentence: string;
+}
+
+/** Pace for one window, from the rates already stored on it. */
+function measuredPace(window: ServerProviderUsageWindow, now: number): MeasuredPace | undefined {
+  if (window.informational || window.limited || window.usedPercent >= 100) return undefined;
+  const reset = resetMillis(window.resetsAt);
+  if (reset !== null && reset <= now) return undefined;
+  const rate = window.recentPercentPerHour;
+  const flat = window.recentUsageFlat === true;
+  const comparison = window.recentPaceComparison;
+  const comparable =
+    comparison !== undefined && Math.max(comparison.previous, comparison.latest) > 0;
+  const runOutAt = recentUsageRunOut(window, now);
+  if (rate === undefined && !flat && !comparable && runOutAt === null) return undefined;
+
+  const parts: string[] = [];
+  if (rate !== undefined) parts.push(`${formatPoints(rate)} percentage points/h`);
+  if (comparable && comparison) {
+    const { previous, latest } = comparison;
+    const changed = Math.abs(latest - previous) >= Math.max(4, Math.max(previous, latest) * 0.25);
+    if (changed || rate === undefined) parts.push(paceTrend(comparison));
+  } else if (rate === undefined && flat) {
+    parts.push("no rise in at least 30 min");
+  }
+  let unusedExpiresAt: number | undefined;
+  if (runOutAt !== null) {
+    const minutes = runOutMinutes(runOutAt, now);
+    parts.push(
+      minutes === undefined
+        ? "runs out before its reset"
+        : `runs out in ${minutes} min, before its reset`,
+    );
+  } else if (
+    reset !== null &&
+    reset - now <= UNUSED_EXPIRES_WITHIN_MS &&
+    100 - window.usedPercent >= 1 &&
+    (flat || rate !== undefined)
+  ) {
+    unusedExpiresAt = reset;
+    parts.push("unused allowance expires at the reset");
+  }
+  if (parts.length === 0) return undefined;
+  return {
+    label: window.label,
+    ...(rate === undefined ? {} : { pointsPerHour: rate }),
+    ...(runOutAt === null ? {} : { runsOutAt: runOutAt }),
+    ...(unusedExpiresAt === undefined ? {} : { unusedExpiresAt }),
+    sentence: `${window.label}: ${parts.join(", ")}.`,
+  };
+}
+
+function bankedResetExpiry(
+  limits: ServerProviderUsageLimits,
+  now: number,
+): { readonly expiresAt: number; readonly sentence: string } | undefined {
+  const credits = limits.resetCredits;
+  if (credits === undefined || credits.availableCount <= 0 || credits.nextExpiresAt === undefined) {
+    return undefined;
+  }
+  const expiresAt = Date.parse(credits.nextExpiresAt);
+  if (
+    !Number.isFinite(expiresAt) ||
+    expiresAt <= now ||
+    expiresAt - now > UNUSED_EXPIRES_WITHIN_MS
+  ) {
+    return undefined;
+  }
+  const count = credits.availableCount;
+  return {
+    expiresAt,
+    sentence:
+      count === 1
+        ? "1 unused banked reset expires soon."
+        : `${count} unused banked resets expire soon.`,
+  };
+}
+
+function openForPace(window: ServerProviderUsageWindow, now: number): boolean {
+  if (window.informational || window.limited || window.usedPercent >= 100) return false;
+  const reset = resetMillis(window.resetsAt);
+  return reset === null || reset > now;
+}
+
+/**
+ * A short reading of pace already measured for this account. Accounts are
+ * never matched against each other, and a stale reading contributes no rate.
+ */
+function paceGuidance(
+  limits: ServerProviderUsageLimits,
+  stale: boolean,
+  now: number,
+): typeof UsageLimitPace.Type | undefined {
+  if (limits.unavailable?.reason === "unsupported") return undefined;
+  if (stale || limits.refreshing === true) {
+    return { note: "Stale reading; pace is not current." };
+  }
+  if (limits.unavailable !== undefined) {
+    return { note: "Limits unavailable; pace is not current." };
+  }
+  const measured = limits.windows
+    .flatMap((window) => {
+      const pace = measuredPace(window, now);
+      return pace === undefined ? [] : [pace];
+    })
+    .sort(
+      (left, right) =>
+        (left.runsOutAt ?? Number.POSITIVE_INFINITY) -
+          (right.runsOutAt ?? Number.POSITIVE_INFINITY) ||
+        (left.unusedExpiresAt ?? Number.POSITIVE_INFINITY) -
+          (right.unusedExpiresAt ?? Number.POSITIVE_INFINITY) ||
+        (right.pointsPerHour ?? 0) - (left.pointsPerHour ?? 0),
+    );
+  const credit = bankedResetExpiry(limits, now);
+  if (measured.length === 0 && credit === undefined) {
+    return limits.windows.some((window) => openForPace(window, now))
+      ? { note: "No measured pace history." }
+      : undefined;
+  }
+  const shown = measured.slice(0, 2);
+  const extra = measured.length - shown.length;
+  const note = [
+    ...shown.map((window) => window.sentence),
+    ...(extra > 0
+      ? [`${extra} more ${extra === 1 ? "window has" : "windows have"} measured pace.`]
+      : []),
+    ...(credit === undefined ? [] : [credit.sentence]),
+  ].join(" ");
+  const primary = shown[0];
+  const expiries = [primary?.unusedExpiresAt, credit?.expiresAt].filter(
+    (at): at is number => at !== undefined,
+  );
+  const unusedExpiresAt = expiries.length === 1 ? expiries[0] : undefined;
+  return {
+    note,
+    ...(primary === undefined ? {} : { label: primary.label }),
+    ...(primary?.pointsPerHour === undefined ? {} : { pointsPerHour: primary.pointsPerHour }),
+    ...(primary?.runsOutAt === undefined ? {} : { runsOutAt: iso(primary.runsOutAt) }),
+    ...(unusedExpiresAt === undefined ? {} : { unusedExpiresAt: iso(unusedExpiresAt) }),
+  };
+}
+
 function reading(
   driver: ProviderDriverKind,
   limits: ServerProviderUsageLimits,
@@ -107,6 +308,8 @@ function reading(
   const windows = limits.windows.map((window) => {
     const {
       dailyRise: _rise,
+      recentUsageFlat: _flat,
+      recentPaceComparison: _comparison,
       id: _id,
       includedBudget: _budget,
       payAsYouGo: _overage,
@@ -114,14 +317,14 @@ function reading(
       ...fields
     } = window;
     const runOutAt = stale ? null : recentUsageRunOut(window, now);
+    const runOutInMinutes = runOutAt === null ? undefined : runOutMinutes(runOutAt, now);
     return {
       ...fields,
-      ...(runOutAt !== null && runOutAt - now <= 3 * 60 * 60_000
-        ? { runOutInMinutes: Math.max(1, Math.round((runOutAt - now) / 60_000)) }
-        : {}),
+      ...(runOutInMinutes === undefined ? {} : { runOutInMinutes }),
     };
   });
   const credits = limits.resetCredits;
+  const pace = paceGuidance(limits, stale, now);
   return {
     checkedAt: limits.checkedAt,
     stale,
@@ -137,6 +340,7 @@ function reading(
       : {}),
     ...(limits.externalUsage ? { externalUsage: limits.externalUsage } : {}),
     ...(limits.balance === undefined ? {} : { balance: formatCompactUsageBalance(limits.balance) }),
+    ...(pace === undefined ? {} : { pace }),
   };
 }
 

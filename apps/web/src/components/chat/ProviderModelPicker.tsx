@@ -2,6 +2,8 @@ import { useAtomValue } from "@effect/atom-react";
 import { useUpdateClientSettings } from "../../hooks/useSettings";
 import {
   composerModelName,
+  modelDisplayLabel,
+  retainedModelDisplay,
   effortGauge,
   type EffortDisplay,
 } from "@t3tools/client-runtime/composer-model-display";
@@ -11,6 +13,7 @@ import {
   type EnvironmentId,
   type ProviderDriverKind,
   type ProviderOptionSelection,
+  type ModelPickerChoice,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
@@ -100,6 +103,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     model: string,
     options?: ReadonlyArray<ProviderOptionSelection>,
     accountPick?: boolean,
+    effort?: ModelPickerChoice["effort"],
   ) => void;
 }) {
   // Read once here: the React Compiler treats a `props` object whose member is used as a `ref`
@@ -136,6 +140,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       model: props.model,
       options: selectedInstanceOptions,
     }) ??
+    retainedModelDisplay(activeInstanceId, props.model, selectedInstanceOptions) ??
     (activeEntry?.driverKind === "opencode" || activeEntry?.driverKind === "antigravity"
       ? undefined
       : selectedInstanceOptions[0]);
@@ -145,7 +150,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       ? "Choose model"
       : props.model || "Choose model";
   const triggerLabel = selectedModel
-    ? `${props.isComposerOwned ? selectedModel.name : getTriggerDisplayModelLabel(selectedModel)}${selectedModel.isUnavailable ? " (Unavailable)" : ""}`
+    ? `${props.isComposerOwned ? modelDisplayLabel(selectedModel.name) : getTriggerDisplayModelLabel(selectedModel)}${selectedModel.isUnavailable ? " (Unavailable)" : ""}`
     : triggerTitle;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const primaryProviders = useAtomValue(
@@ -234,13 +239,14 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     model: string,
     options?: ReadonlyArray<ProviderOptionSelection>,
     accountPick?: boolean,
+    effort?: ModelPickerChoice["effort"],
   ) => {
     if (props.disabled) return;
     if (props.selectedModels !== undefined && props.onToggleModel) {
       props.onToggleModel(instanceId, model, options);
       return;
     }
-    props.onInstanceModelChange(instanceId, model, options, accountPick);
+    props.onInstanceModelChange(instanceId, model, options, accountPick, effort);
     if (!showReasoningColumn) setIsMenuOpen(false);
   };
 
@@ -251,14 +257,17 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     const entry = props.instanceEntries.find(
       (candidate) => candidate.instanceId === selection.instanceId,
     );
-    const model = resolveModelPickerSelectedModel({
-      driverKind: entry?.driverKind,
-      model: selection.model,
-      options: props.modelOptionsByInstance.get(selection.instanceId) ?? [],
-    });
+    const options = props.modelOptionsByInstance.get(selection.instanceId) ?? [];
+    const model =
+      resolveModelPickerSelectedModel({
+        driverKind: entry?.driverKind,
+        model: selection.model,
+        options,
+      }) ?? retainedModelDisplay(selection.instanceId, selection.model, options);
     return {
       ...selection,
       entry,
+      iconModel: model ?? selection.model,
       label: model
         ? `${modelTriggerName(model)}${model.isUnavailable ? " (Unavailable)" : ""}`
         : selection.model,
@@ -326,6 +335,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                   selection.entry ? (
                     <ProviderInstanceIcon
                       key={`${selection.instanceId}:${selection.model}`}
+                      model={selection.iconModel}
                       driverKind={selection.entry.driverKind}
                       displayName={selection.entry.displayName}
                       accentColor={selection.entry.accentColor}
@@ -344,6 +354,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             </span>
           ) : activeEntry && props.triggerLabel === undefined ? (
             <ProviderInstanceIcon
+              model={selectedModel ?? props.model}
               driverKind={activeEntry.driverKind}
               displayName={activeEntry.displayName}
               accentColor={activeEntry.accentColor}

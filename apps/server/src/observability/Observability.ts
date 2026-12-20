@@ -29,6 +29,7 @@ const ROUTINE_TRACE_SPANS: ReadonlySet<string> = new Set([
   "ThreadSettlementServiceV2.pullRequestFor",
   "ServerSecretStore.get",
   "OrchestrationEventStore.rowToV2StoredEvent",
+  "ThreadLiveEventCoalescer.offerAll",
   "ThreadLiveEventCoalescer.flushPending",
   "ThreadLiveEventCoalescer.cancelWindow",
   "EnvironmentThreadState.applyEventsLocked",

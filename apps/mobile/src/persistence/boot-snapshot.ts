@@ -300,14 +300,78 @@ export function updateBootSnapshot(patch: Partial<BootSnapshot>): void {
   }, WRITE_DEBOUNCE_MS);
 }
 
-/** Removes persisted sync cursor and route memory for one environment. */
+function stripEnvironmentFromHomeFirstScreen(
+  screen: BootSnapshotHomeFirstScreen | undefined,
+  environmentId: string,
+): { readonly next: BootSnapshotHomeFirstScreen | undefined; readonly changed: boolean } {
+  if (!screen) return { next: screen, changed: false };
+  let changed = false;
+  const removedProjectKeys = new Set<string>();
+  const shells = screen.shells?.filter((entry) => {
+    const matches = isPlainRecord(entry) && entry.environmentId === environmentId;
+    if (matches) changed = true;
+    return !matches;
+  });
+  const projects = screen.projects?.filter((entry) => {
+    const matches = isPlainRecord(entry) && entry.environmentId === environmentId;
+    if (matches) {
+      changed = true;
+      if (typeof entry.id === "string") {
+        removedProjectKeys.add(entry.id);
+        removedProjectKeys.add(`${environmentId}:${entry.id}`);
+      }
+    }
+    return !matches;
+  });
+  const filterIds = (ids: ReadonlyArray<string> | undefined) =>
+    ids?.filter((id) => {
+      const matches = id === environmentId;
+      if (matches) changed = true;
+      return !matches;
+    });
+  const settlementEnvironmentIds = filterIds(screen.settlementEnvironmentIds);
+  const snoozeEnvironmentIds = filterIds(screen.snoozeEnvironmentIds);
+  const pinningEnvironmentIds = filterIds(screen.pinningEnvironmentIds);
+  let favicons = screen.favicons;
+  if (favicons) {
+    const nextFavicons: Record<string, string> = {};
+    for (const [key, uri] of Object.entries(favicons)) {
+      if (
+        removedProjectKeys.has(key) ||
+        key === environmentId ||
+        key.startsWith(`${environmentId}:`)
+      ) {
+        changed = true;
+        continue;
+      }
+      nextFavicons[key] = uri;
+    }
+    favicons = nextFavicons;
+  }
+  if (!changed) return { next: screen, changed: false };
+  return {
+    changed: true,
+    next: {
+      ...screen,
+      ...(shells !== undefined ? { shells } : {}),
+      ...(projects !== undefined ? { projects } : {}),
+      ...(settlementEnvironmentIds !== undefined ? { settlementEnvironmentIds } : {}),
+      ...(snoozeEnvironmentIds !== undefined ? { snoozeEnvironmentIds } : {}),
+      ...(pinningEnvironmentIds !== undefined ? { pinningEnvironmentIds } : {}),
+      ...(favicons !== undefined ? { favicons } : {}),
+    },
+  };
+}
+
+/** Removes persisted sync cursor, route memory, and Frame-1 preview data for one environment. */
 export function clearBootSnapshotEnvironment(environmentId: string): void {
   const current = cacheLoaded ? cachedSnapshot : readBootSnapshotSync();
   if (current === null) return;
   const hasCursor = current.syncCursors !== undefined && environmentId in current.syncCursors;
   const hasRoute =
     current.lastConnectedRoutes !== undefined && environmentId in current.lastConnectedRoutes;
-  if (!hasCursor && !hasRoute) return;
+  const strippedHome = stripEnvironmentFromHomeFirstScreen(current.homeFirstScreen, environmentId);
+  if (!hasCursor && !hasRoute && !strippedHome.changed) return;
   const nextSyncCursors = hasCursor ? { ...current.syncCursors } : undefined;
   if (nextSyncCursors) delete nextSyncCursors[environmentId];
   const nextRoutes = hasRoute ? { ...current.lastConnectedRoutes } : undefined;
@@ -317,15 +381,10 @@ export function clearBootSnapshotEnvironment(environmentId: string): void {
     ...current,
     ...(nextSyncCursors !== undefined ? { syncCursors: nextSyncCursors } : {}),
     ...(nextRoutes !== undefined ? { lastConnectedRoutes: nextRoutes } : {}),
+    ...(strippedHome.next !== undefined ? { homeFirstScreen: strippedHome.next } : {}),
   };
   dirty = true;
-  if (flushTimer !== null) {
-    clearTimeout(flushTimer);
-  }
-  flushTimer = setTimeout(() => {
-    flushTimer = null;
-    flushBootSnapshotSync();
-  }, WRITE_DEBOUNCE_MS);
+  flushBootSnapshotSync();
 }
 
 /** Clears the boot snapshot both in memory and in SQLite. */

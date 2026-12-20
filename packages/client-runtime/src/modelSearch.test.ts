@@ -389,3 +389,18 @@ describe("makerRoutesBestFirst", () => {
     ]);
   });
 });
+
+describe("typos stay inside one word", () => {
+  const helium = {
+    name: "Gemini Helium",
+    slug: "gemini-helium",
+    driverKind: "grok",
+    providerDisplayName: "Grok Personal",
+  };
+  it("finds a misspelt word, never letters spread across words", () => {
+    expect(scoreModelPickerSearch(helium, "helum")).not.toBeNull();
+    expect(
+      scoreModelPickerSearch({ ...helium, name: "Gemini Helium Mirror" }, "glimmer"),
+    ).toBeNull();
+  });
+});

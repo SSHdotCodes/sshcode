@@ -9,6 +9,38 @@ import { planWorkflowDelegation } from "./delegation.ts";
 import { runFixture, selection } from "./fixtures.ts";
 
 describe("workflow delegation policy", () => {
+  it("does not invent a workflow level and respects a requested effort without changing drawn options", () => {
+    const run = runFixture();
+    const input = { task: "Review", title: "Worker", target: { model: selection.model } };
+    const implicit = planWorkflowDelegation(run, run.leadThreadId, input, {
+      ...selection,
+      options: [{ id: "reasoningEffort", value: "low" }],
+    });
+    if ("error" in implicit) throw new Error(implicit.error);
+    expect(implicit.input.target.options).toBeUndefined();
+    const speed = { id: "fastMode", value: true };
+    const extra = { id: "reasoningEffort", value: "xhigh" };
+    const withOptions = {
+      ...run,
+      snapshot: {
+        ...run.snapshot,
+        nodes: run.snapshot.nodes.map((node) =>
+          node.kind === "agent" && node.id === implicit.node.id
+            ? { ...node, model: { ...selection, options: [speed, { ...extra, value: "medium" }] } }
+            : node,
+        ),
+      },
+    };
+    const explicit = planWorkflowDelegation(
+      withOptions,
+      run.leadThreadId,
+      { ...input, target: { ...input.target, options: [extra, { ...speed, value: false }] } },
+      selection,
+    );
+    if ("error" in explicit) throw new Error(explicit.error);
+    expect(explicit.input.target.options).toEqual([speed, extra]);
+  });
+
   it("matches unlabeled boxes that share a model by their run names", () => {
     const base = runFixture();
     const worker = base.snapshot.nodes.find((n) => n.id === "worker")!;

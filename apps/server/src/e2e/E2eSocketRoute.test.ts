@@ -21,6 +21,7 @@ import * as ServerBrowser from "../preview/ServerBrowser.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as AgentTokenCost from "../provider/AgentTokenCost.ts";
+import * as ProviderMaintenanceRunner from "../provider/providerMaintenanceRunner.ts";
 import * as ThreadUsageService from "../usage/ThreadUsageService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Devices from "./E2eDeviceStore.ts";
@@ -128,6 +129,7 @@ it.live("the upgrade reaches the encrypted socket unless the setting says off", 
         Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
         Layer.mock(ThreadUsageService.ThreadUsageService)({}),
         Layer.mock(AgentTokenCost.AgentTokenCost)({}),
+        Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
         Layer.succeed(SqlClient.SqlClient, {} as SqlClient.SqlClient),
         Layer.mock(Devices.E2eDeviceStore)({}),
         Layer.mock(Enrollment.E2eEnrollment)({}),
@@ -165,12 +167,23 @@ it("copies the /ws RPC composition token for token, except the declared differen
     const stop = flat.indexOf(end.replace(/\s+/g, ""), start);
     expect(start).toBeGreaterThan(-1);
     expect(stop).toBeGreaterThan(start);
-    return flat.slice(start, stop);
+    // The owner guard applies to both profile changes and key management.
+    // It is bound once, outside the inner generator, for both RPC layers.
+    const guard = flat.lastIndexOf("constdirectOwner=canManageApiKeys(", start);
+    expect(guard).toBeGreaterThan(-1);
+    const endGuard = flat.indexOf(";", guard);
+    expect(endGuard).toBeLessThan(start);
+    const handlers = flat.slice(start, stop);
+    expect(handlers).toContain("directOwner,serverScope)");
+    return flat.slice(guard, endGuard + 1) + handlers;
   };
   // Each declared difference, `/ws` form → encrypted form, must apply exactly once.
   const DIFFERENCES: ReadonlyArray<readonly [string, string]> = [
     // §4.6: scopes come from the E2E context; never an owner session; never a local terminal.
-    ["RpcAuthorization.layer(session.scopes)", "RpcAuthorization.layer(context.scopes)"],
+    [
+      "RpcAuthorization.layer(session.scopes,directOwner)",
+      "RpcAuthorization.layer(context.scopes,directOwner)",
+    ],
     [
       'OwnerSession.withAuthenticatedSession(session,"plaintext")',
       'OwnerSession.withAuthenticatedSession(session,"e2e")',
@@ -178,6 +191,12 @@ it("copies the /ws RPC composition token for token, except the declared differen
     [
       "TerminalHandoffService.isLocalTerminalClient({provenance:httpRequestProvenance(request),surface:clientOrigin.surface,connectionMethod:clientAnalyticsProps.connectionMethod,subject:session.subject})",
       "false",
+    ],
+    // Preserve the actual handshake. The synthetic inner headers are empty. Only the
+    // encrypted socket lets the owner's approved phone key stand in for the route.
+    [
+      "canManageApiKeys(session,httpRequestProvenance(request))",
+      "canManageApiKeys(session,httpRequestProvenance(outer),{encrypted:true})",
     ],
     // §5.4: plain JSON; compression and framing live in the record layer.
     ["withChunkedMessages(request,requestUrl.value)", "inner"],

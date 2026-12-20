@@ -105,7 +105,29 @@ export type E2eFailure =
 
 /** How one client run ended. `loopback`: the caller keeps today's plaintext loopback path. */
 export type E2eOutcome = E2eFailure | { readonly state: "stopped" | "loopback" };
+export interface PreviewChannelTarget {
+  readonly threadId: string;
+  readonly tabId: string;
+  readonly interactive: boolean;
+}
+
+/** The only key material the bundled viewer receives. No login, device key or RPC access. */
+export interface PreviewChannelGrant {
+  readonly environmentId: string;
+  readonly url: string;
+  readonly privateKey: readonly number[];
+  readonly serverKey: readonly number[];
+  readonly version: 1 | 2;
+  readonly orchestrationProtocol: number;
+  readonly appVersion: string;
+}
+
 interface OpenSession {
+  /** The caller aborts on unmount, including while the server is answering. */
+  readonly grantPreview?: (
+    target: PreviewChannelTarget,
+    signal: AbortSignal,
+  ) => Promise<PreviewChannelGrant>;
   readonly openStream: EncryptedStreamSession["openStream"];
   readonly writeRpc: (message: string | Uint8Array) => Promise<void>;
 }
@@ -369,7 +391,13 @@ export function startE2eClient(options: E2eClientOptions) {
 }
 
 interface AttemptInput {
-  readonly options: E2eClientOptions;
+  /** A channel needs only its grant. It cannot read or change enrollment or pins. */
+  readonly options:
+    | E2eClientOptions
+    | (Omit<E2eClientOptions, "trust" | "enrolledAt"> & {
+        readonly trust?: never;
+        readonly enrolledAt?: never;
+      });
   readonly primitives: NoisePrimitives;
   readonly codec: StreamTextCodec;
   readonly url: string;
@@ -386,6 +414,43 @@ interface AttemptInput {
   readonly knownServerVersion: number | undefined;
   readonly expectedRemoteKey: Uint8Array | undefined;
   readonly onOpen: () => void;
+}
+
+/** One channel handshake, pinned to the server authenticated on the main socket.
+ * The view owns reconnects and reuses this grant across changes of frame size. */
+export function startPreviewChannel(
+  grant: PreviewChannelGrant,
+  options: Pick<E2eClientOptions, "clock" | "openSocket" | "onEvent"> & {
+    readonly primitives: NoisePrimitives;
+  },
+) {
+  const { primitives } = options;
+  const raw = Uint8Array.from(grant.privateKey);
+  const identity = new NoiseIdentity(primitives, raw);
+  raw.fill(0);
+  const attempt = connect({
+    options: {
+      ...options,
+      address: grant.url,
+      environmentId: grant.environmentId,
+      orchestrationProtocol: grant.orchestrationProtocol,
+      client: { surface: "mobile", appVersion: grant.appVersion },
+    },
+    primitives,
+    codec: defaultTextCodec(),
+    url: grant.url,
+    identity,
+    psk: undefined,
+    pinned: undefined,
+    prepared: undefined,
+    login: undefined,
+    version: grant.version,
+    newest: E2E_PROTOCOL_VERSION,
+    knownServerVersion: grant.version,
+    expectedRemoteKey: Uint8Array.from(grant.serverKey),
+    onOpen: () => {},
+  });
+  return { done: attempt.done, close: attempt.stop };
 }
 
 type Phase =
@@ -416,6 +481,8 @@ function wireFailure(phase: Phase): Extract<E2eFailure, { state: "transient" }>[
 function connect(input: AttemptInput) {
   const { options, codec, primitives, identity, psk, prepared, login } = input;
   const { clock, environmentId, enrollment } = options;
+  const channel = options.trust === undefined;
+  const pendingGrants = new Map<string, (accepted: boolean) => void>();
   let phase: Phase = "opening";
   let socket: E2eWireSocket | undefined;
   let unlisten: (() => void) | undefined;
@@ -438,6 +505,7 @@ function connect(input: AttemptInput) {
     phase = "closed";
     cancelTimer?.();
     unlisten?.();
+    for (const settle of pendingGrants.values()) settle(false);
     handshake?.close();
     if (session) session.close();
     else if (split?.state === "ready") split.result.transport.close();
@@ -540,6 +608,7 @@ function connect(input: AttemptInput) {
           ...(enrollment ? { enroll: { label: enrollment.label, kind: enrollment.kind } } : {}),
           // Encrypted to the server's static key, checked against the remembered one above.
           ...(session ? { session } : {}),
+          ...(channel ? { channel: true } : {}),
         }),
       );
       let message: Uint8Array;
@@ -583,6 +652,7 @@ function connect(input: AttemptInput) {
     };
     const pin = authenticatedPin;
     if (
+      options.trust &&
       reason === "device-removed" &&
       pin &&
       peerStatic &&
@@ -614,6 +684,17 @@ function connect(input: AttemptInput) {
         remoteClose(reason, message);
         return;
       }
+      case "ping":
+        if (channel)
+          void session!
+            .sendControl({ t: "pong", n: control.n })
+            .catch(() => terminate(transient("session")));
+        return;
+      case "channel-ok":
+      case "channel-refused":
+        if (typeof control.key === "string")
+          pendingGrants.get(control.key)?.(control.t === "channel-ok");
+        return;
       case "devices-changed":
         options.onEvent(parseDevicesChanged(control));
         return;
@@ -623,6 +704,54 @@ function connect(input: AttemptInput) {
         return;
       default:
         throw new Error("Unexpected E2E control");
+    }
+  }
+
+  async function grantPreview(
+    writer: EncryptedStreamSession,
+    serverKey: Uint8Array,
+    target: PreviewChannelTarget,
+    signal: AbortSignal,
+  ): Promise<PreviewChannelGrant> {
+    if (signal.aborted || isClosed()) throw new Error("Browser session ended.");
+    const keyPair = generateKeyPair(primitives);
+    const key = Base64Url.encode(keyPair.publicKey);
+    const end = () => {
+      pendingGrants.get(key)?.(false);
+      void writer.sendControl({ t: "channel-end", key }).catch(() => {});
+    };
+    signal.addEventListener("abort", end, { once: true });
+    try {
+      const accepted = await new Promise<boolean>((resolve) => {
+        const cancelTimeout = clock.schedule(HANDSHAKE_TIMEOUT_MS, () =>
+          pendingGrants.get(key)?.(false),
+        );
+        pendingGrants.set(key, (ok) => {
+          pendingGrants.delete(key);
+          cancelTimeout();
+          resolve(ok);
+        });
+        void writer
+          .sendControl({ t: "channel", key, target: { ...target, kind: "preview" } })
+          .catch(() => pendingGrants.get(key)?.(false));
+      });
+      if (!accepted || signal.aborted || isClosed())
+        throw new Error("This session can't open an encrypted browser stream.");
+      return {
+        environmentId,
+        url: input.url,
+        privateKey: Array.from(keyPair.privateKey),
+        serverKey: Array.from(serverKey),
+        version: input.version,
+        orchestrationProtocol: options.orchestrationProtocol,
+        appVersion: options.client.appVersion,
+      };
+    } catch (error) {
+      signal.removeEventListener("abort", end);
+      if (!signal.aborted) end();
+      throw error;
+    } finally {
+      keyPair.privateKey.fill(0);
     }
   }
 
@@ -650,7 +779,7 @@ function connect(input: AttemptInput) {
         remoteClose(first.reason, first.message);
         return;
       }
-      if (prepared) {
+      if (prepared && options.trust) {
         const pin: MacPin = {
           v: 1,
           publicKey: peerStatic,
@@ -664,7 +793,7 @@ function connect(input: AttemptInput) {
           return;
         }
         authenticatedPin = pin;
-      } else if (login) {
+      } else if (login && options.trust) {
         // The first `ready` fixes the key; a different one later is refused before message 3.
         if (!input.expectedRemoteKey) {
           try {
@@ -674,12 +803,12 @@ function connect(input: AttemptInput) {
             return;
           }
         }
-      } else if (first.deviceId !== authenticatedPin?.deviceId) {
+      } else if (!channel && first.deviceId !== authenticatedPin?.deviceId) {
         terminate({ state: "blocked", reason: "device-unknown" });
         return;
       }
       if (isClosed()) return;
-      if (first.newest !== (input.knownServerVersion ?? 1) && primitives.kem) {
+      if (options.trust && first.newest !== (input.knownServerVersion ?? 1) && primitives.kem) {
         // Next time starts with the right version, also after an enrollment, which itself
         // runs version 1. Losing this write costs one round trip. A server that runs only
         // version 1 and was never known otherwise writes nothing.
@@ -687,6 +816,7 @@ function connect(input: AttemptInput) {
       }
       const writer = createStreamSession({
         role: "client",
+        channel,
         transport: result.transport,
         clock,
         textCodec: codec,
@@ -696,7 +826,7 @@ function connect(input: AttemptInput) {
       });
       session = writer;
       // `pinned` reports a committed pin (S2); a login pins nothing.
-      if (!login) await writer.sendControl({ t: "pinned", deviceId: first.deviceId });
+      if (!login && !channel) await writer.sendControl({ t: "pinned", deviceId: first.deviceId });
       if (isClosed()) return;
       phase = "open";
       input.onOpen();
@@ -709,6 +839,12 @@ function connect(input: AttemptInput) {
           version: input.version,
         },
         session: {
+          ...(login
+            ? {
+                grantPreview: (target: PreviewChannelTarget, signal: AbortSignal) =>
+                  grantPreview(writer, result.remoteStaticKey, target, signal),
+              }
+            : {}),
           openStream: (head, config) => writer.openStream(head, config),
           writeRpc: (message) => writer.writeRpc(message),
         },

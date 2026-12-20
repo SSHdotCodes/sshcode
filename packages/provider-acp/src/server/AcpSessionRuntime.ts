@@ -1658,7 +1658,7 @@ export const make = (
             const resolved = resolveLinuxCgroupTargetCommand(
               spawnCommand.command,
               options.spawn.cwd ?? options.cwd,
-              { ...process.env, ...options.spawn.env },
+              { ...(options.spawn.extendEnv === false ? {} : process.env), ...options.spawn.env },
             );
             if (resolved !== undefined) return resolved;
             return yield* new EffectAcpErrors.AcpSpawnError({
@@ -1677,7 +1677,10 @@ export const make = (
             args: spawnCommand.args,
             name: "acp",
             threadId: yield* AgentScopeThreadId,
-            env: { ...process.env, ...options.spawn.env },
+            env: {
+              ...(options.spawn.extendEnv === false ? {} : process.env),
+              ...options.spawn.env,
+            },
           });
     const scopedSpawnCommand =
       scopedLaunch === undefined ? spawnCommand : { ...scopedLaunch, shell: false };

@@ -40,6 +40,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "../config.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as EventSink from "./EventSink.ts";
+import { hiddenChatMessage } from "./hiddenMessages.ts";
 import { openSearchIndex } from "./ThreadSearchIndex.ts";
 import {
   DEFAULT_EMBEDDING_CONFIG,
@@ -158,27 +159,6 @@ const visibleSearchThread = (
   sql: SqlClient.SqlClient,
 ) => sql`json_extract(t.payload_json,'$.creationSource') IS NOT 'workflows'
   AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'`;
-// A chat no longer shows a rolled-back turn, nor a message of a stopped turn that no shown
-// item carries, such as a queued prompt that never ran (unless storage maintenance kept it);
-// search must not find them either.
-const hiddenSearchMessage = (sql: SqlClient.SqlClient) => sql`EXISTS (
-  SELECT 1 FROM orchestration_v2_projection_runs r
-  WHERE r.run_id = m.run_id
-    AND (
-      r.status = 'rolled_back'
-      OR (
-        r.status = 'cancelled'
-        AND COALESCE(json_extract(r.payload_json, '$.retainQueuedMessage'), 0) = 0
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items i
-          WHERE i.run_id = r.run_id
-            AND json_extract(i.payload_json, '$.messageId') = m.message_id
-            AND json_extract(i.payload_json, '$.inputIntent') IS NOT 'queued_turn'
-        )
-      )
-    )
-)`;
-
 const boardNotePattern = `${TEAM_BOARD_NOTE_PREFIX}*`;
 
 // The same activity fields as the chat list. Held queue entries do not replace
@@ -196,7 +176,7 @@ const searchActivityColumns = (sql: SqlClient.SqlClient) => sql`
   (SELECT m.message_id FROM orchestration_v2_projection_messages m
     WHERE m.thread_id = t.thread_id AND m.role = 'user' AND m.streaming = 0
       AND m.message_id NOT GLOB ${boardNotePattern}
-      AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user' AND NOT ${hiddenSearchMessage(sql)}
+      AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user' AND NOT ${hiddenChatMessage(sql)}
     ORDER BY m.created_at, m.message_id LIMIT 1) AS firstUserMessageId`;
 const joinSearchActivityRun = (sql: SqlClient.SqlClient) => sql`
   LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
@@ -210,7 +190,7 @@ const joinSearchActivityRun = (sql: SqlClient.SqlClient) => sql`
 export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number) => sql`
   SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
     m.role AS source, json_extract(m.payload_json, '$.text') AS text,
-    m.created_at AS "createdAt", m.updated_at AS "updatedAt", ${hiddenSearchMessage(sql)} AS hidden
+    m.created_at AS "createdAt", m.updated_at AS "updatedAt", ${hiddenChatMessage(sql)} AS hidden
   FROM orchestration_v2_projection_messages m
   CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
   CROSS JOIN projection_projects p ON p.project_id = t.project_id
@@ -257,7 +237,7 @@ export const make = Effect.gen(function* () {
     new ThreadSearchError({ operation: Schema.isSchemaError(cause) ? "decode" : "query", cause });
   const read = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(NodeSqliteClient.readOnly);
   const visibleThread = visibleSearchThread(sql);
-  const hiddenMessage = hiddenSearchMessage(sql);
+  const hiddenMessage = hiddenChatMessage(sql);
   const refreshActivity = (threadId: ThreadId) =>
     read(sql`SELECT t.thread_id AS threadId, ${searchActivityColumns(sql)}
       FROM orchestration_v2_projection_threads t ${joinSearchActivityRun(sql)}

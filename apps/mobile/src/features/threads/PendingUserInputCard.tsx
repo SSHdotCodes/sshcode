@@ -8,6 +8,12 @@ import {
 } from "../../components/HarnessMascot";
 import { RequestActionButton } from "./RequestActionButton";
 import { QuestionAttachments } from "./QuestionAttachments";
+import {
+  questionHasOptionImages,
+  QuestionImageTiles,
+  QuestionOptionLabel,
+  QuestionReferenceImage,
+} from "./QuestionImageTiles";
 import type { RuntimeRequestId } from "@t3tools/contracts";
 import type { ThreadUserInputQuestion } from "@t3tools/client-runtime/state/thread-requests";
 import { harnessMascotForDriver } from "@t3tools/shared/harnessMascots";
@@ -37,6 +43,8 @@ import Animated, {
 
 import {
   derivePendingUserInputMaxHeight,
+  DOCK_FADE_CLEARANCE,
+  multiSelectHint,
   questionScrollMaxHeight,
   USER_INPUT_TOGGLE_DURATION_MS,
 } from "./pendingUserInputLayout";
@@ -129,8 +137,6 @@ const CARD_LAYOUT_TRANSITION = LinearTransition.duration(200);
 const DOCK_SIDE_GAP = 16;
 const DOCK_BOTTOM_GAP = 12;
 const DOCK_FADE_HEIGHT = 24;
-/** Extra feed inset so resting text clears most of the fade. */
-const DOCK_FADE_CLEARANCE = 8;
 
 /** Renders question text as markdown so agent-provided links open on tap. */
 function QuestionText(props: { readonly markdown: string }) {
@@ -429,60 +435,77 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
                 {question.header}
               </Text>
               <QuestionText markdown={question.question} />
-              <View className="gap-2">
-                {question.options.map((option) => {
-                  const optionValue = option.value ?? option.label.trim();
-                  const selected = isPendingUserInputOptionSelected(question, draft, optionValue);
-                  const description =
-                    option.description !== option.label ? option.description : undefined;
-                  return (
-                    <Pressable
-                      key={optionValue}
-                      accessibilityRole={question.multiSelect ? "checkbox" : "radio"}
-                      accessibilityState={{ checked: selected, disabled: responseDisabled }}
-                      disabled={responseDisabled}
-                      className={cn(
-                        "min-h-[44px] w-full flex-row items-start gap-2.5 rounded-2xl border-continuous border px-3 py-2.5 active:opacity-75",
-                        selected ? "border-primary bg-primary/10" : "border-border bg-input",
-                      )}
-                      onPress={() =>
-                        props.onSelectOption(
-                          props.pendingUserInput.requestId,
-                          question,
-                          optionValue,
-                        )
-                      }
-                    >
-                      <View
+              {question.multiSelect ? (
+                <Text className="text-xs text-foreground-muted">
+                  {multiSelectHint(question.allowCustomAnswer)}
+                </Text>
+              ) : null}
+              <QuestionReferenceImage question={question} />
+              {questionHasOptionImages(question) ? (
+                <QuestionImageTiles
+                  question={question}
+                  disabled={responseDisabled}
+                  isSelected={(optionValue) =>
+                    isPendingUserInputOptionSelected(question, draft, optionValue)
+                  }
+                  onSelect={(optionValue) =>
+                    props.onSelectOption(props.pendingUserInput.requestId, question, optionValue)
+                  }
+                />
+              ) : (
+                <View className="gap-2">
+                  {question.options.map((option) => {
+                    const optionValue = option.value ?? option.label.trim();
+                    const selected = isPendingUserInputOptionSelected(question, draft, optionValue);
+                    const description =
+                      option.description !== option.label ? option.description : undefined;
+                    return (
+                      <Pressable
+                        key={optionValue}
+                        accessibilityRole={question.multiSelect ? "checkbox" : "radio"}
+                        accessibilityState={{ checked: selected, disabled: responseDisabled }}
+                        disabled={responseDisabled}
                         className={cn(
-                          "mt-0.5 size-[18px] shrink-0 items-center justify-center border",
-                          question.multiSelect ? "rounded-[5px]" : "rounded-full",
-                          selected ? "border-primary bg-primary" : "border-foreground-tertiary",
+                          "min-h-[44px] w-full flex-row items-start gap-2.5 rounded-2xl border-continuous border px-3 py-2.5 active:opacity-75",
+                          selected ? "border-primary bg-primary/10" : "border-border bg-input",
                         )}
+                        onPress={() =>
+                          props.onSelectOption(
+                            props.pendingUserInput.requestId,
+                            question,
+                            optionValue,
+                          )
+                        }
                       >
-                        {selected ? (
-                          <SymbolView
-                            name="checkmark"
-                            size={10}
-                            tintColorClassName="accent-primary-foreground"
-                            type="monochrome"
-                          />
-                        ) : null}
-                      </View>
-                      <View className="min-w-0 flex-1 gap-0.5">
-                        <Text className="font-t3-medium text-sm text-foreground">
-                          {option.label}
-                        </Text>
-                        {description ? (
-                          <Text className="font-sans text-sm leading-5 text-foreground-muted">
-                            {description}
-                          </Text>
-                        ) : null}
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </View>
+                        <View
+                          className={cn(
+                            "mt-0.5 size-[18px] shrink-0 items-center justify-center border",
+                            question.multiSelect ? "rounded-[5px]" : "rounded-full",
+                            selected ? "border-primary bg-primary" : "border-foreground-tertiary",
+                          )}
+                        >
+                          {selected ? (
+                            <SymbolView
+                              name="checkmark"
+                              size={10}
+                              tintColorClassName="accent-primary-foreground"
+                              type="monochrome"
+                            />
+                          ) : null}
+                        </View>
+                        <View className="min-w-0 flex-1 gap-0.5">
+                          <QuestionOptionLabel label={option.label} />
+                          {description ? (
+                            <Text className="font-sans text-sm leading-5 text-foreground-muted">
+                              {description}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
               {question.allowCustomAnswer !== false && !answersInComposer ? (
                 <QuestionAttachments
                   requestId={props.pendingUserInput.requestId}

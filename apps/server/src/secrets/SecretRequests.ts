@@ -22,6 +22,8 @@ import {
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no createHmac.
 import * as NodeCrypto from "node:crypto";
 
+import * as ProjectService from "../project/ProjectService.ts";
+import { repositoryAt } from "./ProjectWorkspace.ts";
 import * as ApiKeyStore from "./ApiKeyStore.ts";
 import * as Redacted from "effect/Redacted";
 import * as Clock from "effect/Clock";
@@ -74,6 +76,7 @@ const decodeStored = Schema.decodeUnknownOption(StoredSecret);
 export class SecretRequests extends Context.Service<
   SecretRequests,
   {
+    readonly projectCommands?: NonNullable<ApiKeyStore.ApiKeyStore["Service"]["projectCommands"]>;
     readonly manageApiKeys: ApiKeyStore.ApiKeyStore["Service"]["manage"];
     /**
      * Answers a pending request in a thread. Saving stores the value under a
@@ -81,7 +84,7 @@ export class SecretRequests extends Context.Service<
      */
     readonly answer: (
       input: SecretRequestAnswerInput,
-      settingsWrite?: boolean,
+      privateKeyAccess?: boolean,
     ) => Effect.Effect<void, SecretRequestError>;
     /** The ref minted when this request (or its field `part`) was saved, for the tool that asked. */
     readonly savedRef: (input: {
@@ -111,6 +114,9 @@ export class SecretRequests extends Context.Service<
 const make = Effect.gen(function* () {
   const store = yield* ServerSecretStore.ServerSecretStore;
   const apiKeys = yield* ApiKeyStore.ApiKeyStore;
+  const projects = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectService.ProjectService),
+  );
   const answerLock = yield* Semaphore.make(1);
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -122,7 +128,7 @@ const make = Effect.gen(function* () {
     yield* store.getOrCreateRandom("secret-request-salt", 32).pipe(Effect.orDie),
   ).toString("hex");
 
-  const answer: SecretRequests["Service"]["answer"] = (input, settingsWrite = false) =>
+  const answer: SecretRequests["Service"]["answer"] = (input, privateKeyAccess = false) =>
     Effect.gen(function* () {
       yield* Effect.annotateCurrentSpan({
         "orchestration_v2.thread_id": input.threadId,
@@ -144,18 +150,92 @@ const make = Effect.gen(function* () {
       }
       const apiKeyRequestId =
         item.apiKey === undefined ? undefined : `api-key:${refFor(salt, input.threadId, item.id)}`;
-      if (item.apiKey !== undefined && !settingsWrite) {
-        const keys = yield* apiKeys
-          .list()
-          .pipe(Effect.mapError(() => new SecretRequestError({ reason: "store_failed" })));
-        if (
-          ("scope" in input.answer && input.answer.scope === "all") ||
-          keys.some((key) => key.id === apiKeyRequestId && key.scope === "all")
-        ) {
-          return yield* new SecretRequestError({ reason: "settings_write_required" });
-        }
+      if (!privateKeyAccess) {
+        return yield* new SecretRequestError({ reason: "settings_write_required" });
       }
-      if (item.secretStatus === "saved" && apiKeyRequestId !== undefined) {
+      const access = item.apiKey?.access;
+      if (access && input.answer.type === "save")
+        return yield* new SecretRequestError({ reason: "load_failed" });
+      if (input.answer.type === "approve-project") {
+        // A save from an old client can never mean "approve". Re-read both
+        // the host folder and the key selection before accepting this card.
+        const changed = () => new SecretRequestError({ reason: "project_changed" });
+        if (
+          !access ||
+          !apiKeys.projectCommands ||
+          !apiKeys.peer ||
+          input.threadId !== access.chat.id ||
+          apiKeys.peer.machine !== access.chat.device
+        )
+          return yield* changed();
+        if (item.secretStatus !== "pending")
+          return yield* new SecretRequestError({ reason: "already_answered" });
+        const repo = input.answer.scope === "repo" ? access.repo : undefined;
+        if (input.answer.scope === "repo") {
+          if (!projects || !repo || records.thread.worktreePending) return yield* changed();
+          const current = yield* projects
+            .getById(records.thread.projectId)
+            .pipe(Effect.mapError(changed));
+          if (Option.isNone(current)) return yield* changed();
+          const live = yield* Effect.promise(() =>
+            repositoryAt(records.thread.worktreePath ?? current.value.workspaceRoot),
+          );
+          if (!live || live.root !== repo.root || live.name !== repo.name) return yield* changed();
+        }
+        const { runId, nodeId } = item;
+        const commands = apiKeys.projectCommands;
+        const summary =
+          "Approved " +
+          access.keys.map((k) => k.title + (k.once ? " once" : "")).join(", ") +
+          " for " +
+          (repo ? repo.name : "this chat") +
+          ".";
+        // Do not leave a usable approval when cancellation wins the race with
+        // this tap. A failure after a commit is settled by the stored card.
+        return yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            const approval = yield* commands
+              .approve(input.threadId, access, repo)
+              .pipe(Effect.mapError(changed));
+            const dispatched = yield* threadManagement
+              .dispatch({
+                type: "secret_request.record",
+                commandId: CommandId.make("secret-request:" + item.id + ":saved"),
+                threadId: input.threadId,
+                runId,
+                nodeId,
+                turnItemId: item.id,
+                label: item.label,
+                reason: item.reason,
+                apiKey: item.apiKey,
+                secretStatus: "saved",
+                answerNoticeSummary: summary,
+                answerNotice:
+                  summary +
+                  " Call prepare_api_key with the requested names together and run the returned command.",
+              })
+              .pipe(Effect.option);
+            const refreshed = yield* threadManagement
+              .getThreadRecords(input.threadId, ["turnItems"], {
+                turnItemIds: [item.id],
+                turnItemTypes: ["secret_request"],
+                messageRoles: [],
+              })
+              .pipe(Effect.option);
+            const card = Option.getOrUndefined(refreshed)?.turnItems.find(
+              (candidate) => candidate.id === item.id,
+            );
+            if (card?.type === "secret_request" && card.secretStatus === "saved") return;
+            yield* commands
+              .revoke(approval)
+              .pipe(Effect.mapError(() => new SecretRequestError({ reason: "store_failed" })));
+            return yield* new SecretRequestError({
+              reason: Option.isSome(dispatched) && card ? "already_answered" : "record_failed",
+            });
+          }),
+        );
+      }
+      if (item.secretStatus === "saved" && apiKeyRequestId !== undefined && !access) {
         yield* apiKeys
           .finalize(apiKeyRequestId)
           .pipe(Effect.mapError(() => new SecretRequestError({ reason: "store_failed" })));
@@ -185,22 +265,22 @@ const make = Effect.gen(function* () {
       // A value already there on a card still pending is an earlier save whose
       // record failed and could not be cleaned up; recording it finishes that save.
       let apiKeyId: string | undefined;
+      let savedKeyReceipt: string | undefined;
       if (save !== undefined && item.apiKey !== undefined) {
         const saved = yield* apiKeys
           .save({
             ...(apiKeyRequestId === undefined ? {} : { requestId: apiKeyRequestId }),
             name: item.apiKey.name,
+            provider: item.apiKey.provider,
             label: item.label,
             threadId: input.threadId,
             scope: save.scope ?? "chat",
-            expiresAt:
-              save.expiresAt === undefined
-                ? (yield* Clock.currentTimeMillis) + 30 * 86_400_000
-                : save.expiresAt,
+            expiresAt: save.expiresAt ?? null,
             value: Redacted.make(save.values[0]!),
           })
           .pipe(Effect.mapError(() => new SecretRequestError({ reason: "store_failed" })));
         apiKeyId = saved.id;
+        savedKeyReceipt = `Saved ${saved.label} · ${saved.scope === "all" ? "all chats" : "this chat"}`;
       } else if (save !== undefined) {
         const savedAt = yield* Clock.currentTimeMillis;
         yield* Effect.forEach(
@@ -242,7 +322,7 @@ const make = Effect.gen(function* () {
         save === undefined
           ? answerNoticeSummary
           : item.apiKey !== undefined
-            ? `${answerNoticeSummary} API key saved privately. Call list_api_keys to check availability, then prepare_api_key to get a one-use sshcode secret run command. Never ask for the value in chat.`
+            ? `${answerNoticeSummary} API key saved privately. Call list_api_keys to check availability, then prepare_api_key to get a command for this project. Never ask for the value in chat.`
             : files !== undefined
               ? item.fields === undefined
                 ? `${answerNoticeSummary} File: ${files[0]}. Read it inside commands, never print it. It is deleted ${yield* fileDeletedAt(files[0]!)} (24 hours); a key needed longer uses request_api_key.`
@@ -267,7 +347,7 @@ const make = Effect.gen(function* () {
           ...(item.fields === undefined ? {} : { fields: item.fields }),
           secretStatus,
           answerNotice,
-          answerNoticeSummary,
+          answerNoticeSummary: savedKeyReceipt ?? answerNoticeSummary,
         })
         .pipe(
           Effect.mapError((cause) => new SecretRequestError({ reason: "record_failed", cause })),
@@ -532,6 +612,7 @@ const make = Effect.gen(function* () {
     saveToFile,
     fileDeletedAt,
     manageApiKeys: apiKeys.manage,
+    ...(apiKeys.projectCommands ? { projectCommands: apiKeys.projectCommands } : {}),
   });
 });
 

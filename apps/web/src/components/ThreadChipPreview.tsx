@@ -97,6 +97,7 @@ function ThreadChipPreviewDetails({ shell, title }: { shell: ThreadChipShell; ti
         <div className="flex min-w-0 items-center gap-2">
           {provider ? (
             <ProviderInstanceIcon
+              model={selectedModel ?? shell.modelSelection.model}
               driverKind={provider.driver}
               displayName={resolveProviderInstanceDisplayName(provider)}
               acpRegistryIconUrl={provider.iconUrl}

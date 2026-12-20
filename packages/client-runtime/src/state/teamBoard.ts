@@ -959,7 +959,7 @@ export function teamBoardAuthorsKey(subagents: ReadonlyArray<TeamBoardAuthorSour
       task.title ?? null,
       task.driver ?? null,
       task.providerInstanceId ?? null,
-      task.model ?? null,
+      task.model ?? task.modelSelection?.model ?? null,
       task.modelSelection?.options ?? null,
       task.childThreadId ?? null,
     ]),

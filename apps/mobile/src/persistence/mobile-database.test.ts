@@ -7,6 +7,7 @@ const openDatabaseAsync = vi.hoisted(() => vi.fn());
 
 vi.mock("expo-sqlite", () => ({ openDatabaseAsync }));
 
+import { makeThreadCacheReader } from "./thread-cache-reader";
 import { retainThreadCache } from "./thread-cache-retention";
 import * as MobileDatabase from "./mobile-database";
 
@@ -77,10 +78,10 @@ describe("offline pull request cache", () => {
   const environmentId = "cached-environment" as import("@t3tools/contracts").EnvironmentId;
   const otherEnvironment = "other-environment" as import("@t3tools/contracts").EnvironmentId;
 
-  async function sqliteDatabase() {
+  async function sqliteDatabase(userVersion = 1) {
     const { DatabaseSync } = await import("node:sqlite");
     const sqlite = new DatabaseSync(":memory:");
-    sqlite.exec("PRAGMA user_version = 1");
+    sqlite.exec(`PRAGMA user_version = ${userVersion}`);
     const database = {
       execAsync: async (sql: string) => {
         sqlite.exec(sql);
@@ -105,7 +106,7 @@ describe("offline pull request cache", () => {
   it.effect("restores saved records and clears them with the environment", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        yield* Effect.promise(sqliteDatabase);
+        yield* Effect.promise(() => sqliteDatabase());
         const database = yield* MobileDatabase.make;
         yield* database.saveCache(environmentId, "pull-request", "v1:list", 1, '{"entries":[]}');
         yield* database.saveCache(otherEnvironment, "pull-request", "v1:list", 1, "other");
@@ -123,12 +124,136 @@ describe("offline pull request cache", () => {
     ),
   );
 
+  it.effect("returns a bounded iOS transcript before its visit and defers larger UTF-8 rows", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sqlite = yield* Effect.promise(() => sqliteDatabase());
+        const database = yield* MobileDatabase.make;
+        const boundary = "🦋".repeat(128 * 1024);
+        yield* database.saveCache(environmentId, "thread", "chat", 6, boundary, "preview");
+        yield* database.saveCache(otherEnvironment, "thread", "chat", 6, boundary + "x");
+        const ready = Promise.withResolvers<void>();
+        const asyncReads: string[] = [];
+        const directReads: (string | null | undefined)[] = [];
+        let visits = 0;
+        const reader = makeThreadCacheReader(
+          {
+            getFirstSync(sql: string, ...args: Array<string | number>) {
+              const row = sqlite.prepare(sql).get(...args);
+              const payload = row?.payload === null ? null : row && String(row.payload);
+              directReads.push(payload);
+              return payload === undefined ? null : { payload };
+            },
+            async getFirstAsync(sql: string, ...args: Array<string | number>) {
+              asyncReads.push(String(args[0]));
+              const row = sqlite.prepare(sql).get(...args);
+              return row ? { payload: String(row.payload) } : null;
+            },
+            async runAsync(sql: string, ...args: Array<string | number>) {
+              await ready.promise;
+              visits++;
+              return sqlite.prepare(sql).run(...args);
+            },
+          },
+          true,
+          () => Date.now() + 10_000,
+        );
+        const read = (id: typeof environmentId, key: string) =>
+          Effect.promise(() => reader.read(id, key));
+        expect(yield* read(environmentId, "chat")).toBe(boundary);
+        expect(yield* read(otherEnvironment, "chat")).toBe(boundary + "x");
+        expect(yield* read(environmentId, "missing")).toBeUndefined();
+        expect(asyncReads).toEqual([otherEnvironment]);
+        expect(directReads).toEqual([boundary, null, undefined]);
+        expect(visits).toBe(0);
+
+        // One chat is removed and the other replaced before the queued writes land.
+        yield* database.clearEnvironmentCache(environmentId);
+        sqlite
+          .prepare("UPDATE client_cache SET updated_at = ? WHERE environment_id = ?")
+          .run(Date.now() + 30_000, otherEnvironment);
+        ready.resolve();
+        yield* Effect.promise(reader.flushVisits);
+        expect(visits).toBe(2);
+        expect(sqlite.prepare("SELECT count(*) AS n FROM client_thread_access").get()?.n).toBe(0);
+      }),
+    ),
+  );
+
+  it.effect("a failed visit does not lose an offline chat or block subsequent visits", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sqlite = yield* Effect.promise(() => sqliteDatabase());
+        const database = yield* MobileDatabase.make;
+        yield* database.saveCache(environmentId, "thread", "cached", 6, "saved");
+        sqlite.exec(`CREATE TRIGGER reject_visit BEFORE INSERT ON client_thread_access
+          BEGIN SELECT RAISE(ABORT, 'busy'); END;`);
+        expect(yield* database.loadCache(environmentId, "thread", "cached")).toEqual(
+          Option.some("saved"),
+        );
+        yield* database.listCache("thread");
+        expect(sqlite.prepare("SELECT count(*) AS n FROM client_thread_access").get()?.n).toBe(0);
+        sqlite.exec("DROP TRIGGER reject_visit");
+        expect(yield* database.loadCache(environmentId, "thread", "cached")).toEqual(
+          Option.some("saved"),
+        );
+        yield* database.listCache("thread");
+        expect(sqlite.prepare("SELECT count(*) AS n FROM client_thread_access").get()?.n).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect(
+    "reads a new preview without parsing the transcript and records visits without rewriting it",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sqlite = yield* Effect.promise(() => sqliteDatabase(2));
+          const database = yield* MobileDatabase.make;
+          const preview = '{"first":"🦋"}';
+          const full = JSON.stringify({ history: "older".repeat(100_000) });
+          yield* database.saveCache(environmentId, "thread", "chat", 6, full, preview);
+          let parses = 0;
+          sqlite.function("json_valid", () => {
+            parses++;
+            return 0;
+          });
+          sqlite.exec(`CREATE TRIGGER forbid_rewrite BEFORE UPDATE ON client_cache
+            BEGIN SELECT RAISE(ABORT, 'opened chat rewrote the transcript'); END;`);
+          expect(yield* database.loadCache(environmentId, "thread", "chat", "firstScreen")).toEqual(
+            Option.some(preview),
+          );
+          expect(parses).toBe(0);
+          expect(yield* database.loadCache(environmentId, "thread", "chat")).toEqual(
+            Option.some(full),
+          );
+          const usage = (yield* database.inspectCaches).find((row) => row.kind === "thread");
+          expect(usage?.payloadBytes).toBe(new TextEncoder().encode(full + preview).byteLength);
+          sqlite.exec("DROP TRIGGER forbid_rewrite");
+          yield* database.saveCache(otherEnvironment, "thread", "chat", 6, full, "other");
+          yield* database.saveCache(environmentId, "thread", "chat", 6, full, "newer");
+          expect(yield* database.loadCache(environmentId, "thread", "chat", "firstScreen")).toEqual(
+            Option.some("newer"),
+          );
+          yield* database.clearEnvironmentCache(environmentId);
+          expect(yield* database.loadCache(environmentId, "thread", "chat", "firstScreen")).toEqual(
+            Option.none(),
+          );
+          expect(
+            yield* database.loadCache(otherEnvironment, "thread", "chat", "firstScreen"),
+          ).toEqual(Option.some("other"));
+          yield* database.clearAllCaches;
+          expect(sqlite.prepare("SELECT count(*) AS n FROM client_thread_access").get()?.n).toBe(0);
+        }),
+      ),
+  );
+
   it.effect(
     "reads only the atomically saved first screen and preserves the complete offline copy",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          yield* Effect.promise(sqliteDatabase);
+          yield* Effect.promise(() => sqliteDatabase());
           const database = yield* MobileDatabase.make;
           const first = '{"threadId":"one","snapshotSequence":2}';
           const full = JSON.stringify({ firstScreen: first, history: "older".repeat(100_000) });
@@ -166,7 +291,7 @@ describe("offline pull request cache", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const sqlite = yield* Effect.promise(sqliteDatabase);
+          const sqlite = yield* Effect.promise(() => sqliteDatabase());
           const database = yield* MobileDatabase.make;
           yield* database.saveCache(environmentId, "thread", "thread", 1, "thread");
           yield* database.saveCache(environmentId, "pull-request", "old", 1, "old");
@@ -195,7 +320,7 @@ describe("offline pull request cache", () => {
   it.effect("bounds thread caches with LRU eviction while retaining the open chat", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        yield* Effect.promise(sqliteDatabase);
+        yield* Effect.promise(() => sqliteDatabase());
         const database = yield* MobileDatabase.make;
         const releaseFirst = retainThreadCache(environmentId, "thread-0");
         const releaseSecond = retainThreadCache(environmentId, "thread-0");
@@ -233,7 +358,7 @@ describe("offline pull request cache", () => {
   it.effect("bounds thread payload bytes without evicting the open chat or other cache kinds", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        yield* Effect.promise(sqliteDatabase);
+        yield* Effect.promise(() => sqliteDatabase());
         const database = yield* MobileDatabase.make;
         const release = retainThreadCache(environmentId, "open");
         yield* Effect.addFinalizer(() => Effect.sync(release));

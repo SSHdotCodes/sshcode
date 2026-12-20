@@ -14,13 +14,16 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 
-import { ThreadDetailsSection } from "./ThreadDetailsSection";
-import { cn } from "../../lib/utils";
 import {
-  isFinishedOnceTask,
-  relativeLabel,
-  scheduleLabel,
-} from "../settings/scheduledTasksSettings.logic";
+  ThreadDetailsFoldBody,
+  ThreadDetailsSection,
+  ThreadDetailsShowMore,
+} from "./ThreadDetailsSection";
+import { cn } from "../../lib/utils";
+import { relativeLabel, scheduleLabel } from "../settings/scheduledTasksSettings.logic";
+import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
+import { groupThreadAutomations, threadAutomationStatus } from "./threadAutomations.logic";
+import { useThreadDetailsFold } from "./threadDetailsFolds";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -35,18 +38,22 @@ import {
   THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
 } from "./threadDetailsPanelStyles";
 
-const STATUS_DOT_CLASS: Record<ScheduledTask["lastRunStatus"], string> = {
-  never: "bg-muted-foreground/40",
-  running: "bg-sky-500",
-  succeeded: "bg-emerald-500",
-  failed: "bg-destructive",
-};
+// A finished chat can keep hundreds of one-time tasks; the fold pages through them.
+const FOLDED_INITIAL_COUNT = 6;
+const FOLDED_PAGE_COUNT = 12;
+
+// Shown on hover or keyboard focus, and always where there is no hover. Zero width
+// rather than hidden, so the controls stay in the tab order.
+const ROW_CONTROLS_CLASS =
+  "flex w-0 items-center gap-1 overflow-hidden opacity-0 group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100 group-focus-within:w-auto group-focus-within:overflow-visible group-focus-within:opacity-100 [@media(hover:none)]:w-auto [@media(hover:none)]:overflow-visible [@media(hover:none)]:opacity-100";
 
 /**
  * Thread details panel section listing the automations (scheduled tasks) bound
  * to this thread. Fed by the live scheduled-task subscription, so run status
  * and next-run times update as the scheduler works — no manual refresh.
- * Renders nothing when the thread has no bound automations.
+ * Shows what needs the owner, what is running, and the next event; the rest
+ * waits behind the section's fold. Renders nothing when the thread has no
+ * bound automations.
  */
 export function ThreadAutomationsPanel(props: {
   readonly environmentId: EnvironmentId;
@@ -69,10 +76,12 @@ export function ThreadAutomationsPanel(props: {
   // Minute ticks let a paused one-time task leave once its time passes.
   const nowMs = Date.parse(`${useNowMinute()}:00Z`);
 
-  // One-time tasks that are done stay in Settings but would only clutter the chat.
+  const [foldOpen, toggleFold] = useThreadDetailsFold("automations");
+  const [foldedVisibleCount, setFoldedVisibleCount] = useState(FOLDED_INITIAL_COUNT);
   const boundTasks = (tasksQuery.data?.tasks ?? []).filter(
-    (task) => task.threadId === props.threadId && !isFinishedOnceTask(task, nowMs),
+    (task) => task.threadId === props.threadId,
   );
+  const { shown, folded, foldLabel } = groupThreadAutomations(boundTasks, nowMs);
   // A load error must not look like "no automations" — this thread may have
   // tasks whose controls would silently vanish. Only hide the section when we
   // positively know there is nothing bound to it.
@@ -124,73 +133,74 @@ export function ThreadAutomationsPanel(props: {
     }
   };
 
-  return (
-    <ThreadDetailsSection
-      headingId="thread-details-automations-heading"
-      title="Automations"
-      data-thread-automations-panel
-      actions={
+  const row = (task: ScheduledTask) => {
+    const status = threadAutomationStatus(task, nowMs);
+    const schedule = scheduleLabel(task.schedule);
+    return (
+      <li
+        key={task.id}
+        className={cn(
+          "group flex h-8 items-center rounded-lg [@media(hover:none)]:h-auto [@media(hover:none)]:py-1.5",
+          THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+        )}
+      >
+        <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+          <CalendarClockIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+          {status.tone === "quiet" ? null : (
+            <span
+              className={cn(
+                "absolute -right-1 -top-1 size-1.5 rounded-full",
+                status.tone === "attention" ? "bg-warning" : "bg-info",
+              )}
+              aria-hidden
+            />
+          )}
+        </span>
         <Tooltip>
-          <TooltipTrigger
-            render={
-              <ThreadDetailsControl
-                size="icon-xs"
-                variant="ghost"
-                part="icon"
-                aria-label="Manage scheduled tasks"
-                onClick={() =>
-                  void navigate({
-                    to: "/settings/scheduled-tasks",
-                    search: { environmentId: props.environmentId },
-                  })
-                }
-              >
-                <Settings2Icon className="size-3.5" />
-              </ThreadDetailsControl>
-            }
-          />
-          <TooltipPopup>Manage scheduled tasks</TooltipPopup>
+          <TooltipTrigger delay={200} render={<div className="min-w-0 flex-1" />}>
+            <span className="block truncate text-sm font-medium text-foreground/80">
+              {task.title}
+            </span>
+            {/* Touch has no hover to swap the time for the controls: it reads on a second line. */}
+            <span className="hidden truncate text-2xs text-muted-foreground [@media(hover:none)]:block">
+              {status.label ? `${status.label} · ${schedule}` : schedule}
+            </span>
+          </TooltipTrigger>
+          <TooltipPopup side="left">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-foreground">{task.title}</span>
+              <span className="text-muted-foreground">
+                {schedule}
+                {task.enabled ? "" : " · paused"}
+              </span>
+              {task.enabled && task.nextRunAt !== null ? (
+                <span className="text-muted-foreground">
+                  Next {relativeLabel(task.nextRunAt, nowMs)}
+                </span>
+              ) : null}
+              {task.lastRunStatus === "never" ? null : (
+                <span className="text-muted-foreground">
+                  {task.lastRunStatus === "running"
+                    ? "Running now"
+                    : `Last run ${task.lastRunStatus}${task.lastRunAt ? ` · ${relativeLabel(task.lastRunAt, nowMs)}` : ""}`}
+                </span>
+              )}
+              {task.lastRunStatus === "failed" && task.lastRunError ? (
+                <span className="text-warning-foreground">{task.lastRunError}</span>
+              ) : null}
+            </div>
+          </TooltipPopup>
         </Tooltip>
-      }
-    >
-      {tasksQuery.error !== null ? (
-        <p className="px-2.5 py-1.5 text-2xs text-destructive">
-          Could not load automations: {tasksQuery.error}
-        </p>
-      ) : null}
-
-      <ul className="m-0 list-none p-0">
-        {boundTasks.map((task) => (
-          <li
-            key={task.id}
+        <div className="flex shrink-0 items-center">
+          <span
             className={cn(
-              "group flex items-center rounded-lg py-1.5",
-              THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+              "text-2xs tabular-nums group-hover:hidden group-focus-within:hidden [@media(hover:none)]:hidden",
+              status.tone === "attention" ? "text-warning-foreground" : "text-muted-foreground",
             )}
           >
-            <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-              <CalendarClockIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
-              <span
-                className={cn(
-                  "absolute -right-1 -top-1 size-1.5 rounded-full",
-                  STATUS_DOT_CLASS[task.lastRunStatus],
-                )}
-                aria-hidden
-              />
-            </span>
-            <div className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-medium text-foreground/80">
-                {task.title}
-              </span>
-              <p className="truncate text-2xs text-muted-foreground">
-                {scheduleLabel(task.schedule)}
-                {task.enabled && task.nextRunAt !== null
-                  ? ` · next ${relativeLabel(task.nextRunAt, nowMs)}`
-                  : task.enabled
-                    ? ""
-                    : " · paused"}
-              </p>
-            </div>
+            {status.label}
+          </span>
+          <div className={ROW_CONTROLS_CLASS}>
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -235,14 +245,75 @@ export function ThreadAutomationsPanel(props: {
               </Tooltip>
             )}
             <Switch
+              size="sm"
               checked={task.enabled}
               disabled={!canOperate || busyTaskId !== null}
               aria-label={task.enabled ? `Pause ${task.title}` : `Resume ${task.title}`}
               onCheckedChange={(enabled) => void toggleEnabled(task, enabled)}
             />
-          </li>
-        ))}
-      </ul>
+          </div>
+        </div>
+      </li>
+    );
+  };
+
+  return (
+    <ThreadDetailsSection
+      headingId="thread-details-automations-heading"
+      title="Automations"
+      data-thread-automations-panel
+      actions={
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <ThreadDetailsControl
+                size="icon-xs"
+                variant="ghost"
+                part="icon"
+                aria-label="Manage scheduled tasks"
+                onClick={() =>
+                  void navigate({
+                    to: "/settings/scheduled-tasks",
+                    search: { environmentId: props.environmentId },
+                  })
+                }
+              >
+                <Settings2Icon className="size-3.5" />
+              </ThreadDetailsControl>
+            }
+          />
+          <TooltipPopup>Manage scheduled tasks</TooltipPopup>
+        </Tooltip>
+      }
+    >
+      {tasksQuery.error !== null ? (
+        <p className="px-2.5 py-1.5 text-2xs text-destructive">
+          Could not load automations: {tasksQuery.error}
+        </p>
+      ) : null}
+
+      {shown.length > 0 ? <ul className="m-0 list-none p-0">{shown.map(row)}</ul> : null}
+      {folded.length > 0 ? (
+        <>
+          <CollapsibleSectionHeader variant="panel" expanded={foldOpen} onClick={toggleFold}>
+            {foldLabel}
+            {!foldOpen && ` (${folded.length})`}
+          </CollapsibleSectionHeader>
+          {foldOpen ? (
+            <ThreadDetailsFoldBody>
+              <ul aria-label={foldLabel} className="m-0 list-none p-0">
+                {folded.slice(0, foldedVisibleCount).map(row)}
+              </ul>
+              {folded.length > foldedVisibleCount ? (
+                <ThreadDetailsShowMore
+                  count={Math.min(folded.length - foldedVisibleCount, FOLDED_PAGE_COUNT)}
+                  onClick={() => setFoldedVisibleCount((count) => count + FOLDED_PAGE_COUNT)}
+                />
+              ) : null}
+            </ThreadDetailsFoldBody>
+          ) : null}
+        </>
+      ) : null}
     </ThreadDetailsSection>
   );
 }

@@ -1,6 +1,8 @@
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Atom, type AtomRegistry } from "effect/reactivity";
+import type { DraftComposerAttachment } from "../lib/composerImages";
+import { withComposerUploadReference } from "../lib/composerUploadReference";
 
 import {
   flattenQueuedThreadMessages,
@@ -174,50 +176,74 @@ export function createThreadOutboxManager(options: ThreadOutboxManagerOptions) {
   // payload it just persisted is then overwritten with the winning payload
   // inside this mutation, so a crash before the winner's own serialized write
   // cannot leave stale state on disk.
-  const update = (message: QueuedThreadMessage, expectedRevision?: number): Promise<boolean> =>
-    serialize(async () => {
-      const staleOrMissing = (): boolean =>
-        !currentMessages().some((candidate) => candidate.messageId === message.messageId) ||
-        (expectedRevision !== undefined &&
-          (revisions.get(message.messageId) ?? 0) !== expectedRevision);
-      if (staleOrMissing()) {
-        return false;
-      }
-      message = preserveQueuedAttempt(
-        currentMessages().find((row) => row.messageId === message.messageId),
-        message,
+  const updateCurrent = async (
+    message: QueuedThreadMessage,
+    expectedRevision?: number,
+  ): Promise<boolean> => {
+    const staleOrMissing = (): boolean =>
+      !currentMessages().some((candidate) => candidate.messageId === message.messageId) ||
+      (expectedRevision !== undefined &&
+        (revisions.get(message.messageId) ?? 0) !== expectedRevision);
+    if (staleOrMissing()) {
+      return false;
+    }
+    message = preserveQueuedAttempt(
+      currentMessages().find((row) => row.messageId === message.messageId),
+      message,
+    );
+    try {
+      await options.storage.write(message);
+    } catch (cause) {
+      throw new ThreadOutboxManagerError({
+        operation: "update",
+        environmentId: message.environmentId,
+        threadId: message.threadId,
+        messageId: message.messageId,
+        cause,
+      });
+    }
+    if (staleOrMissing()) {
+      const winner = currentMessages().find(
+        (candidate) => candidate.messageId === message.messageId,
       );
-      try {
-        await options.storage.write(message);
-      } catch (cause) {
-        throw new ThreadOutboxManagerError({
-          operation: "update",
-          environmentId: message.environmentId,
-          threadId: message.threadId,
-          messageId: message.messageId,
-          cause,
-        });
-      }
-      if (staleOrMissing()) {
-        const winner = currentMessages().find(
-          (candidate) => candidate.messageId === message.messageId,
-        );
-        if (winner !== undefined) {
-          try {
-            await options.storage.write(winner);
-          } catch {
-            // The winner's own serialized write follows this mutation and
-            // owns the failure handling for its payload.
-          }
+      if (winner !== undefined) {
+        try {
+          await options.storage.write(winner);
+        } catch {
+          // The winner's own serialized write follows this mutation and
+          // owns the failure handling for its payload.
         }
-        return false;
       }
-      bumpRevision(message.messageId);
-      setMessages([
-        ...currentMessages().filter((candidate) => candidate.messageId !== message.messageId),
-        message,
-      ]);
-      return true;
+      return false;
+    }
+    bumpRevision(message.messageId);
+    setMessages([
+      ...currentMessages().filter((candidate) => candidate.messageId !== message.messageId),
+      message,
+    ]);
+    return true;
+  };
+
+  const update = (message: QueuedThreadMessage, expectedRevision?: number): Promise<boolean> =>
+    serialize(() => updateCurrent(message, expectedRevision));
+
+  // Read inside the serialized mutation. Two photos can finish at once, and
+  // the second must keep the first one's receipt and any intervening edits.
+  const retainUpload = (messageId: MessageId, uploaded: DraftComposerAttachment) =>
+    serialize(async () => {
+      const message = currentMessages().find((candidate) => candidate.messageId === messageId);
+      if (!message || message.environmentId !== uploaded.uploadEnvironmentId) return false;
+      const original = message.attachments.find((item) => item.id === uploaded.id);
+      if (!original) return false;
+      const updated = withComposerUploadReference(original, uploaded);
+      if (updated === original) return true;
+      return updateCurrent(
+        {
+          ...message,
+          attachments: message.attachments.map((item) => (item === original ? updated : item)),
+        },
+        revisions.get(messageId) ?? 0,
+      );
     });
 
   // `expectedRevision` makes the removal a compare-and-set too: an edit
@@ -409,6 +435,7 @@ export function createThreadOutboxManager(options: ThreadOutboxManagerOptions) {
     /** Current write revision for a queued message; input to update's CAS. */
     revisionOf: (messageId: MessageId): number => revisions.get(messageId) ?? 0,
     update,
+    retainUpload,
     remove,
     clearEnvironment,
   };

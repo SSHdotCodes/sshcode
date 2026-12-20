@@ -1528,6 +1528,42 @@ describe("resolveThreadStatusPill", () => {
     ).toMatchObject({ label: "Working", pulse: true });
   });
 
+  // The same shell the phone's chat pill reads (floating-working-status.test.ts).
+  const sleepingShell = (currentStep: Record<string, unknown>) =>
+    ({
+      activityRunStatus: "running",
+      pendingRuntimeRequest: null,
+      longRunningWork: { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 2 },
+      currentStep: {
+        itemType: "dynamic_tool",
+        detail: "Wait 2100s",
+        startedAt: DateTime.makeUnsafe("2026-12-17T20:00:00.000Z"),
+        running: true,
+        ...currentStep,
+      },
+    }) as never;
+
+  it("goes calm while the turn only sleeps, and back to working once it does more", () => {
+    expect(
+      resolveThreadStatusPill({ thread: { ...baseThread, source: sleepingShell({}) } }),
+    ).toMatchObject({ label: "Waiting", pulse: false });
+    // A newer step, or the sleep ending, is work again.
+    for (const step of [
+      { itemType: "command_execution", detail: "npm test" },
+      { running: false },
+    ]) {
+      expect(
+        resolveThreadStatusPill({ thread: { ...baseThread, source: sleepingShell(step) } }),
+      ).toMatchObject({ label: "Working", pulse: true });
+    }
+    // Approvals and questions keep their own pills while it sleeps.
+    expect(
+      resolveThreadStatusPill({
+        thread: { ...baseThread, hasPendingApprovals: true, source: sleepingShell({}) },
+      }),
+    ).toMatchObject({ label: "Pending Approval" });
+  });
+
   it("shows waiting for an idle thread with pending background tasks", () => {
     expect(
       resolveThreadStatusPill({
@@ -3172,6 +3208,26 @@ describe("quiet turns", () => {
       resolveLastActivityAt(thread("2026-11-14T05:20:00.000Z", "2026-11-14T05:10:00.000Z")),
     ).toBe("2026-11-14T05:20:00.000Z");
     expect(resolveLastActivityAt(thread("not a date", null))).toBeNull();
+  });
+
+  it("never goes quiet while the agent waits on a command it is running", () => {
+    const waiting = {
+      updatedAt: "2026-11-14T05:00:00.000Z",
+      source: {
+        currentStep: {
+          itemType: "command_execution",
+          detail: "python3 train.py",
+          startedAt: DateTime.makeUnsafe("2026-11-14T05:00:00.000Z"),
+          running: true,
+        },
+      },
+    } as unknown as Parameters<typeof resolveLastActivityAt>[0];
+    expect(resolveLastActivityAt(waiting)).toBeNull();
+    const finished = {
+      ...waiting,
+      source: { currentStep: { ...waiting.source.currentStep, running: false } },
+    } as unknown as Parameters<typeof resolveLastActivityAt>[0];
+    expect(resolveLastActivityAt(finished)).not.toBeNull();
   });
 
   it("turns quiet only after the full silent stretch", () => {

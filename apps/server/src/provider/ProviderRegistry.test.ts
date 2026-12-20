@@ -4530,13 +4530,23 @@ it.layer(
         });
         yield* fileSystem.writeFileString(
           path.join(claudeConfigDir, "settings.json"),
-          JSON.stringify({ permissions: { allow: [] }, model: "sonnet", effortLevel: "high" }),
+          JSON.stringify({
+            permissions: { allow: [] },
+            model: "sonnet",
+            effortLevel: "high",
+            autoCompactWindow: 512000,
+          }),
         );
         const status = yield* checkClaudeProviderStatus(
           { ...defaultClaudeSettings, homePath: claudeConfigDir },
           claudeCapabilities(),
         );
 
+        assert.strictEqual(status.nativeAutoCompactTokens, 512000);
+        assert.deepStrictEqual(status.models[0]?.capabilities?.compaction, {
+          kind: "window",
+          tokens: 512000,
+        });
         const defaults = status.models.filter((model) => model.isDefault);
         assert.deepStrictEqual(
           defaults.map((model) => model.slug),

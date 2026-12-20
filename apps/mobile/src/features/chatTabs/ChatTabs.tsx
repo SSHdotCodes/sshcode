@@ -175,13 +175,16 @@ const MOVE = "chat-tab:move:";
 /** "Move to tab" for a row's menu, and the handler for what was picked. */
 export function useChatTabRowMenu(thread: EnvironmentThreadShell) {
   const tabs = useAtomValue(chatTabViewsAtom);
-  const serverConfigs = useAtomValue(environmentServerConfigsAtom);
+  // The capability alone: every config push from any computer replaces the configs map, and each
+  // chat row of the list calls this.
+  const supported = useAtomValue(
+    environmentServerConfigsAtom,
+    (configs) => configs.get(thread.environmentId)?.environment.capabilities.chatTabs === true,
+  );
   const run = useAtomCommand(serverEnvironment.chatTabsCommand, {
     label: "chat tabs update",
     reportFailure: false,
   });
-  const supported =
-    serverConfigs.get(thread.environmentId)?.environment.capabilities.chatTabs === true;
   const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
   const currentKey = tabs.find((tab) => tab.threadKeys.has(threadKey))?.key ?? null;
   const action = useMemo<MenuAction | null>(

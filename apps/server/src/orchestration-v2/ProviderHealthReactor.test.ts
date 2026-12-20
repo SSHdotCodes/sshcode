@@ -719,6 +719,7 @@ describe("model availability", () => {
 
   it("records the run's exact instance and model when the provider says it is gone", () => {
     const track = makeModelAvailabilityTracker();
+    expect(providerHealthUpdate(errorItem({ class: "provider_error", message: gone }))).toBeNull();
     expect(track(runUpdated("running"))).toBeNull();
     expect(track(errorItem({ class: "provider_error", message: gone }, "running"))).toBeNull();
     expect(track(errorItem({ class: "provider_error", message: gone }))).toEqual({
@@ -742,6 +743,33 @@ describe("model availability", () => {
     const track = makeModelAvailabilityTracker();
     track(runUpdated("running"));
     expect(track(errorItem({ class: failureClass, message }))).toBeNull();
+  });
+
+  it("marks the selected alias alone when the provider rejects the underlying model ID", () => {
+    const track = makeModelAvailabilityTracker();
+    const streaks = makeModelFailureTracker();
+    const run = runUpdated("running", "mistral-large-4");
+    const error = errorItem({
+      class: "provider_error",
+      code: "-32603",
+      message:
+        'API error occurred: Status 400. Body: {"object":"error","message":"Invalid model: mistral-large-4-0-8","type":"invalid_model","param":null,"code":"1500","raw_status_code":400}',
+    });
+    track(run);
+    expect(track(error)).toEqual({
+      instanceId,
+      model: "mistral-large-4",
+      reason: "Invalid model: mistral-large-4-0-8",
+    });
+    expect(providerHealthUpdate(error)).toBeNull();
+    streaks.record(run);
+    streaks.record(error);
+    expect(streaks.snapshot(DateTime.toEpochMillis(at)).size).toBe(0);
+    expect(track(runUpdated("completed", "mistral-large-4-0"))).toEqual({
+      instanceId,
+      model: "mistral-large-4-0",
+      reason: null,
+    });
   });
 
   it("says nothing about a run it never saw", () => {

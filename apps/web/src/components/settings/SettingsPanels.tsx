@@ -87,6 +87,7 @@ import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
 import {
   resolveEnvironmentIdentificationPillLabel,
+  resolveSidebarStageBackdropVariant,
   useEnvironmentStageLabel,
 } from "../SidebarStageBackdrop";
 import { isElectron } from "../../env";
@@ -731,6 +732,10 @@ export function useSettingsRestore(onRestored?: () => void) {
       ...(settings.composerCollapseOnScroll !== DEFAULT_UNIFIED_SETTINGS.composerCollapseOnScroll
         ? ["Collapse composer on scroll"]
         : []),
+      ...(settings.composerAutocorrectEnabled !==
+      DEFAULT_UNIFIED_SETTINGS.composerAutocorrectEnabled
+        ? ["Fix typos as you type"]
+        : []),
       ...(settings.composerRichTextEnabled !== DEFAULT_UNIFIED_SETTINGS.composerRichTextEnabled
         ? ["Rich text composer"]
         : []),
@@ -743,6 +748,10 @@ export function useSettingsRestore(onRestored?: () => void) {
         : []),
       ...(settings.responseStreamingMode !== DEFAULT_UNIFIED_SETTINGS.responseStreamingMode
         ? ["Response streaming"]
+        : []),
+      ...(settings.backgroundCompactionEnabled !==
+      DEFAULT_UNIFIED_SETTINGS.backgroundCompactionEnabled
+        ? ["Background compaction"]
         : []),
       ...(settings.keepIdleClaudeChatsWarm !== DEFAULT_UNIFIED_SETTINGS.keepIdleClaudeChatsWarm
         ? ["Keep idle Claude chats warm"]
@@ -813,6 +822,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.confirmThreadDelete,
       settings.confirmThreadUnpin,
       settings.composerCollapseOnScroll,
+      settings.composerAutocorrectEnabled,
       settings.composerRichTextEnabled,
       settings.sendShortcut,
       settings.followUpBehavior,
@@ -839,6 +849,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.websiteIconsEnabled,
       settings.responseStreamingMode,
       settings.persistComposerContextStrip,
+      settings.backgroundCompactionEnabled,
       settings.keepIdleClaudeChatsWarm,
       settings.keepAwakeWhileAgentsWork,
       settings.balanceAccounts,
@@ -955,6 +966,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       proactivePanelsEnabled: DEFAULT_UNIFIED_SETTINGS.proactivePanelsEnabled,
       showSkillsInSlashMenu: DEFAULT_UNIFIED_SETTINGS.showSkillsInSlashMenu,
       composerCollapseOnScroll: DEFAULT_UNIFIED_SETTINGS.composerCollapseOnScroll,
+      composerAutocorrectEnabled: DEFAULT_UNIFIED_SETTINGS.composerAutocorrectEnabled,
       composerRichTextEnabled: DEFAULT_UNIFIED_SETTINGS.composerRichTextEnabled,
       sendShortcut: DEFAULT_UNIFIED_SETTINGS.sendShortcut,
       followUpBehavior: DEFAULT_UNIFIED_SETTINGS.followUpBehavior,
@@ -973,6 +985,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
       snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
       responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
+      backgroundCompactionEnabled: DEFAULT_UNIFIED_SETTINGS.backgroundCompactionEnabled,
       keepIdleClaudeChatsWarm: DEFAULT_UNIFIED_SETTINGS.keepIdleClaudeChatsWarm,
       keepAwakeWhileAgentsWork: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
       balanceAccounts: DEFAULT_UNIFIED_SETTINGS.balanceAccounts,
@@ -1331,7 +1344,13 @@ export function AppearanceSettingsPanel() {
   const updateSettings = useUpdateScopedSettings();
   const environmentStageLabel = useEnvironmentStageLabel();
   const showEnvironmentIdentification =
+    resolveSidebarStageBackdropVariant(environmentStageLabel) !== null;
+  const supportsStagePill =
     resolveEnvironmentIdentificationPillLabel(environmentStageLabel) !== null;
+  const identification =
+    settings.environmentIdentificationMode === "pill" && !supportsStagePill
+      ? "none"
+      : settings.environmentIdentificationMode;
   const glassOpacityRatio =
     (settings.glassOpacity - MIN_GLASS_OPACITY) / (MAX_GLASS_OPACITY - MIN_GLASS_OPACITY);
   const glassOpacitySliderStyle = {
@@ -1587,7 +1606,11 @@ export function AppearanceSettingsPanel() {
           {showEnvironmentIdentification ? (
             <SettingsRow
               {...searchableSetting("environment-identification")}
-              description="Choose how Dev and Nightly environments are identified."
+              description={
+                supportsStagePill
+                  ? "Choose how to identify a development build."
+                  : "Show or hide the sidebar artwork."
+              }
               resetAction={
                 settings.environmentIdentificationMode !==
                 DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE ? (
@@ -1603,7 +1626,7 @@ export function AppearanceSettingsPanel() {
               }
               control={
                 <Select
-                  value={settings.environmentIdentificationMode}
+                  value={identification}
                   onValueChange={(value) => {
                     if (value === "artwork" || value === "pill" || value === "none") {
                       updateSettings({ environmentIdentificationMode: value });
@@ -1615,16 +1638,16 @@ export function AppearanceSettingsPanel() {
                     className="w-full sm:w-40"
                     aria-label="Environment identification"
                   >
-                    <SelectValue>
-                      {ENVIRONMENT_IDENTIFICATION_LABELS[settings.environmentIdentificationMode]}
-                    </SelectValue>
+                    <SelectValue>{ENVIRONMENT_IDENTIFICATION_LABELS[identification]}</SelectValue>
                   </SelectTrigger>
                   <SelectPopup align="end" alignItemWithTrigger={false}>
-                    {Object.entries(ENVIRONMENT_IDENTIFICATION_LABELS).map(([value, label]) => (
-                      <SelectItem hideIndicator key={value} value={value}>
-                        {label}
-                      </SelectItem>
-                    ))}
+                    {Object.entries(ENVIRONMENT_IDENTIFICATION_LABELS)
+                      .filter(([value]) => value !== "pill" || supportsStagePill)
+                      .map(([value, label]) => (
+                        <SelectItem hideIndicator key={value} value={value}>
+                          {label}
+                        </SelectItem>
+                      ))}
                   </SelectPopup>
                 </Select>
               }
@@ -2393,7 +2416,7 @@ function OverviewSettingsRow() {
   return (
     <SettingsRow
       {...searchableSetting("overview")}
-      description="A page in the sidebar that lists what waits on you across all your chats, and answers questions about them. Saved on this device."
+      description="See what your agents have done across computers, answer requests and ask about your chats. Saved on this device."
       control={
         <Switch
           checked={enabled}
@@ -2709,6 +2732,22 @@ export function GeneralSettingsPanel() {
             }
           />
         ) : null}
+        <SettingsRow
+          serverScoped
+          settingKeys={["backgroundCompactionEnabled"]}
+          {...searchableSetting("background-compaction")}
+          description="Codex, Claude, Pi, and OpenCode 1.x can prepare summaries while they work. This reduces pauses and may use extra plan capacity."
+          control={
+            <ScopedSwitch
+              settingKeys={["backgroundCompactionEnabled"]}
+              checked={settings.backgroundCompactionEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ backgroundCompactionEnabled: Boolean(checked) })
+              }
+              aria-label="Background compaction"
+            />
+          }
+        />
         <SettingsRow
           serverScoped
           settingKeys={["keepIdleClaudeChatsWarm"]}
@@ -3174,6 +3213,32 @@ export function ChatsSettingsPanel() {
                 ))}
               </SelectPopup>
             </Select>
+          }
+        />
+        <SettingsRow
+          {...searchableSetting("composer-autocorrect")}
+          description="Fixes misspelled words on your Mac as you type, using a small model that never leaves this device. Only letters change, never capitals or punctuation. Press Backspace right after a fix, or click the word, to undo it."
+          resetAction={
+            settings.composerAutocorrectEnabled !==
+            DEFAULT_UNIFIED_SETTINGS.composerAutocorrectEnabled ? (
+              <SettingResetButton
+                label="fix typos as you type"
+                onClick={() =>
+                  updateSettings({
+                    composerAutocorrectEnabled: DEFAULT_UNIFIED_SETTINGS.composerAutocorrectEnabled,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.composerAutocorrectEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ composerAutocorrectEnabled: Boolean(checked) })
+              }
+              aria-label="Fix typos as you type"
+            />
           }
         />
         <SettingsRow

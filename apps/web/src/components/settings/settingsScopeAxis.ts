@@ -16,6 +16,18 @@ export function settingsScopeEnvironmentLabel(
     : environment.label;
 }
 
+/**
+ * The machines an "All environments" change reaches, for the scope sentence:
+ * "Mac", "Mac and Workstation", "Mac, Workstation and Pi", "Mac, Workstation and 2 more".
+ */
+export function formatScopeMachineList(labels: readonly string[]): string {
+  const [first, second] = labels;
+  if (first === undefined) return "none connected";
+  if (second === undefined) return first;
+  if (labels.length <= 3) return `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
+  return `${first}, ${second} and ${labels.length - 2} more`;
+}
+
 export const ALL_ENVIRONMENTS_VALUE = "all";
 export const ALL_PROJECTS_VALUE = "all";
 

@@ -17,14 +17,14 @@ import ProjectScriptsControl, {
   type ProjectScriptActionResult,
 } from "../ProjectScriptsControl";
 import { memo, type ComponentProps } from "react";
+import type { SessionConfiguration } from "@t3tools/client-runtime/state/harness-comparison";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 import { OpenInPicker } from "./OpenInPicker";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
 import {
-  ThreadDetailsContext,
-  ThreadDetailsChatUsage,
+  ThreadDetailsAccountNotice,
   ThreadDetailsUsage,
   type ThreadDetailsUsageInput,
 } from "./ThreadDetailsUsage";
@@ -72,6 +72,7 @@ export interface ThreadDetailsPanelProps extends Pick<
   ) => Promise<ProjectScriptActionResult>;
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
   /** Usage limits and context for the chat's provider. */
+  sessionDetails?: SessionConfiguration | null;
   usage?: ThreadDetailsUsageInput | undefined;
 }
 
@@ -125,6 +126,15 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             >
               {displayChatTitle}
             </div>
+          ) : null}
+          {/* What the owner must act on leads the card, then the computer, the work in
+              flight, the next event, and what is left to spend. */}
+          {props.usage ? (
+            <ThreadDetailsAccountNotice
+              providerInstanceId={props.usage.providerInstanceId}
+              providers={props.usage.providers}
+              environmentId={props.environmentId}
+            />
           ) : null}
           <ThreadDetailsSection
             headingId="thread-details-workspace-heading"
@@ -197,10 +207,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             </ThreadDetailsSection>
           ) : null}
 
-          {density === "full" && !props.draftId ? (
-            <ThreadAutomationsPanel environmentId={props.environmentId} threadId={props.threadId} />
-          ) : null}
-
           {!props.draftId ? (
             <ThreadRelationshipsPanel
               environmentId={props.environmentId}
@@ -208,14 +214,17 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             />
           ) : null}
 
+          {density === "full" && !props.draftId ? (
+            <ThreadAutomationsPanel environmentId={props.environmentId} threadId={props.threadId} />
+          ) : null}
+
           {props.usage ? (
-            <ThreadDetailsUsage {...props.usage} environmentId={props.environmentId} />
-          ) : null}
-          {props.usage?.contextWindow ? (
-            <ThreadDetailsContext usage={props.usage.contextWindow} />
-          ) : null}
-          {props.usage && !props.draftId ? (
-            <ThreadDetailsChatUsage environmentId={props.environmentId} threadId={props.threadId} />
+            <ThreadDetailsUsage
+              {...props.usage}
+              environmentId={props.environmentId}
+              threadId={props.draftId ? null : props.threadId}
+              session={props.draftId ? null : props.sessionDetails}
+            />
           ) : null}
         </>
       )}

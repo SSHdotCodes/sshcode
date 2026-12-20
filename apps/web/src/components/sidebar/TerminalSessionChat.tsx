@@ -15,6 +15,7 @@ import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { ArrowUpIcon, ChevronRightIcon, SquareIcon, TerminalIcon } from "lucide-react";
 import { ComposerSurface } from "../chat/ComposerSurface";
+import { LiveToolLabel } from "../chat/LiveActivity";
 import {
   WorkLogBlock,
   WorkLogButton,
@@ -390,11 +391,7 @@ function TerminalToolGroup(props: {
               className="size-4 shrink-0 stroke-2 text-icon-muted opacity-70 light:brightness-60"
             />
           }
-          label={
-            <span className={cn("block truncate", active && !failed && "live-tool-shine")}>
-              {summary}
-            </span>
-          }
+          label={<LiveToolLabel active={active && !failed}>{summary}</LiveToolLabel>}
         />
       </WorkLogBlock>
       {expanded ? (
@@ -458,14 +455,12 @@ function TerminalToolRow(props: {
         </span>
       }
       label={
-        <span
-          className={cn(
-            "block truncate text-sm text-secondary-label",
-            props.entry.toolLifecycleStatus === "inProgress" && "live-tool-shine",
-          )}
+        <LiveToolLabel
+          active={props.entry.toolLifecycleStatus === "inProgress" && !failed}
+          className="text-sm text-secondary-label"
         >
           {props.label}
-        </span>
+        </LiveToolLabel>
       }
       trailing={
         <span

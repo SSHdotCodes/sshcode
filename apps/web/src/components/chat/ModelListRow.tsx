@@ -45,6 +45,8 @@ export const ModelListRow = memo(function ModelListRow(props: {
   preferShortName?: boolean;
   useTriggerLabel?: boolean;
   showNewBadge?: boolean;
+  /** The maker still calls this release a preview; the name drops its "(Preview)". */
+  showPreviewTag?: boolean;
   /** The model family's tier in the user's Implementation ranking. */
   rankingTier?: ModelRankingTier | null;
   unavailable?: boolean;
@@ -92,6 +94,11 @@ export const ModelListRow = memo(function ModelListRow(props: {
               aria-label="New model"
             >
               New
+            </span>
+          ) : null}
+          {props.showPreviewTag ? (
+            <span className="inline-flex h-4 shrink-0 items-center rounded-sm border border-border px-1 text-3xs font-medium leading-none text-muted-foreground">
+              Preview
             </span>
           ) : null}
           {props.rankingTier ? (
@@ -225,6 +232,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
  */
 export function SortableModelRow(props: {
   readonly id: string;
+  readonly onMoveFirst?: (() => void) | undefined;
   readonly children: (reorderHandle: ReactNode) => ReactNode;
 }) {
   const {
@@ -237,20 +245,44 @@ export function SortableModelRow(props: {
     isDragging,
   } = useSortable({ id: props.id });
   const handle = (
-    <span
-      {...attributes}
-      {...listeners}
-      ref={setActivatorNodeRef}
-      data-reorder-handle=""
-      aria-label="Reorder favorite"
-      className={cn(
-        "flex size-5 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground/60 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 active:cursor-grabbing",
-        isDragging && "opacity-100",
-      )}
-      onClick={(event) => event.stopPropagation()}
-    >
-      <GripVerticalIcon className="size-3.5" aria-hidden="true" />
-    </span>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <span
+            {...attributes}
+            {...listeners}
+            ref={setActivatorNodeRef}
+            data-reorder-handle=""
+            aria-label="Reorder favorite"
+            aria-keyshortcuts={props.onMoveFirst ? "Home" : undefined}
+            onDoubleClick={(event) => {
+              event.stopPropagation();
+              props.onMoveFirst?.();
+            }}
+            onKeyDownCapture={(event) => {
+              if (event.key !== "Home" || isDragging || !props.onMoveFirst) return;
+              event.preventDefault();
+              event.stopPropagation();
+              props.onMoveFirst();
+            }}
+            className={cn(
+              "flex size-5 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground/60 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 active:cursor-grabbing",
+              isDragging && "opacity-100",
+            )}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <GripVerticalIcon className="size-3.5" aria-hidden="true" />
+          </span>
+        }
+      />
+      {!isDragging ? (
+        <TooltipPopup side="top" align="center">
+          {props.onMoveFirst
+            ? "Drag to reorder. Double-click or press Home to move first."
+            : "Drag to reorder"}
+        </TooltipPopup>
+      ) : null}
+    </Tooltip>
   );
   return (
     <div

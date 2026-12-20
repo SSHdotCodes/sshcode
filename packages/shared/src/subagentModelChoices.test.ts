@@ -23,7 +23,7 @@ const chat = (daysAgo: number, instanceId: string, model: string) => ({
 });
 
 describe("models offered for a subagent the user starts", () => {
-  it("leads with what this chat's subagents ran on, the latest first and as it last ran", () => {
+  it("leads with what this chat's subagents ran on, the latest first, without adopting child reasoning levels", () => {
     const choices = subagentModelChoices({
       subagents: [
         ran(0.1, "codex_work", "gpt-6.2-astra", "xhigh"),
@@ -41,12 +41,10 @@ describe("models offered for a subagent the user starts", () => {
       {
         instanceId: "codex_work",
         model: "gpt-6.2-astra",
-        options: [{ id: "reasoningEffort", value: "xhigh" }],
       },
       {
         instanceId: "codex_work",
         model: "gpt-6.2-sol",
-        options: [{ id: "reasoningEffort", value: "xhigh" }],
       },
       { instanceId: "claudeAgent", model: "claude-fable-5-2" },
     ]);
@@ -59,10 +57,27 @@ describe("models offered for a subagent the user starts", () => {
       now,
     });
     expect(choices.map((choice) => choice.model)).toEqual(["gpt-6.2-sol", "claude-opus-5-5"]);
-    // The subagents' options win: that is how this chat runs it.
-    expect(choices[0]?.options).toEqual([{ id: "reasoningEffort", value: "high" }]);
+    expect(choices[0]?.options).toBeUndefined();
   });
 
+  it("never treats an earlier Neon child as the owner's effort, preserving its other options", () => {
+    const speed = { id: "fast", value: true };
+    const choices = subagentModelChoices({
+      subagents: [
+        {
+          startedAt: now - 1,
+          modelSelection: {
+            instanceId: "antigravity",
+            model: "gemini-4-neon",
+            options: [speed, { id: "thought_level", value: "xhigh" }],
+          },
+        },
+      ],
+      chats: [],
+      now,
+    });
+    expect(choices[0]?.options).toEqual([speed]);
+  });
   it("falls back to the models the user starts chats with when the chat has no subagents", () => {
     expect(
       subagentModelChoices({ subagents: [], chats: [chat(3, "grok", "grok-5")], now }),

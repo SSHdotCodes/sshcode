@@ -12,18 +12,76 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import type { planActivity } from "@t3tools/client-runtime/state/usage-contributors";
 import { expect, it, vi } from "vite-plus/test";
-import { statusRowRings, statusRowVisibleRings, summarizeProviderLimits } from "./limitsGlance";
+import {
+  ringAccount,
+  statusRowRings,
+  statusRowVisibleRings,
+  summarizeProviderLimits,
+} from "./limitsGlance";
 
+type Verdict = { text: string; priority: number; attention: boolean };
 const state = vi.hoisted(() => ({
   accounts: [] as LimitAccount[] | null,
   presentations: new Map() as LimitPresentations,
   navigate: vi.fn(),
   openUrl: vi.fn(),
+  // The verdict and point labels belong to client-runtime; these tests own only the layout.
+  verdict: null as ((account: LimitAccount) => Verdict) | null,
+  activity: null as ReturnType<typeof planActivity> | null,
 }));
-vi.mock("@effect/atom-react", () => ({ useAtomValue: () => state.presentations }));
+vi.mock("@t3tools/client-runtime/state/usage-contributors", async (original) => {
+  const actual =
+    await original<typeof import("@t3tools/client-runtime/state/usage-contributors")>();
+  return {
+    ...actual,
+    planActivity: (...args: Parameters<typeof actual.planActivity>) =>
+      state.activity ?? actual.planActivity(...args),
+    planVerdict: (account: LimitAccount): Verdict =>
+      state.verdict?.(account) ?? { text: "", priority: 0, attention: false },
+    planPointsLabel: (value: number) => `about ${value} points`,
+    planPaceLabel: (value: number) => `about ${value} points an hour`,
+  };
+});
+vi.mock("../../state/use-privacy-mode", () => ({
+  usePrivacyLabel: () => (_kind: string, _id: string, label: string) => label,
+}));
+vi.mock("../../state/entities", () => ({ useThreadShells: () => [] }));
+vi.mock("../../state/usage", () => ({ planActivityAtom: (key: string) => key }));
+vi.mock("@effect/atom-react", () => ({
+  useAtomValue: (key: string | null) =>
+    key
+      ? {
+          since: null,
+          readings: [
+            {
+              environmentId: "mac",
+              instanceIds: ["codex"],
+              connected: true,
+              result: {
+                totalTokens: 2000,
+                cachedTokens: 1500,
+                subagentTokens: 2000,
+                incompleteTurns: 0,
+                chats: [
+                  {
+                    threadId: "worker",
+                    title: "Test renderer",
+                    subagent: true,
+                    tokens: 2000,
+                    lastAt: "2026-11-10T11:00:00Z",
+                  },
+                ],
+              },
+            },
+          ],
+        }
+      : state.presentations,
+}));
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ navigate: state.navigate }),
 }));
@@ -160,7 +218,7 @@ it("shows one Limits account and one status ring for the same unnamed Mistral pl
     act(() =>
       root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
     );
-    expect(host.textContent?.match(/Account details/g)).toHaveLength(1);
+    expect(host.textContent?.match(/Activity & account/g)).toHaveLength(1);
     // Machines stay on the account page, not in the list.
     expect(host.textContent).not.toContain("Tower");
     const pools = collectLimitPools(collectLimitAccounts(state.presentations), now);
@@ -174,9 +232,36 @@ it("shows one Limits account and one status ring for the same unnamed Mistral pl
   }
 });
 
-it("shows the recent run-out sentence in the phone's pooled limits", () => {
+it("opens each plan by identity even with the same display name, without guessing for combined rings", () => {
+  const now = Date.parse("2026-11-10T12:00:00Z");
+  const accounts: LimitAccount[] = ["first", "second"].map((key, index) => ({
+    key,
+    sourceKeys: [`mac:${key}`],
+    driver: ProviderDriverKind.make("codex"),
+    primary: index === 0,
+    displayName: "Pro",
+    email: undefined,
+    plan: undefined,
+    accentColor: undefined,
+    environments: [{ environmentId: EnvironmentId.make("mac"), label: "Mac" }],
+    sourceLabel: null,
+    redeem: null,
+    limits: {
+      checkedAt: "2026-11-10T12:00:00Z",
+      windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 10 + index }],
+    },
+  }));
+  const plans = summarizeProviderLimits(collectLimitPools(accounts, now));
+  expect(
+    statusRowRings(plans, undefined, undefined).map((r) => ringAccount(r)?.accountKey),
+  ).toEqual(["first", "second"]);
+  expect(ringAccount(statusRowRings(plans, undefined, ["codex"])[0]!)).toBeNull();
+});
+
+it("leads a pool with its account's verdict above the bars, without a second forecast", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const now = Date.parse("2026-11-10T12:00:00Z");
+  state.verdict = () => ({ text: "Runs out tonight.", priority: 3, attention: true });
   state.accounts = [
     {
       key: "personal",
@@ -211,10 +296,234 @@ it("shows the recent run-out sentence in the phone's pooled limits", () => {
     act(() =>
       root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
     );
-    expect(host.textContent).toContain("At the last hour's pace you'll run out");
-    expect(host.textContent).not.toContain("On pace to make it to");
+    const text = host.textContent ?? "";
+    expect(text.indexOf("Runs out tonight.")).toBeGreaterThan(-1);
+    expect(text.indexOf("Runs out tonight.")).toBeLessThan(text.indexOf("Weekly"));
+    expect(text).not.toContain("At the last hour's pace you'll run out");
   } finally {
     act(() => root.unmount());
+    state.verdict = null;
+    vi.unstubAllGlobals();
+  }
+});
+
+it("moves the pool with the most urgent account first and keeps the rest in order", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const now = Date.parse("2026-11-10T12:00:00Z");
+  state.accounts = [
+    ["codex", "Alpha"],
+    ["claudeAgent", "Beta"],
+    ["opencode", "Gamma"],
+  ].map(([driver, name]) => ({
+    key: name!,
+    sourceKeys: [],
+    driver: ProviderDriverKind.make(driver!),
+    displayName: name!,
+    primary: true,
+    email: undefined,
+    plan: undefined,
+    accentColor: undefined,
+    environments: [],
+    sourceLabel: null,
+    redeem: null,
+    limits: {
+      checkedAt: "2026-11-10T12:00:00Z",
+      windows: [{ id: "weekly", kind: "weekly", label: `${name} weekly`, usedPercent: 20 }],
+    },
+  }));
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const order = () =>
+    ["Alpha", "Beta", "Gamma"]
+      .map((name) => ({ name, at: host.textContent!.indexOf(`${name} weekly`) }))
+      .sort((a, b) => a.at - b.at)
+      .map(({ name }) => name);
+  const render = () =>
+    act(() =>
+      root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
+    );
+  try {
+    render();
+    const before = order();
+    const last = before[2]!;
+    state.verdict = (account) =>
+      account.key === last
+        ? { text: "Needs a new login.", priority: 5, attention: true }
+        : { text: "", priority: 0, attention: false };
+    render();
+    expect(order()).toEqual([last, before[0], before[1]]);
+    expect(host.textContent!.indexOf("Needs a new login.")).toBeLessThan(
+      host.textContent!.indexOf(`${last} weekly`),
+    );
+  } finally {
+    act(() => root.unmount());
+    state.verdict = null;
+    vi.unstubAllGlobals();
+  }
+});
+
+it("answers what needs action and who is using it, with counts behind Details", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const now = Date.now();
+  const mac = EnvironmentId.make("mac");
+  const chat = (threadId: string, title: string, subagent = false) => ({
+    environmentId: mac,
+    threadId: ThreadId.make(threadId),
+    title,
+    subagent,
+  });
+  state.verdict = (account) => ({
+    text: `${account.displayName} runs out Thursday.`,
+    priority: 2,
+    attention: true,
+  });
+  state.accounts = [
+    {
+      key: "work",
+      sourceKeys: ["mac:codex"],
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Work",
+      primary: true,
+      email: undefined,
+      plan: undefined,
+      accentColor: undefined,
+      environments: [{ environmentId: mac, label: "Mac" }],
+      sourceLabel: null,
+      redeem: null,
+      limits: {
+        checkedAt: new Date(now).toISOString(),
+        windows: [
+          {
+            id: "session",
+            kind: "session",
+            label: "Session",
+            usedPercent: 10,
+            resetsAt: new Date(now + 3_600_000).toISOString(),
+          },
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 40,
+            resetsAt: new Date(now + 2 * 86_400_000).toISOString(),
+          },
+        ],
+      },
+    },
+  ];
+  const tokenLeader = {
+    ...chat("big", "Refactor store"),
+    tokens: 2000,
+    lastAt: new Date(now).toISOString(),
+    amount: "2K",
+    share: "100%",
+  };
+  const activity: ReturnType<typeof planActivity> = {
+    running: [
+      { ...chat("live", "Ship login"), estimatedPointsPerHour: 6 },
+      { ...chat("helper", "Run tests", true), estimatedPointsPerHour: 0.5 },
+    ],
+    points: {
+      used: 40,
+      perHour: 6.5,
+      leaders: [{ ...chat("big", "Refactor store"), estimatedPoints: 12 }],
+      otherEstimatedPoints: 28,
+      withheld: null,
+      paceWithheld: null,
+      estimateNote: "Estimates split the plan’s measured points.",
+    },
+    leaders: [tokenLeader],
+    other: null,
+    period: "Since weekly reset",
+    liveLabel: "2 running now",
+    volume: "2K tokens",
+    breakdown: "75% cached input",
+    note: "1 turn has incomplete counts.",
+    explanation: "Includes saved replies.",
+  };
+  state.activity = activity;
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const render = () =>
+    act(() =>
+      root.render(
+        <UsageLimitAccountScreen
+          route={{
+            params: {
+              accountKey: "work",
+              windowId: "weekly",
+              windowKind: "weekly",
+              environmentIds: null,
+            },
+          }}
+        />,
+      ),
+    );
+  try {
+    render();
+    const text = host.textContent ?? "";
+    const sequence = [
+      "Work",
+      "Work runs out Thursday.",
+      "Weekly",
+      "Using it now",
+      "Ship login",
+      "about 6 points an hour",
+      "Run tests",
+      "This week’s biggest users",
+      "Refactor store",
+      "about 12 points",
+      "Everything else",
+      "about 28 points",
+      "Details",
+    ].map((part) => text.indexOf(part));
+    expect(sequence).not.toContain(-1);
+    expect(sequence).toEqual([...sequence].sort((a, b) => a - b));
+    expect(text).toContain("Session");
+    // Tokens and update times wait behind Details.
+    expect(text).not.toContain("2K tokens");
+    expect(text).not.toContain("Signed in on Mac");
+    const details = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Details",
+    );
+    act(() => details!.click());
+    expect(host.textContent).toContain("2K tokens · 75% cached input");
+    expect(host.textContent).toContain("1 turn has incomplete counts.");
+    expect(host.textContent).toContain("Measured pace · about 6.5 points an hour");
+    expect(host.textContent).toContain("Signed in on Mac");
+
+    const live = [...host.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Ship login"),
+    );
+    act(() => live!.click());
+    expect(state.navigate).toHaveBeenCalledWith("Thread", {
+      environmentId: "mac",
+      threadId: "live",
+    });
+
+    // Keep token counts inside Details when the split is unavailable.
+    state.activity = {
+      ...activity,
+      points: {
+        ...activity.points!,
+        leaders: [],
+        otherEstimatedPoints: null,
+        withheld: "Too few points used to split by chat.",
+      },
+    };
+    render();
+    expect(host.textContent).toContain("Too few points used to split by chat.");
+    expect(host.textContent).toContain("2K tokens · 100%");
+    act(() => details!.click());
+    expect(host.textContent).not.toContain("2K tokens");
+    expect(host.textContent).toContain("Too few points used to split by chat.");
+    expect(host.textContent).not.toContain("Everything else");
+  } finally {
+    act(() => root.unmount());
+    state.navigate.mockClear();
+    state.activity = null;
+    state.verdict = null;
+    state.accounts = null;
     vi.unstubAllGlobals();
   }
 });
@@ -228,14 +537,14 @@ it("removes the reset offer from account details when its credit expires", () =>
   state.accounts = [
     {
       key: "work",
-      sourceKeys: [],
+      sourceKeys: ["mac:codex"],
       driver: ProviderDriverKind.make("codex"),
       displayName: "Work",
       primary: true,
       email: undefined,
       plan: undefined,
       accentColor: undefined,
-      environments: [],
+      environments: [{ environmentId: EnvironmentId.make("mac"), label: "Mac" }],
       sourceLabel: null,
       redeem: { environmentId: EnvironmentId.make("mac"), input: { instanceId } },
       limits: {
@@ -265,6 +574,21 @@ it("removes the reset offer from account details when its credit expires", () =>
   try {
     render();
     expect(host.textContent).toContain("Reset credits");
+    const details = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Details",
+    );
+    act(() => details!.click());
+    expect(host.textContent).toContain("100% from subagents · 75% cached input");
+    const chat = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Test renderer"),
+    );
+    expect(chat).toBeDefined();
+    act(() => chat!.click());
+    expect(state.navigate).toHaveBeenCalledWith("Thread", {
+      environmentId: "mac",
+      threadId: "worker",
+    });
+    state.navigate.mockClear();
     vi.setSystemTime(now + 60_000);
     render();
     expect(host.textContent).toContain("Work");

@@ -231,6 +231,7 @@ function layerTest(input: {
   readonly copiedTexts?: string[];
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
+  readonly registeredOrigins?: string[];
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
   readonly focusedWindow?: Electron.BrowserWindow;
 }) {
@@ -326,7 +327,13 @@ function layerTest(input: {
         } satisfies ElectronShell.ElectronShell["Service"]),
         layerElectronTheme,
         layerElectronWindow,
-        Layer.mock(DesktopIpc.DesktopIpc)({ registerWindow: () => Effect.void }),
+        Layer.mock(DesktopIpc.DesktopIpc)({
+          isTrustedEvent: () => false,
+          registerWindow: (_window, options) =>
+            Effect.sync(() => {
+              input.registeredOrigins?.push(options.allowedOriginUrl);
+            }),
+        }),
         Layer.mock(PreviewPasskeys.PreviewPasskeys)({
           bridgeEnabled: false,
           installSessionHandlers: () => {},
@@ -440,7 +447,10 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           } satisfies ElectronShell.ElectronShell["Service"]),
           layerElectronTheme,
           Layer.succeed(ElectronWindow.ElectronWindow, electronWindowShape),
-          Layer.mock(DesktopIpc.DesktopIpc)({ registerWindow: () => Effect.void }),
+          Layer.mock(DesktopIpc.DesktopIpc)({
+            registerWindow: () => Effect.void,
+            isTrustedEvent: () => false,
+          }),
           Layer.mock(PreviewPasskeys.PreviewPasskeys)({
             bridgeEnabled: false,
             installSessionHandlers: () => {},
@@ -617,25 +627,34 @@ describe("DesktopWindow", () => {
     );
   });
 
-  it("recognizes only same-origin renderer navigations", () => {
+  it("recognizes only same-origin renderer navigations and rejects opaque/cross-scheme URLs", () => {
     assert.isTrue(
       DesktopWindow.isSameOriginRendererNavigation({
         applicationUrl: "t3code://app/",
         navigationUrl: "t3code://app/settings/connections",
       }),
     );
-    assert.isFalse(
-      DesktopWindow.isSameOriginRendererNavigation({
-        applicationUrl: "t3code://app/",
-        navigationUrl: "https://accounts.microsoft.com/oauth",
-      }),
-    );
-    assert.isFalse(
-      DesktopWindow.isSameOriginRendererNavigation({
-        applicationUrl: "t3code://app/",
-        navigationUrl: "not a url",
-      }),
-    );
+    for (const navigationUrl of [
+      "https://accounts.microsoft.com/oauth",
+      "file:///etc/passwd",
+      "data:text/html,<script>void(0)</script>",
+      "javascript:void(0)",
+      "about:blank",
+      "t3code://evil/",
+      "t3code-dev://app/",
+      "t3code://user@app/",
+      "t3code://app:8080/",
+      "t3code:app/",
+      "not a url",
+    ]) {
+      assert.isFalse(
+        DesktopWindow.isSameOriginRendererNavigation({
+          applicationUrl: "t3code://app/",
+          navigationUrl,
+        }),
+        `expected ${JSON.stringify(navigationUrl)} to be rejected`,
+      );
+    }
   });
 
   it.effect("does not open a development window until the backend is ready", () =>
@@ -644,11 +663,13 @@ describe("DesktopWindow", () => {
       const createCount = yield* Ref.make(0);
       const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
       const createdWindowOptions: Electron.BrowserWindowConstructorOptions[] = [];
+      const registeredOrigins: string[] = [];
       const layer = layerTest({
         window: fakeWindow.window,
         createCount,
         mainWindow,
         createdWindowOptions,
+        registeredOrigins,
       });
 
       yield* Effect.gen(function* () {
@@ -658,6 +679,7 @@ describe("DesktopWindow", () => {
 
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
         assert.equal(yield* Ref.get(createCount), 1);
+        assert.deepEqual(registeredOrigins, ["t3code-dev://app/"]);
         assert.equal(createdWindowOptions[0]?.width, 1100);
         assert.equal(createdWindowOptions[0]?.height, 780);
         assert.isUndefined(createdWindowOptions[0]?.x);
@@ -1793,6 +1815,160 @@ describe("DesktopWindow", () => {
         assert.equal(onReveal.mock.calls.length, 0);
         assert.equal(yield* Ref.get(createCount), 0);
       }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "blocks cross-origin main-frame redirects while allowing same-origin and subframe redirects",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const layer = layerTest({
+          window: fakeWindow.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+
+          const willRedirect = fakeWindow.webContentsListeners.get("will-redirect");
+          if (!willRedirect) {
+            return yield* Effect.die("will-redirect listener was not registered");
+          }
+
+          const preventCrossOrigin = vi.fn();
+          willRedirect({
+            preventDefault: preventCrossOrigin,
+            url: "https://evil.example/",
+            isMainFrame: true,
+          });
+          assert.equal(preventCrossOrigin.mock.calls.length, 1);
+
+          const preventFileRedirect = vi.fn();
+          willRedirect({
+            preventDefault: preventFileRedirect,
+            url: "file:///etc/passwd",
+            isMainFrame: true,
+          });
+          assert.equal(preventFileRedirect.mock.calls.length, 1);
+
+          const preventSameOrigin = vi.fn();
+          willRedirect({
+            preventDefault: preventSameOrigin,
+            url: "t3code-dev://app/settings",
+            isMainFrame: true,
+          });
+          assert.equal(preventSameOrigin.mock.calls.length, 0);
+
+          const preventSubframe = vi.fn();
+          willRedirect({
+            preventDefault: preventSubframe,
+            url: "https://challenges.cloudflare.com/",
+            isMainFrame: false,
+          });
+          assert.equal(preventSubframe.mock.calls.length, 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "hardens webview attachment against off-origin embedders, internal schemes, and unsafe preferences",
+    () =>
+      Effect.gen(function* () {
+        const host = makeFakeBrowserWindow();
+        const layer = layerTest({
+          window: host.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          const attach = host.webContentsListeners.get("will-attach-webview");
+          assert.isDefined(attach);
+
+          // Denies attaching a webview targeting the internal desktop app scheme.
+          const preventInternal = vi.fn();
+          attach(
+            { preventDefault: preventInternal },
+            {},
+            { partition: "persist:t3code-preview-test", src: "t3code://app/" },
+          );
+          assert.equal(preventInternal.mock.calls.length, 1);
+
+          // Denies attaching when the embedder window is not on the application origin.
+          vi.mocked(host.window.webContents.getURL).mockReturnValueOnce("https://evil.example/");
+          const preventOffOrigin = vi.fn();
+          attach(
+            { preventDefault: preventOffOrigin },
+            {},
+            { partition: "persist:t3code-preview-test", src: "https://example.com/" },
+          );
+          assert.equal(preventOffOrigin.mock.calls.length, 1);
+
+          // Strips unsafe preferences and arbitrary additionalArguments on allowed attachments.
+          const preferences: Electron.WebPreferences = {
+            preload: "/repo/elsewhere/other.cjs",
+            webSecurity: false,
+            allowRunningInsecureContent: true,
+            nodeIntegrationInWorker: true,
+            webviewTag: true,
+            navigateOnDragDrop: true,
+            experimentalFeatures: true,
+            enableBlinkFeatures: "Experimental",
+            additionalArguments: ["--injected-flag"],
+          };
+          const preventAllowed = vi.fn();
+          attach({ preventDefault: preventAllowed }, preferences, {
+            partition: "persist:t3code-preview-test",
+            src: "https://example.com/",
+          });
+          assert.equal(preventAllowed.mock.calls.length, 0);
+          assert.isTrue(preferences.sandbox);
+          assert.isTrue(preferences.webSecurity);
+          assert.isFalse(preferences.allowRunningInsecureContent);
+          assert.isFalse(preferences.nodeIntegration);
+          assert.isFalse(preferences.nodeIntegrationInSubFrames);
+          assert.isFalse(preferences.nodeIntegrationInWorker);
+          assert.isFalse(preferences.webviewTag);
+          assert.isFalse(preferences.navigateOnDragDrop);
+          assert.isFalse(preferences.experimentalFeatures);
+          assert.isUndefined(preferences.enableBlinkFeatures);
+          assert.deepEqual(preferences.additionalArguments, []);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("locks down connecting splash window navigation, popups, and webviews", () =>
+    Effect.gen(function* () {
+      const splash = makeFakeBrowserWindow();
+      const scenario = yield* makeSplashScenario([splash.window]);
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.showConnectingSplash;
+
+        const openHandler = vi.mocked(splash.window.webContents.setWindowOpenHandler).mock
+          .calls[0]?.[0];
+        assert.isDefined(openHandler);
+        assert.deepEqual(
+          openHandler?.({ url: "https://example.com/" } as Electron.HandlerDetails),
+          {
+            action: "deny",
+          },
+        );
+
+        for (const eventName of ["will-navigate", "will-redirect", "will-attach-webview"]) {
+          const listener = splash.webContentsListeners.get(eventName);
+          assert.isDefined(listener, `expected ${eventName} listener on splash`);
+          const preventDefault = vi.fn();
+          listener?.({ preventDefault });
+          assert.equal(preventDefault.mock.calls.length, 1);
+        }
+      }).pipe(Effect.provide(scenario.layer));
     }),
   );
 });

@@ -110,12 +110,12 @@ export function auraGlyphColumns(seed: string, count = 6) {
 }
 
 /**
- * What makes one chat's aura its own beyond its effect and color: a second color, where its
+ * What makes one chat's aura its own beyond its effect and color: shading, where its
  * light sits, how fast it moves and which way things lean.
  */
 export interface AuraLook {
-  /** Hue turn, in degrees, from the chat's color to its second color. */
-  readonly shift: number;
+  /** Lightness difference between layers, keeping the chosen hue even at the edges. */
+  readonly shade: number;
   /** Multiplies every duration: 0.85 (lively) to 1.2 (calm). */
   readonly tempo: number;
   /** The light source, in percent of the row. */
@@ -129,9 +129,10 @@ export interface AuraLook {
 
 export function auraLook(seed: string): AuraLook {
   const random = auraRandom(`${seed}:look`);
-  const turn = 28 + random() * 48;
+  // Keep the two original draws so the positions and timing of existing effects stay stable.
+  const depth = Math.round(28 + random() * 48) / 1000;
   return {
-    shift: Math.round(random() > 0.5 ? turn : -turn),
+    shade: random() > 0.5 ? depth : -depth,
     tempo: round(0.85 + random() * 0.35),
     lightX: round(62 + random() * 30),
     lightY: round(22 + random() * 56),

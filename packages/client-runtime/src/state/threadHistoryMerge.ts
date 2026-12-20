@@ -110,13 +110,16 @@ export function mergeOlderHistoryIntoProjection(
   );
   const turnItemById = new Map(projection.turnItems.map((item) => [String(item.id), item]));
   const pageKeys = new Set<string>();
+  let overlaps = false;
   const page: OrchestrationV2ProjectedTurnItem[] = [];
   for (const pageRow of olderItems) {
     const key = projectedItemKey(pageRow);
     if (pageKeys.has(key)) continue;
-    let row = currentByKey.get(key) ?? pageRow;
+    const current = currentByKey.get(key);
+    if (current !== undefined) overlaps = true;
+    let row = current ?? pageRow;
     if (
-      !currentByKey.has(key) &&
+      current === undefined &&
       (row.visibility === "local" || row.sourceThreadId === projection.thread.id)
     ) {
       const currentItem = turnItemById.get(String(row.sourceItemId));
@@ -147,7 +150,9 @@ export function mergeOlderHistoryIntoProjection(
   if (page.length === 0) return projection;
   // Server page order fills gaps between rows from a partial conversation load.
   // Existing rows supply live values; rows outside this range keep their order.
-  const visible = interleavePage(projection.visibleTurnItems, page, pageKeys);
+  const visible = overlaps
+    ? interleavePage(projection.visibleTurnItems, page, pageKeys)
+    : [...page, ...projection.visibleTurnItems];
   if (
     visible.length === projection.visibleTurnItems.length &&
     visible.every((row, index) => row === projection.visibleTurnItems[index])
@@ -181,4 +186,45 @@ export function applyHistoryPageMeta(
 /** Whether a client timeline should render its load-earlier control. */
 export function shouldShowLoadEarlierControl(history: ThreadHistoryMeta): boolean {
   return history.hasMoreHistory || history.error !== null;
+}
+
+/** Ask for a page as the reader approaches the top. Never walk an entire
+ * megathread on mount, on a layout correction, or after a failed request.
+ * Several scroll events can arrive before the loading flag reaches React. */
+export function createHistoryPrefetch() {
+  let previousTop: number | undefined;
+  let requested: string | undefined;
+  let currentThread: string | undefined;
+  return (
+    threadKey: string,
+    history:
+      | Pick<ThreadHistoryMeta, "historyCursor" | "hasMoreHistory" | "loading" | "error">
+      | undefined,
+    top: number,
+    viewport: number,
+    userScroll: boolean,
+    upwardAtStart = false,
+  ): boolean => {
+    if (threadKey !== currentThread) {
+      currentThread = threadKey;
+      previousTop = undefined;
+      requested = undefined;
+    }
+    const movingUp = previousTop !== undefined && top < previousTop;
+    previousTop = top;
+    if (
+      !history?.hasMoreHistory ||
+      !history.historyCursor ||
+      history.loading ||
+      history.error !== null ||
+      !userScroll ||
+      !(movingUp || (upwardAtStart && top <= 1)) ||
+      !(viewport > 0) ||
+      top > Math.min(1400, viewport * 1.25) ||
+      history.historyCursor === requested
+    )
+      return false;
+    requested = history.historyCursor;
+    return true;
+  };
 }

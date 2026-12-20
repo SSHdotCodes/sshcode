@@ -1036,9 +1036,9 @@ export function AgentCard({
       });
     } catch {
       setLocalReply(null);
-    } finally {
-      setSending(false);
     }
+    // After the try, not in `finally`: the React Compiler cannot compile a `finally`.
+    setSending(false);
   };
 
   const handleInputsSubmit = async () => {
@@ -1061,9 +1061,8 @@ export function AgentCard({
       });
     } catch {
       setLocalReply(null);
-    } finally {
-      setSending(false);
     }
+    setSending(false);
   };
 
   return (

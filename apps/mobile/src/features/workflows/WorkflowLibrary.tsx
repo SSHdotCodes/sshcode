@@ -108,7 +108,9 @@ function prettifyModelSlug(slug: string): string {
 function useSketchModels(environmentId: EnvironmentId) {
   const providers = useEnvironmentServerConfig(environmentId)?.providers;
   return useCallback(
-    (selection: ModelSelection | null): (SketchModel & { iconUrl?: string }) | null => {
+    (
+      selection: ModelSelection | null,
+    ): (SketchModel & { model: string; iconUrl?: string }) | null => {
       if (!selection) return null;
       const provider = providers?.find((entry) => entry.instanceId === selection.instanceId);
       const model = provider?.models.find((entry) => entry.slug === selection.model);
@@ -119,6 +121,7 @@ function useSketchModels(environmentId: EnvironmentId) {
         ]
           .filter(Boolean)
           .join(" · "),
+        model: selection.model,
         driverKind: provider?.driver ?? selection.instanceId,
         ...(provider?.iconUrl ? { iconUrl: provider.iconUrl } : {}),
       };
@@ -497,7 +500,12 @@ function WorkflowCard({
                 key={`${model.driverKind}:${model.name}`}
                 className="flex-row items-center gap-1.5"
               >
-                <ProviderIcon provider={model.driverKind} iconUrl={model.iconUrl} size={14} />
+                <ProviderIcon
+                  model={model.model}
+                  provider={model.driverKind}
+                  iconUrl={model.iconUrl}
+                  size={14}
+                />
                 <Text className="text-xs font-t3-medium">{model.name}</Text>
               </View>
             ))

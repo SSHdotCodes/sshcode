@@ -10,9 +10,11 @@ import { ComputerToolkit } from "./toolkits/computer/tools.ts";
 import { expect, it } from "@effect/vitest";
 import {
   AuthMcpClientAccess,
+  DEFAULT_AGENT_BEHAVIOR,
   EnvironmentId,
   DEFAULT_AGENT_TOOL_POLICY,
   isAgentToolEnabled,
+  MODELSCOPE_QWEN_INSTANCE_ID,
   ProviderInstanceId,
   ThreadId,
   ServerSettingsError,
@@ -21,8 +23,9 @@ import * as Effect from "effect/Effect";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { McpSchema, McpServer } from "effect/ai";
+import { McpSchema, McpServer, Tool } from "effect/ai";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
@@ -45,7 +48,13 @@ import {
   withoutGrades,
   toolsListRequestIds,
 } from "./AgentToolCatalog.ts";
-import { callerUsesCompactCatalog } from "./EagerAgentToolCatalog.ts";
+import {
+  callerIgnoresOutputSchema,
+  callerUsesCompactCatalog,
+  deferredMcpHarness,
+} from "./EagerAgentToolCatalog.ts";
+import { refreshesLinkFilesCatalog } from "./LinkFilesCatalog.ts";
+import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -365,9 +374,21 @@ it("uses the compact catalog for the eager harnesses by driver and registry iden
   ]) {
     expect(callerUsesCompactCatalog(instances, id), id).toBe(true);
   }
-  for (const id of ["devin", "coding", undefined]) {
+  for (const id of ["devin", "coding", MODELSCOPE_QWEN_INSTANCE_ID, undefined]) {
     expect(callerUsesCompactCatalog(instances, id), id).toBe(false);
   }
+});
+
+it("maps synthesized ModelScope instance IDs to their harness rules", () => {
+  const empty = {};
+  expect(deferredMcpHarness(empty, MODELSCOPE_QWEN_INSTANCE_ID)).toBe("qwenCode");
+
+  const overrideSettings = {
+    [MODELSCOPE_QWEN_INSTANCE_ID]: { driver: "acpRegistry", config: { agentId: "other" } },
+  };
+  // Explicit user override of ModelScope is respected; default empty settings maps to qwen-code.
+  expect(callerIgnoresOutputSchema(overrideSettings, MODELSCOPE_QWEN_INSTANCE_ID)).toBe(false);
+  expect(callerIgnoresOutputSchema(empty, MODELSCOPE_QWEN_INSTANCE_ID)).toBe(true);
 });
 
 it("gives Antigravity chats tool schemas Gemini accepts", () => {
@@ -392,16 +413,33 @@ it("gives Antigravity chats tool schemas Gemini accepts", () => {
       inputSchema: advertisedJsonSchema(tool) as unknown,
     })),
   );
-  expect(badChoices(tools.map((tool) => tool.inputSchema))).toBeGreaterThan(0);
   const safe = tools.map((tool) => withGeminiSafeEnums(tool));
   expect(badChoices(safe.map((tool) => tool.inputSchema))).toBe(0);
-  // A nullable choice can still be cleared: null stays in its type.
-  const create = safe.find((tool) => tool.name === "create_threads")?.inputSchema as {
-    properties: { threads: { items: { properties: { runtimeMode: unknown } } } };
+
+  // A genuinely nullable choice (Schema.NullOr) can still be cleared: null stays in its type
+  // while null and "" are stripped from enum choices for Gemini.
+  const nullableChoiceTool = Tool.make("nullable_choice", {
+    parameters: Schema.Struct({
+      mode: Schema.optional(Schema.NullOr(Schema.Literals(["fast", "safe"]))),
+      prefix: Schema.Literals(["", "sha256="]),
+    }),
+  });
+  const advertisedNullable = {
+    name: nullableChoiceTool.name,
+    inputSchema: advertisedJsonSchema(nullableChoiceTool) as unknown,
   };
-  expect(create.properties.threads.items.properties.runtimeMode).toMatchObject({
+  expect(badChoices(advertisedNullable.inputSchema)).toBe(2);
+  const safeNullable = withGeminiSafeEnums(advertisedNullable).inputSchema as {
+    properties: { mode: unknown; prefix: unknown };
+  };
+  expect(badChoices(safeNullable)).toBe(0);
+  expect(safeNullable.properties.mode).toMatchObject({
     type: ["string", "null"],
-    enum: expect.not.arrayContaining([null]),
+    enum: ["fast", "safe"],
+  });
+  expect(safeNullable.properties.prefix).toMatchObject({
+    type: "string",
+    enum: ["sha256="],
   });
 
   // Only chats on a Gemini driver get the rewrite; a built-in instance may be missing from settings.

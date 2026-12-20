@@ -1,3 +1,4 @@
+import type { ModelPickerChoice } from "@t3tools/contracts";
 import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { environmentSession, readEnvironmentScope } from "../../state/session";
@@ -281,6 +282,7 @@ type NewTaskFlowContextValue = {
     options?: ReadonlyArray<ProviderOptionSelection>,
     /** The account was picked by name (Runs in, the Usage card), so this chat stays on it. */
     accountPinned?: boolean,
+    modelPick?: ModelPickerChoice,
   ) => void;
   /** True once this draft holds a model of its own rather than the default. */
   readonly hasDraftModelSelection: boolean;
@@ -318,6 +320,7 @@ type NewTaskFlowContextValue = {
   readonly setInteractionMode: (value: ProviderInteractionMode) => void;
   readonly setSelectedModelOptions: (
     value: ReadonlyArray<ProviderOptionSelection> | undefined,
+    modelPick?: ModelPickerChoice,
   ) => void;
   readonly setExpandedProvider: (value: string | null) => void;
 };
@@ -901,7 +904,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
     ? (selectedProjectDraft.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE)
     : DEFAULT_PROVIDER_INTERACTION_MODE;
   const applyDraftModelSelection = useCallback(
-    (selection: ModelSelection, pinAccount = false) => {
+    (selection: ModelSelection, pinAccount = false, modelPick?: ModelPickerChoice) => {
       if (!selectedProjectDraftKey) return;
       if (selectedModelKey !== `${selection.instanceId}:${selection.model}`) {
         setDraftModelSwitch(null);
@@ -912,6 +915,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       updateComposerDraftSettings(selectedProjectDraftKey, {
         modelSelection: selection,
         modelAccountPinned: pinAccount,
+        ...(modelPick && { modelPick }),
         ...(provider?.showInteractionModeToggle === false
           ? { interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE }
           : {}),
@@ -922,7 +926,12 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   const setSelectedModelKey = useCallback(
     // Options ride along in the same write: a follow-up setSelectedModelOptions
     // call would rebuild the selection from the stale pre-switch model.
-    (key: string | null, options?: ReadonlyArray<ProviderOptionSelection>, pinAccount = false) => {
+    (
+      key: string | null,
+      options?: ReadonlyArray<ProviderOptionSelection>,
+      pinAccount = false,
+      modelPick?: ModelPickerChoice,
+    ) => {
       if (!key || !selectedProjectDraftKey) {
         return;
       }
@@ -930,8 +939,12 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       if (!option) {
         return;
       }
-      const selection = withRememberedModelOptions(option.selection, options);
-      applyDraftModelSelection(selection, pinAccount);
+      const selection = withRememberedModelOptions(
+        option.selection,
+        options,
+        option.capabilities?.optionDescriptors,
+      );
+      applyDraftModelSelection(selection, pinAccount, modelPick);
       updateAutoModelDraft(selectedProjectDraftKey, autoModelAfterManualPick);
       setStickyComposerModelSelection(selection);
     },
@@ -939,7 +952,10 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   );
   const hasDraftModelSelection = selectedProjectDraft.modelSelection != null;
   const setSelectedModelOptions = useCallback(
-    (options: ReadonlyArray<ProviderOptionSelection> | undefined) => {
+    (
+      options: ReadonlyArray<ProviderOptionSelection> | undefined,
+      modelPick?: ModelPickerChoice,
+    ) => {
       if (!selectedModel || !selectedProjectDraftKey) {
         return;
       }
@@ -952,6 +968,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
           };
       updateComposerDraftSettings(selectedProjectDraftKey, {
         modelSelection: nextSelection,
+        ...(modelPick && { modelPick }),
       });
       updateAutoModelDraft(selectedProjectDraftKey, autoModelAfterManualPick);
       setStickyComposerModelSelection(nextSelection);
@@ -1511,6 +1528,9 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
         }),
         creation: {
           projectId: selectedProject.id,
+          ...(draft.modelPick?.model === draftModelSelection.model && {
+            modelPick: draft.modelPick,
+          }),
           ...(projectTitle !== undefined ? { projectTitle } : {}),
           ...(projectCwd !== undefined ? { projectCwd } : {}),
           workspaceMode: mode,

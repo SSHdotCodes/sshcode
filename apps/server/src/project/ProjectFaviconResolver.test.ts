@@ -6,6 +6,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
@@ -551,6 +553,57 @@ it.layer(layerTest)("ProjectFaviconResolverLive", (it) => {
         expect(resolved).not.toBeNull();
         expect(resolved).toBe((yield* Path.Path).join(cwd, "public", "brand", "logo.svg"));
       }),
+    );
+
+    it.effect(
+      "skips repeat favicon lookups for a deleted chat root and recovers when recreated",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const baseFs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const parentDir = yield* makeTempDir;
+            const chatRoot = path.join(parentDir, "deleted-chat-root");
+            const watchEvents = yield* PubSub.unbounded<FileSystem.WatchEvent>();
+            let rootStatCalls = 0;
+
+            const watchedFs = FileSystem.FileSystem.of({
+              ...baseFs,
+              stat: (filePath) =>
+                Effect.suspend(() => {
+                  if (path.resolve(filePath) === chatRoot) {
+                    rootStatCalls += 1;
+                  }
+                  return baseFs.stat(filePath);
+                }),
+              watch: () => Stream.fromPubSub(watchEvents),
+            });
+
+            const workspacePaths = yield* WorkspacePaths.make.pipe(
+              Effect.provideService(FileSystem.FileSystem, watchedFs),
+            );
+            const resolver = yield* ProjectFaviconResolver.make.pipe(
+              Effect.provide(T3ProjectFileLoader.layer),
+              Effect.provideService(WorkspacePaths.WorkspacePaths, workspacePaths),
+              Effect.provideService(FileSystem.FileSystem, watchedFs),
+            );
+
+            for (let attempt = 0; attempt < 11; attempt += 1) {
+              const error = yield* resolver.resolvePath(chatRoot).pipe(Effect.flip);
+              expect(ProjectFaviconResolver.isMissingWorkspaceRoot(error)).toBe(true);
+            }
+            expect(rootStatCalls).toBeLessThanOrEqual(2);
+
+            yield* writeTextFile(chatRoot, "favicon.svg", "<svg>recovered</svg>");
+            yield* PubSub.publish(watchEvents, {
+              _tag: "Create",
+              path: path.basename(chatRoot),
+            } satisfies FileSystem.WatchEvent);
+            yield* Effect.yieldNow;
+
+            expect(yield* resolver.resolvePath(chatRoot)).toBe(path.join(chatRoot, "favicon.svg"));
+          }),
+        ),
     );
   });
 });

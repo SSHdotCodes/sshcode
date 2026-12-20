@@ -299,10 +299,31 @@ export function createEnvironmentFileCache(
       if (job.subscribers.size === 0 && jobs.get(key) === job) job.controller.abort();
     }
   }
-  return { load };
+  async function clear(): Promise<void> {
+    for (const job of jobs.values()) {
+      job.controller.abort();
+    }
+    jobs.clear();
+    accessed.clear();
+    try {
+      const { Directory, Paths } = await import("expo-file-system");
+      const root = new Directory(Paths.cache, "e2e-files");
+      if (root.exists) {
+        root.delete();
+      }
+    } catch {
+      // Cache removal is best-effort; callers never fail sign-out on missing sandbox paths.
+    }
+  }
+  return { load, clear };
 }
 
 const cache = createEnvironmentFileCache(environmentFetch);
+
+/** Clears decrypted E2E file cache copies from device storage (e.g. on cloud sign-out). */
+export function clearEncryptedFileCache(): Promise<void> {
+  return cache.clear();
+}
 
 /** Resolves encrypted URLs to local files. Other URLs retain their existing transport. */
 export function loadEnvironmentFile(uri: string, identity?: string, options?: DownloadOptions) {

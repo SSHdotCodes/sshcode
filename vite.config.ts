@@ -429,6 +429,8 @@ export default defineConfig({
           "apps/mobile/src/features/threads/AgentCard.tsx",
           // The look sheet's live previews paint auras with gradients built from JS colors.
           "apps/mobile/src/features/sessionAura/ChatLookSheet.tsx",
+          // Native radial gradient needs the actual RGB value of the chat canvas.
+          "apps/mobile/src/features/sessionAura/ConversationAura.tsx",
         ],
         rules: {
           "t3code/no-mobile-uniwind-theme-escape-hatches": ["error", { allowUniwindTheme: true }],

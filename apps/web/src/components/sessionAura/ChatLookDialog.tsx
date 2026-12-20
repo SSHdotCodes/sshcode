@@ -1,3 +1,4 @@
+import { TITLE_COLORS } from "@t3tools/shared/titleLook";
 import {
   SESSION_AURA_EFFECTS,
   SESSION_AURA_EFFECT_NAMES,
@@ -42,26 +43,14 @@ export interface ChatLookValue {
 
 /** What the chat looks like now, for the dialog to start from and preview against. */
 export interface ChatLookCurrent extends ChatLookValue {
+  readonly suggested?: { readonly color: string; readonly effect: SessionAuraEffect } | null;
   /** The picture "auto" resolves to (a found logo or an uploaded picture), if any. */
   readonly autoPictureUrl: string | null;
   /** The shown picture's most vivid color, if it has one. */
   readonly autoPictureColor: string | null;
 }
 
-/** Colors that glow well on both themes. */
-const PRESET_COLORS = [
-  "#35e07a",
-  "#2fe0d0",
-  "#3fb6ff",
-  "#6d7bff",
-  "#a970ff",
-  "#ff5fd2",
-  "#ff4d5e",
-  "#ff7a3d",
-  "#ffc53d",
-  "#b8f35a",
-  "#e4e6f0",
-];
+const PRESET_COLORS: readonly string[] = Object.values(TITLE_COLORS).map((pick) => pick.hex);
 
 function Tile({
   selected,
@@ -143,12 +132,16 @@ export function ChatLookDialog({
   const showsPicture = picture.kind !== "none";
   const painting = { hue: base.hue, face: base.face, badge: null, tone: "quiet" as const };
   const autoColor =
+    current.suggested?.color ??
     ((picture.kind === "auto" || picture.kind === "custom") && current.autoPictureColor
       ? glowColor(current.autoPictureColor)
-      : null) ?? hueAuraColor(base.hue);
+      : null) ??
+    hueAuraColor(base.hue);
   const shownColor = color === "auto" ? autoColor : color;
-  const autoEffect = resolveSessionAuraEffect("auto", base.topic, seed)!;
-  const shownEffect = resolveSessionAuraEffect(effect, base.topic, seed);
+  const autoEffect =
+    current.suggested?.effect ?? resolveSessionAuraEffect("auto", base.topic, seed)!;
+  const shownEffect =
+    effect === "auto" ? autoEffect : resolveSessionAuraEffect(effect, base.topic, seed);
   const dirty =
     effect !== current.effect ||
     color !== current.color ||

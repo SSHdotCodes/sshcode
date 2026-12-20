@@ -11,9 +11,16 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const harness = vi.hoisted(() => ({
   calls: [] as Array<{ input: { messageId: string } }>,
   resolve: null as ((result: unknown) => void) | null,
+  subscribeCalls: 0,
 }));
 vi.mock("~/state/server", () => ({
-  serverEnvironment: { sideChatState: () => stateAtom, openSideChat: "open" },
+  serverEnvironment: {
+    sideChatState: () => {
+      harness.subscribeCalls += 1;
+      return stateAtom;
+    },
+    openSideChat: "open",
+  },
 }));
 vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand: () => (target: { input: { messageId: string } }) =>
@@ -48,19 +55,19 @@ const complete: SideChatState = {
     },
   ],
 };
-function Probe() {
-  const result = useSideChat(threadRef);
+function Probe({ enabled = true }: { readonly enabled?: boolean }) {
+  const result = useSideChat(threadRef, enabled);
   useEffect(() => {
     current = result;
   }, [result]);
   return null;
 }
-function mount() {
+function mount(enabled = true) {
   root = createRoot(document.createElement("div"));
   act(() =>
     root!.render(
       <RegistryContext.Provider value={registry}>
-        <Probe />
+        <Probe enabled={enabled} />
       </RegistryContext.Provider>,
     ),
   );
@@ -69,6 +76,7 @@ beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   harness.calls = [];
   harness.resolve = null;
+  harness.subscribeCalls = 0;
   registry = AtomRegistry.make();
   stateAtom = Atom.make<AsyncResult.AsyncResult<SideChatState | null>>(AsyncResult.success(null));
 });
@@ -191,4 +199,11 @@ it("releases an interrupted opening without an echo and retries the same questio
   expect(harness.calls[1]?.input.messageId).toBe(harness.calls[0]?.input.messageId);
   await act(async () => harness.resolve!(AsyncResult.success(complete)));
   expect(current.busy).toBe(false);
+});
+
+it("does not subscribe to sideChat.subscribe when disabled", () => {
+  registry.set(stateAtom, AsyncResult.success(complete));
+  mount(false);
+  expect(harness.subscribeCalls).toBe(0);
+  expect(current.session).toBeNull();
 });

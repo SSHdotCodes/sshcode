@@ -1,0 +1,135 @@
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+import { EMPTY_TOTALS, type UsageRecord } from "@t3tools/provider-core/server/usage";
+import {
+  aggregateContributors,
+  contributorSamples,
+  type ContributorTurn,
+} from "./usageContributors.ts";
+
+const at = (time: string) => Date.parse(`2026-08-01T${time}:00.000Z`);
+const iso = (time: string) => DateTime.formatIso(DateTime.makeUnsafe(at(time)));
+const now = at("12:00");
+const from = at("00:00");
+const providers = new Map([["codex", "codex" as const]]);
+
+const turn = (
+  threadId: string,
+  start: string,
+  end: string | null,
+  counts: Partial<Pick<ContributorTurn, "tokens" | "cached" | "output" | "complete">> = {},
+): ContributorTurn => ({
+  threadId,
+  title: threadId,
+  subagent: threadId.startsWith("sub") ? 1 : 0,
+  driver: "codex",
+  sessionId: threadId,
+  start: iso(start),
+  end: end && iso(end),
+  complete: end ? 1 : 0,
+  tokens: 0,
+  cached: 0,
+  output: 0,
+  ...counts,
+});
+
+const reply = (sessionId: string, time: string, input: number, cached: number, output: number) =>
+  ({
+    provider: "codex",
+    sessionId,
+    timestampMs: at(time),
+    model: "gpt-test",
+    totals: {
+      ...EMPTY_TOTALS,
+      uncachedInputTokens: input,
+      cachedInputTokens: cached,
+      outputTokens: output,
+    },
+    reportedCostUsd: null,
+    speed: "standard",
+    dedupeKey: `${sessionId}:${time}`,
+  }) satisfies UsageRecord;
+
+const read = (turns: readonly ContributorTurn[], records: readonly UsageRecord[][]) => {
+  const activity = contributorSamples(turns, from, now, providers);
+  const seen = new Set<string>();
+  for (const file of records)
+    activity.collect("codex", file, (record) => {
+      if (seen.has(record.dedupeKey!)) return false;
+      seen.add(record.dedupeKey!);
+      return true;
+    });
+  return {
+    activity,
+    result: aggregateContributors(
+      turns,
+      activity,
+      DateTime.formatIso(DateTime.makeUnsafe(from)),
+      iso("12:00"),
+    ),
+  };
+};
+
+describe("plan contributors", () => {
+  it("splits the last hour's saved replies between running chats beside finished work", () => {
+    const running = turn("main", "10:00", null);
+    const finished = turn("sub-worker", "11:00", "11:20", {
+      tokens: 1000,
+      cached: 800,
+      output: 50,
+    });
+    const helper = turn("overview-1", "11:30", null);
+    const file = [
+      reply("main", "10:30", 500, 0, 10),
+      reply("main", "11:30", 100, 900, 20),
+      reply("sub-worker", "11:10", 100, 800, 50),
+      reply("overview-1", "11:40", 10, 0, 0),
+    ];
+    // The moved copy of a transcript counts once.
+    const { activity, result } = read([running, finished, helper], [file, file]);
+    expect(activity.oldestUseful).toBe(at("09:59"));
+    expect(result).toMatchObject({
+      totalTokens: 510 + 1020 + 1000 + 10,
+      cachedTokens: 900 + 800,
+      outputTokens: 10 + 20 + 50,
+    });
+    expect(result.chats.map((c) => [c.threadId, c.tokens, c.cachedTokens, c.outputTokens])).toEqual(
+      [
+        ["main", 1530, 900, 30],
+        ["sub-worker", 1000, 800, 50],
+      ],
+    );
+    // Finished turns and helpers stay in the hour's total; only running chats are listed.
+    expect(result.recent).toEqual({
+      since: iso("11:00"),
+      lastSampleAt: iso("11:40"),
+      tokens: 1020 + 950 + 10,
+      cachedTokens: 1700,
+      outputTokens: 70,
+      chats: [{ threadId: "main", tokens: 1020, cachedTokens: 900, outputTokens: 20 }],
+    });
+  });
+
+  it("keeps the heaviest plan weight even when token order would drop it", () => {
+    const cacheHeavy = Array.from({ length: 9 }, (_, index) =>
+      turn(`cache-${index}`, "01:00", "02:00", { tokens: 10_000, cached: 9_900, output: 10 }),
+    );
+    const outputHeavy = turn("writer", "01:00", "02:00", {
+      tokens: 2_000,
+      cached: 0,
+      output: 1_000,
+    });
+    const { activity, result } = read([...cacheHeavy, outputHeavy], []);
+    // Nothing ran in the last hour and every count is final: no transcript lookup.
+    expect(activity.oldestUseful).toBeUndefined();
+    expect(result.chats).toHaveLength(9);
+    expect(result.chats.at(-1)?.threadId).toBe("writer");
+    expect(result.recent).toEqual({
+      since: iso("11:00"),
+      tokens: 0,
+      cachedTokens: 0,
+      outputTokens: 0,
+      chats: [],
+    });
+  });
+});

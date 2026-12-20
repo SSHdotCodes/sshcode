@@ -237,6 +237,46 @@ describe("AgentCard (Mac React)", () => {
     expect(holdBtn.disabled).toBe(true);
   });
 
+  it("unlocks a card whose reply failed to send, and keeps it locked once one sends", async () => {
+    const onReply = vi
+      .fn(async (_reply: { text: string; context?: unknown }) => undefined)
+      .mockRejectedValueOnce(new Error("offline"));
+    const card = makeCard({
+      title: "Ready to merge?",
+      actions: [{ label: "Merge now", reply: "Merge the branch now.", style: "primary" }],
+    });
+    act(() => {
+      root.render(
+        <AgentCard
+          itemId="item-action-2"
+          card={card}
+          lockedState={{ locked: false }}
+          environmentId={envId}
+          threadId={threadId}
+          workspaceRoot="/workspace"
+          resolvedTheme="light"
+          onImageExpand={vi.fn()}
+          onReply={onReply}
+        />,
+      );
+    });
+    const mergeBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Merge now"),
+    )!;
+
+    await act(async () => {
+      mergeBtn.click();
+    });
+    expect(onReply).toHaveBeenCalledTimes(1);
+    expect(mergeBtn.disabled).toBe(false);
+
+    await act(async () => {
+      mergeBtn.click();
+    });
+    expect(onReply).toHaveBeenCalledTimes(2);
+    expect(mergeBtn.disabled).toBe(true);
+  });
+
   it("tunes inputs and submits compact '<label>: <value>; ...' reply", async () => {
     const onReply = vi.fn(async (_reply: { text: string; context?: unknown }) => undefined);
     const card = makeCard({

@@ -185,6 +185,40 @@ it("offers an unaffected model while another model on the account is limited", (
 });
 
 describe("resolvePhoneContinueDispatch", () => {
+  it("leaves an omitted Codex effort live when continuing after a limit", () => {
+    const instanceId = ProviderInstanceId.make("codex_work");
+    const selection = { instanceId, model: "gpt-6.3-astra" };
+    const config = {
+      providers: [
+        {
+          instanceId,
+          driver: "codex",
+          models: [
+            {
+              slug: selection.model,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "reasoningEffort",
+                    type: "select",
+                    currentValue: "xhigh",
+                    options: [{ id: "xhigh", label: "Extra High" }],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+    const dispatch = resolvePhoneContinueDispatch({
+      config,
+      selection,
+      interactionMode: "default",
+    });
+    expect(dispatch.modelSelection).toEqual(selection);
+  });
+
   it("freezes target default options and resets plan mode when target has no plan toggle", () => {
     const instanceId = ProviderInstanceId.make("antigravity");
     const config = {

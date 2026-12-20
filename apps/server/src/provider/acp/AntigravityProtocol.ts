@@ -12,10 +12,12 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as AcpWireSchema from "effect-acp/schema-v1";
 
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { acpToolCallDiffPatch } from "@t3tools/provider-acp/server/adapter";
+import { acpPromptFailure, acpRequestErrorMessage } from "@t3tools/provider-acp/server/failure";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 
 const TOOL_TEXT_LIMIT = 8_000;
@@ -1080,6 +1082,52 @@ function nativeApiFailure(text: string, reachedModel: boolean) {
   return failure;
 }
 
+/**
+ * agy (1.5.31) ends a turn whose history holds more inline media than one request can carry
+ * with a reply that is only this warning, on an ordinary `end_turn`:
+ * "⚠ agent executor error: generating and executing: resolving message[205] media:
+ * mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824".
+ * Its own summarization fails the same way ("pre-invocation hook: context summarization: …"),
+ * and every later request resends that message, so the native session cannot go on.
+ */
+export const ANTIGRAVITY_MEDIA_LIMIT_CODE = "ANTIGRAVITY_MEDIA_LIMIT";
+const MEDIA_LIMIT_DETAIL =
+  "mediaresolve: request inline media budget exceeded: request media exceeds limit (\\d+)";
+const MEDIA_LIMIT_ERROR = new RegExp(MEDIA_LIMIT_DETAIL, "u");
+// The whole reply, so an answer that quotes the warning is left alone.
+const MEDIA_LIMIT_REPLY = new RegExp(
+  `^⚠\\uFE0F?[^\\S\\r\\n]*agent executor error: (?:[^:\\r\\n]{1,120}: ){0,8}${MEDIA_LIMIT_DETAIL}(?:\\s*\\r?\\nError ID: [\\w-]{1,128})?$`,
+  "u",
+);
+
+/** The byte limit when `reply` is agy's media-limit warning and nothing else. */
+export function antigravityMediaLimitReply(reply: string | null | undefined): string | undefined {
+  const text = reply?.trim();
+  if (!text || text.length > 2_048) return undefined;
+  return MEDIA_LIMIT_REPLY.exec(text)?.[1];
+}
+
+function mediaLimitFailure(limit: string) {
+  return makeProviderFailure({
+    class: "provider_error",
+    code: ANTIGRAVITY_MEDIA_LIMIT_CODE,
+    message: `Antigravity's conversation holds more image data than one request can carry (request media exceeds limit ${limit} bytes). The next message starts a fresh Antigravity session with this chat's history.`,
+    // The same native session fails the same way; only a fresh one can continue.
+    retryable: false,
+  });
+}
+
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
+
+/** Maps JSON-RPC prompt errors carrying agy's inline media limit so the session retires. */
+export function antigravityPromptFailure(cause: unknown): OrchestrationV2ProviderFailure {
+  if (isAcpRequestError(cause)) {
+    const limit = MEDIA_LIMIT_ERROR.exec(acpRequestErrorMessage(cause).slice(0, 64_000))?.[1];
+    if (limit !== undefined) return mediaLimitFailure(limit);
+  }
+  return acpPromptFailure(cause);
+}
+
 // Go's HTTP client and Antigravity's stream reader write transport drops without an HTTP status.
 // Protobuf length bytes and field tags can look like letters or digits on either side.
 const STREAM_IDLE_TIMEOUT = /request failed: stream idle timeout(?![A-Za-z_])/u;
@@ -1109,6 +1157,8 @@ export function antigravityPromptStopFailure(input: {
     const error = input.error;
     const reported = googleFailure(error, input.now);
     if (reported !== undefined) return reported;
+    const mediaLimit = MEDIA_LIMIT_ERROR.exec(error.message.slice(0, 64_000))?.[1];
+    if (mediaLimit !== undefined) return mediaLimitFailure(mediaLimit);
     const wrappedNotice = /RESOURCE_EXHAUSTED \(code 429\):[^\S\r\n]*([^\p{Cc}]+)/u.exec(
       error.message.slice(0, 64_000),
     )?.[1];
@@ -1157,6 +1207,8 @@ export function antigravityPromptStopFailure(input: {
   if (input.stopReason !== "refusal" && input.stopReason !== "end_turn") return undefined;
   const message = input.replyText?.trim();
   if (!message) return undefined;
+  const mediaLimit = antigravityMediaLimitReply(message);
+  if (mediaLimit !== undefined) return mediaLimitFailure(mediaLimit);
   let resetAt: string | undefined;
   const runtime = RUNTIME_QUOTA_NOTICE.exec(message);
   if (runtime !== null) {

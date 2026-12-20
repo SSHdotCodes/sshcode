@@ -62,7 +62,7 @@ import { NATIVE_LIQUID_GLASS_SUPPORTED } from "./native/native-glass";
 import { deriveLayout } from "./lib/layout";
 import { keepOpenRoutePresentation } from "./lib/sheet-presentation";
 import { useNativeLayoutMetrics } from "./native/native-layout-metrics";
-import { nativeHeaderScrollEdgeEffects } from "./native/StackHeader";
+import { nativeHeaderScrollEdgeEffects, SELF_INSET_SCREEN_OPTIONS } from "./native/StackHeader";
 import { FORM_SHEET_PRESENTATION_OPTIONS } from "./native/sheet-surface";
 import { useThreadOutboxDrain } from "./state/use-thread-outbox-drain";
 import { usePendingSendDrain } from "./state/use-pending-send-drain";
@@ -669,10 +669,9 @@ const LEGAL_DOCUMENT_HEADER_OPTIONS: AppScreenOptions = {
   presentation: "fullScreenModal",
 };
 
-// A navigator container leaves horizontal safe-area handling to its leaf screens.
-const NESTED_NAVIGATOR_OPTIONS = { nativeContentInsetHorizontally: false, headerShown: false };
-// The home chat list pads itself, so the home sky can run under a side strip (iPhone Duo).
-const HOME_COLUMN_OPTIONS = { nativeContentInsetHorizontally: false };
+// A navigator container leaves horizontal safe-area handling to its leaf screens. Inset
+// the container too and its native header ends short of a side strip (iPhone Duo).
+const NESTED_NAVIGATOR_OPTIONS = { ...SELF_INSET_SCREEN_OPTIONS, headerShown: false };
 
 const SettingsContentStack = createV5SheetStackNavigator({
   initialRouteName: "Settings",
@@ -869,7 +868,7 @@ const SettingsContentStack = createV5SheetStackNavigator({
     SettingsScheduledTaskModel: createNativeStackScreen({
       screen: ScheduledTaskModelPickerRouteScreen,
       options: {
-        headerShown: false,
+        ...NESTED_NAVIGATOR_OPTIONS,
         ...(Platform.OS === "android"
           ? { presentation: "card" as const }
           : {
@@ -996,6 +995,7 @@ const NewTaskSheetStack = createNativeStackNavigator({
       screen: NewTaskDraftRouteScreen,
       linking: "draft",
       options: ({ route }) => ({
+        ...SELF_INSET_SCREEN_OPTIONS,
         headerBackVisible: false,
         title: "",
         // Stands in for the project list on open; a push there would read as
@@ -1035,8 +1035,8 @@ const NewTaskSheetStack = createNativeStackNavigator({
       screen: NewTaskThreadSettingsRouteScreen,
       linking: "draft/settings",
       options: {
+        ...NESTED_NAVIGATOR_OPTIONS,
         gestureEnabled: true,
-        headerShown: false,
         ...(Platform.OS === "android"
           ? { presentation: "card" as const }
           : {
@@ -1238,7 +1238,8 @@ const RootStackConfig = createWorkspaceStackNavigator({
         ...GLASS_HEADER_OPTIONS,
         contentStyle: { backgroundColor: "transparent" },
         headerBackVisible: false,
-        ...HOME_COLUMN_OPTIONS,
+        // The home chat list pads itself, so the home sky runs under a side strip.
+        ...SELF_INSET_SCREEN_OPTIONS,
         ...getCompactBrandHeaderOptions(),
       },
     }),
@@ -1402,8 +1403,8 @@ const RootStackConfig = createWorkspaceStackNavigator({
     ThreadSettingsSheet: createNativeStackScreen({
       screen: ExistingThreadSettingsRouteScreen,
       options: {
+        ...NESTED_NAVIGATOR_OPTIONS,
         gestureEnabled: true,
-        headerShown: false,
         ...(Platform.OS === "android"
           ? { presentation: "card" as const }
           : {

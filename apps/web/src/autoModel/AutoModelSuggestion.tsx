@@ -1,11 +1,12 @@
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { useAutoModelPill } from "./useAutoModelPill";
 import { useAutoModelEvaluation } from "./useAutoModelEvaluation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { CheckIcon, SparklesIcon, XIcon } from "lucide-react";
 import {
   ProviderInstanceId,
+  type AutoModelAdvice,
   type EnvironmentId,
   type ModelSelection,
   type UsageProviderKind,
@@ -58,6 +59,7 @@ export function AutoModelSuggestion(props: {
       readThreadShells()
         .filter((chat) => chat.environmentId === environmentId)
         .map((chat) => ({
+          title: chat.title,
           createdBy: chat.source.createdBy,
           createdAt: Date.parse(chat.createdAt),
           modelSelection: chat.modelSelection,
@@ -88,13 +90,28 @@ export function AutoModelSuggestion(props: {
   const canAskDecisionModel = useAtomValue(
     serverEnvironment.decideAutoModelTask.permissionAtom(environmentId),
   );
+  const localOnly = useRef<{
+    environmentId: EnvironmentId;
+    until: number;
+    answer: AutoModelAdvice;
+  } | null>(null);
   const decide = useCallback(
     async (input: { text: string; attachmentCount: number }) => {
+      if (
+        localOnly.current?.environmentId === environmentId &&
+        localOnly.current.until > Date.now()
+      )
+        return localOnly.current.answer;
       if (Date.now() < (decisionRestsUntil.get(environmentId) ?? 0)) return null;
-      const result = await askDecisionModel({ environmentId, input });
+      const result = await askDecisionModel({
+        environmentId,
+        input: { ...input, personalize: true },
+      });
       const answer = result._tag === "Success" ? result.value : null;
+      if (answer?.quick === null)
+        localOnly.current = { environmentId, until: Date.now() + DECISION_RETRY_MS, answer };
       if (answer === null) decisionRestsUntil.set(environmentId, Date.now() + DECISION_RETRY_MS);
-      return answer?.quick ?? null;
+      return answer;
     },
     [askDecisionModel, environmentId],
   );
@@ -179,7 +196,7 @@ export function AutoModelSuggestion(props: {
             initialFocus={false}
             finalFocus={false}
             data-auto-model-pill
-            className="relative flex h-6 max-w-max items-center whitespace-nowrap rounded-full border border-border/70 bg-popover text-xs text-popover-foreground shadow-sm data-withdrawn:text-muted-foreground [-webkit-app-region:no-drag]"
+            className="relative flex h-6 max-w-[min(90vw,26rem)] items-center whitespace-nowrap rounded-full border border-border/70 bg-popover text-xs text-popover-foreground shadow-sm data-withdrawn:text-muted-foreground [-webkit-app-region:no-drag]"
             data-exiting={exiting || undefined}
             data-withdrawn={withdrawn || undefined}
           >
@@ -207,11 +224,15 @@ export function AutoModelSuggestion(props: {
               ) : (
                 <SparklesIcon data-auto-model-spark className="size-3" aria-hidden />
               )}
-              {acknowledged
-                ? "Selected"
-                : withdrawn
-                  ? `Staying on ${currentLabel}`
-                  : `${recommendation.tier === "fast" ? "Simple task" : "Needs more power"} · use ${recommendation.label}`}
+              <span className="truncate">
+                {acknowledged
+                  ? "Selected"
+                  : withdrawn
+                    ? `Staying on ${currentLabel}`
+                    : recommendation.reason
+                      ? `Use ${recommendation.label} · ${recommendation.reason}`
+                      : `${recommendation.tier === "fast" ? "Simple task" : "Needs more power"} · use ${recommendation.label}`}
+              </span>
             </button>
             {!acknowledged && !withdrawn && !exiting ? (
               <button

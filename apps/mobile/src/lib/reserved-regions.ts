@@ -21,6 +21,27 @@ export interface NativeLayoutMetrics {
   readonly reservedRegions: ReadonlyArray<ReservedRegion>;
 }
 
+/** A compact Duo has one column. UIKit reports the strip to the incoming
+ * screen a layout pass before SafeAreaView applies it. Use the window's
+ * existing reservation from the start. Split layouts own their own edges. */
+export function compactColumnPadding(window: NativeLayoutMetrics | null) {
+  if (
+    !window ||
+    window.horizontalSizeClass !== "compact" ||
+    window.verticalBarEdge === "none" ||
+    window.safeArea[window.verticalBarEdge] <= 0
+  )
+    return undefined;
+  return { paddingLeft: window.safeArea.left, paddingRight: window.safeArea.right };
+}
+
+/** Inside a horizontally inset column, only new hinge/occlusion bounds
+ * can consume more horizontal space. Never subtract the side strip twice. */
+export function insetColumnMetrics(metrics: NativeLayoutMetrics | null) {
+  if (!metrics || (metrics.safeArea.left === 0 && metrics.safeArea.right === 0)) return metrics;
+  return { ...metrics, safeArea: { ...metrics.safeArea, left: 0, right: 0 } };
+}
+
 /**
  * Keep bottom controls in one usable region. A book-like fold selects the
  * larger side; a horizontal fold leaves the controls on the lower display.

@@ -3,7 +3,8 @@ import type { CSSProperties } from "react";
 /** Shadow-root overrides that make a Pierre file tree read as part of the app chrome. */
 export const PIERRE_TREE_UNSAFE_CSS = `
   :host {
-    --trees-bg-override: transparent;
+    /* Pierre's middle-truncation ellipsis masks clipped text with --trees-bg; keep it opaque. */
+    --trees-bg-override: var(--background);
     --trees-selected-bg-override: color-mix(in srgb, currentColor 12%, transparent);
     --trees-hover-bg-override: color-mix(in srgb, currentColor 7%, transparent);
     --trees-border-color-override: color-mix(in srgb, currentColor 14%, transparent);

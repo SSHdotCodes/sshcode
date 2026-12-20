@@ -65,20 +65,17 @@ import {
 } from "./model.ts";
 
 const MAX_TOOL_POST_LENGTH = 480;
+const MAX_TOOL_POST_FILES = 10;
+const clipPostText = (text: string) => {
+  if (text.length <= MAX_TOOL_POST_LENGTH) return { text, clipped: false };
+  let cut = text.slice(0, MAX_TOOL_POST_LENGTH - 1);
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return { text: `${cut}…`, clipped: true };
+};
 const ToolPost = Schema.Struct({
   kind: Schema.Literals(["claim", "finding", "question", "done", "release", "decision"]),
-  text: TrimmedNonEmptyString.check(
-    Schema.makeFilter(
-      (text: string) =>
-        text.length <= MAX_TOOL_POST_LENGTH ||
-        `Post text is ${text.length} characters. Limit is ${MAX_TOOL_POST_LENGTH}.`,
-      {
-        toJsonSchema: () => [{ maxLength: MAX_TOOL_POST_LENGTH }, true],
-        arbitraryConstraint: { maxLength: MAX_TOOL_POST_LENGTH },
-      },
-    ),
-  ),
-  files: Schema.optionalKey(Schema.Array(Schema.String).check(Schema.isMaxLength(10))),
+  text: TrimmedNonEmptyString,
+  files: Schema.optionalKey(Schema.Array(Schema.String)),
   to: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(48))),
   commit: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[a-f\d]{7,64}$/i))),
 });
@@ -1296,11 +1293,16 @@ const make = Effect.gen(function* () {
     let conflicts: BoardConflict[] = [];
     const conflictRecipients = new Map<NodeId, BoardConflict>();
     let duplicate: string | undefined;
+    let clippedNotice: string | undefined;
     let claimCount = 0;
     let write: TeamBoardPost | undefined;
     let claimFiles: ReadonlyArray<string> | undefined;
     if (requested !== undefined || user !== undefined) {
-      const files = yield* normalizePaths(requested?.files ?? []);
+      const requestedFiles = requested?.files ?? [];
+      const clippedFiles = requestedFiles.length > MAX_TOOL_POST_FILES;
+      const files = yield* normalizePaths(
+        clippedFiles ? requestedFiles.slice(0, MAX_TOOL_POST_FILES) : requestedFiles,
+      );
       const kind = user === undefined ? requested!.kind : user.decision ? "decision" : "message";
       const parent =
         input.replyTo === undefined
@@ -1373,7 +1375,19 @@ const make = Effect.gen(function* () {
         kind === "claim"
           ? files.filter((file) => !blocked.some((denied) => denied.file === file))
           : files;
-      const text = user?.text ?? requested!.text;
+      const clippedText =
+        user !== undefined ? { text: user.text, clipped: false } : clipPostText(requested!.text);
+      const text = clippedText.text;
+      if (clippedText.clipped || clippedFiles) {
+        const parts = [
+          ...(clippedText.clipped ? [`clipped text to ${MAX_TOOL_POST_LENGTH} chars`] : []),
+          ...(clippedFiles
+            ? [`kept first ${MAX_TOOL_POST_FILES} of ${requestedFiles.length} files`]
+            : []),
+        ];
+        const joined = parts.join("; ");
+        clippedNotice = `${joined[0]!.toUpperCase()}${joined.slice(1)}.`;
+      }
       const to = requested?.to?.replace(/\p{Cc}/gu, "").trim();
       write = {
         id: postId,
@@ -1470,7 +1484,7 @@ const make = Effect.gen(function* () {
     const dropped =
       user === undefined && source === undefined ? mailbox.droppedFor(team.cohort) : undefined;
     const drops = dropSummary(dropped?.count ?? 0);
-    const notice = [drops, waiting, duplicate].filter(Boolean).join(" ");
+    const notice = [drops, waiting, clippedNotice, duplicate].filter(Boolean).join(" ");
     const {
       result: receipt,
       delivered,

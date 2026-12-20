@@ -2,7 +2,9 @@ import { SecretRequestError, ThreadId, TurnItemId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  apiKeySaveInput,
   apiKeyCustomExpiry,
+  API_KEY_EXPIRY_PRESETS,
   apiKeyExpiryFromDays,
   secretAnswerNoticeIds,
   secretRequestAnswerInput,
@@ -13,6 +15,15 @@ import {
   type SecretRequestItem,
 } from "./secretRequest.ts";
 
+it("validates private Settings input, keeping the value out of ordinary serialization", () => {
+  const data = apiKeySaveInput(" TEST_API_KEY ", "fixture-for-settings", null);
+  expect(data?.action).toBe("save");
+  expect(data?.name).toBe("TEST_API_KEY");
+  expect(JSON.stringify(data)).not.toContain("fixture-for-settings");
+  expect(apiKeySaveInput("key with spaces", "other", null)).toBeUndefined();
+  expect(apiKeySaveInput("EXAMPLE", "EXAMPLE", null)).toBeUndefined();
+  expect(apiKeySaveInput("EXAMPLE", "  ", null)).toBeUndefined();
+});
 const item = {
   id: TurnItemId.make("turn-item:secret-request:1"),
   threadId: ThreadId.make("thread-1"),
@@ -152,6 +163,12 @@ it("keeps scope and expiry in the private answer, accepts never, and validates c
     })?.answer,
   ).toEqual({ type: "save", secret: "obviously-fake", scope: "all", expiresAt: null });
   expect(apiKeyExpiryFromDays(30, 100)).toBe(100 + 30 * 86_400_000);
+  expect(API_KEY_EXPIRY_PRESETS.slice(-3)).toEqual([
+    { label: "90 days", days: 90 },
+    { label: "1 year", days: 365 },
+    { label: "Never", days: null },
+  ]);
+  expect(apiKeyExpiryFromDays(365, 100)).toBe(100 + 365 * 86_400_000);
   expect(apiKeyExpiryFromDays(null, 100)).toBeNull();
   expect(apiKeyCustomExpiry("2027-02-30")).toBeNull();
   expect(apiKeyCustomExpiry("not-a-date")).toBeNull();

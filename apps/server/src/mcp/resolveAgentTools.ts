@@ -48,11 +48,26 @@ export function agentTools(
   skills: ReadonlyArray<string>,
 ): McpProviderSessionTools {
   const disabledSkills = [...new Set(skills)].toSorted();
+  // A fresh one-use process grant must not force a warm agent to restart.
+  // The stable prefix already covers the approved target and key revision.
+  const stable = servers.map((s) =>
+    s.transport.type === "stdio" && s.transport.env.some((e) => e.name === "SSHCODE_MCP_LAUNCH")
+      ? {
+          ...s,
+          transport: {
+            ...s.transport,
+            env: s.transport.env.map((e) =>
+              e.name === "SSHCODE_MCP_LAUNCH" ? { ...e, value: e.value.split(":")[0] } : e,
+            ),
+          },
+        }
+      : s,
+  );
   const fingerprint =
     servers.length === 0 && disabledSkills.length === 0
       ? ""
       : NodeCrypto.createHash("sha256")
-          .update(JSON.stringify({ servers, disabledSkills }))
+          .update(JSON.stringify({ servers: stable, disabledSkills }))
           .digest("hex");
   return { servers, disabledSkills, fingerprint };
 }

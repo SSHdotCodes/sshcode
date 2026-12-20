@@ -17,6 +17,7 @@ import {
   type ChatAttachment,
   type MessageId,
   type ModelSelection,
+  type ModelPickerChoice,
   type NodeId,
   type OrchestrationV2Command,
   type OrchestrationV2CreationSource,
@@ -78,6 +79,7 @@ export interface DeleteProjectInput extends CommandMetadata {
 }
 
 export interface CreateThreadInput extends CommandMetadata {
+  readonly modelPick?: ModelPickerChoice;
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
   readonly title: string;
@@ -133,6 +135,7 @@ export interface VisitThreadInput extends ThreadCommandInput {
 export type MarkThreadUnreadInput = ThreadCommandInput;
 
 export interface UpdateThreadMetadataInput extends ThreadCommandInput {
+  readonly modelPick?: ModelPickerChoice;
   readonly accountTipDismissed?: true;
   readonly limitRecovery?: import("@t3tools/contracts").OrchestrationV2LimitRecoveryUpdate | null;
   readonly title?: string;
@@ -171,6 +174,7 @@ export interface SetThreadToolOverridesInput extends ThreadCommandInput {
 
 interface StartThreadBootstrap {
   readonly createThread?: {
+    readonly modelPick?: ModelPickerChoice;
     readonly projectId: ProjectId;
     readonly title: string;
     readonly modelSelection: ModelSelection;
@@ -436,6 +440,7 @@ export const createThread = Effect.fn("EnvironmentCommands.createThread")(functi
     threadId: input.threadId,
     projectId: input.projectId,
     title: input.title,
+    ...(input.modelPick && { modelPick: input.modelPick }),
     modelSelection: input.modelSelection,
     runtimeMode: input.runtimeMode,
     interactionMode: input.interactionMode,
@@ -661,6 +666,7 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
         commandId: result === null ? commandId : CommandId.make(`${commandId}:model-selection`),
         threadId: input.threadId,
         modelSelection: input.modelSelection,
+        ...(input.modelPick && { modelPick: input.modelPick }),
         ...(input.switchNow === undefined ? {} : { switchNow: input.switchNow }),
       });
       if (input.fallbackRuntimeMode !== undefined) {
@@ -767,6 +773,7 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
       title: input.titleSeed ?? thread.title,
       generateTitle: input.titleSeed !== undefined,
       modelSelection: input.modelSelection ?? thread.modelSelection,
+      ...(bootstrap?.modelPick && { modelPick: bootstrap.modelPick }),
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy,

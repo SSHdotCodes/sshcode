@@ -1,4 +1,5 @@
 import {
+  AuthAdministrativeScopes,
   AuthEnvironmentMaintainScope,
   AuthAccessWriteScope,
   AuthDiagnosticsReadScope,
@@ -7,6 +8,7 @@ import {
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   ProviderInstanceId,
   ThreadId,
   AuthOrchestrationOperateScope,
@@ -36,6 +38,13 @@ import {
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
+  it("requires permission to see both usage data and the chats contributing it", () => {
+    const method = WS_METHODS.serverGetUsageContributors;
+    const scopes = [AuthDiagnosticsReadScope, AuthOrchestrationReadScope];
+    expect(clientRpcRequiredScopes(method, {})).toEqual(scopes);
+    expect(RpcAuthorization.requiredScopesForRpcCall(method, {})).toEqual(scopes);
+  });
+
   it("requires settings write to create a chat with a server or skill enabled", () => {
     for (const group of ["skills", "mcpServers"]) {
       const scopes = (on: boolean) =>
@@ -178,9 +187,21 @@ describe("RPC authorization scopes", () => {
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
       expect(writes).toBe(0);
+      const indirectlyConnected = yield* RpcTest.makeClient(credentialGroup).pipe(
+        Effect.provide(
+          Layer.merge(handlers, RpcAuthorization.layer([AuthProvidersManageScope], false)),
+        ),
+      );
+      expect(
+        yield* indirectlyConnected[WS_METHODS.serverReplaceProviderCredential]({
+          credentialRef: "opaque-ref",
+          value: "throwaway",
+        }).pipe(Effect.flip),
+      ).toMatchObject({ message: "Use a direct owner connection for this action." });
+      expect(writes).toBe(0);
       const allowed = yield* RpcTest.makeClient(credentialGroup).pipe(
         Effect.provide(
-          Layer.mergeAll(handlers, RpcAuthorization.layer([AuthProvidersManageScope])),
+          Layer.mergeAll(handlers, RpcAuthorization.layer([AuthProvidersManageScope], true)),
         ),
       );
       yield* allowed[WS_METHODS.serverReplaceProviderCredential]({
@@ -459,6 +480,93 @@ it("requires operate permission for tool updates even alongside a read-only chec
     AuthOrchestrationOperateScope,
   );
   expect(requiredScopeForDeviceList({ updateTool: "hub" })).toBe(AuthOrchestrationOperateScope);
+});
+
+describe("private device RPCs", () => {
+  const sensitive = [
+    WS_METHODS.chatGptHandoffSubscribe,
+    WS_METHODS.previewClearProfile,
+    WS_METHODS.apiKeysManage,
+  ] as const;
+  const group = WsRpcGroup.omit(
+    ...[...WsRpcGroup.requests.keys()].filter(
+      (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof sensitive)[number]> =>
+        !(sensitive as ReadonlyArray<string>).includes(tag),
+    ),
+  );
+  it.effect(
+    "a routed administrative socket cannot subscribe to tokens, clear browser profiles or enumerate keys",
+    () =>
+      Effect.gen(function* () {
+        const calls: string[] = [];
+        const handlers = group.toLayer({
+          [WS_METHODS.chatGptHandoffSubscribe]: () =>
+            Stream.fromEffect(
+              Effect.sync(() => {
+                calls.push("sign-in");
+                return 1;
+              }),
+            ).pipe(Stream.drain),
+          [WS_METHODS.previewClearProfile]: () =>
+            Effect.sync(() => {
+              calls.push("profile");
+            }),
+          [WS_METHODS.apiKeysManage]: () =>
+            Effect.sync(() => {
+              calls.push("keys");
+              return [];
+            }),
+        });
+        const connect = (direct: boolean) =>
+          RpcTest.makeClient(group).pipe(
+            Effect.provide(
+              Layer.merge(handlers, RpcAuthorization.layer(AuthAdministrativeScopes, direct)),
+            ),
+          );
+        const remote = yield* connect(false);
+        const handoff = {
+          instanceId: ProviderInstanceId.make("test"),
+          environmentId: EnvironmentId.make("empty"),
+          attemptId: "fixture",
+          returnUrl: "https://example.invalid",
+          profile: null,
+        };
+        const streamError = yield* remote[WS_METHODS.chatGptHandoffSubscribe](handoff).pipe(
+          Stream.runDrain,
+          Effect.flip,
+        );
+        const profileError = yield* remote[WS_METHODS.previewClearProfile]({
+          profileId: "default",
+        }).pipe(Effect.flip);
+        const keyError = yield* remote[WS_METHODS.apiKeysManage]({ action: "list" }).pipe(
+          Effect.flip,
+        );
+        for (const error of [streamError, profileError, keyError])
+          expect(error._tag).toBe("EnvironmentAuthorizationError");
+        expect(calls).toEqual([]);
+        const direct = yield* connect(true);
+        yield* direct[WS_METHODS.chatGptHandoffSubscribe](handoff).pipe(Stream.runDrain);
+        yield* direct[WS_METHODS.previewClearProfile]({ profileId: "default" });
+        yield* direct[WS_METHODS.apiKeysManage]({ action: "list" });
+        expect(calls).toEqual(["sign-in", "profile", "keys"]);
+      }).pipe(Effect.scoped),
+  );
+
+  it("tells only the direct owner that the server hosts browser tabs", () => {
+    const descriptor = { label: "Mac", capabilities: { serverBrowser: true, chatTabs: true } };
+    expect(RpcAuthorization.descriptorForConnection(descriptor, true)).toEqual({
+      label: "Mac",
+      capabilities: { serverBrowser: true, chatTabs: true, directOwnerConnection: true },
+    });
+    // T3 Connect and encrypted links learn they can't release keys, so cards say where to.
+    expect(RpcAuthorization.descriptorForConnection(descriptor, false)).toEqual({
+      label: "Mac",
+      capabilities: { chatTabs: true, directOwnerConnection: false },
+    });
+    // The capability makes a client list and watch tabs, which a routed connection is refused.
+    for (const method of [WS_METHODS.previewList, WS_METHODS.subscribePreviewEvents])
+      expect(RpcAuthorization.directOwnerMethods.has(method)).toBe(true);
+  });
 });
 
 describe("RPC scope middleware", () => {
@@ -766,7 +874,7 @@ it.effect("denies manual cleanup before the handler without settings permission"
   }).pipe(Effect.scoped),
 );
 
-it.effect("API key metadata is readable but expiry and deletion require settings permission", () =>
+it.effect("API key metadata, expiry and deletion all require settings permission", () =>
   Effect.gen(function* () {
     const group = WsRpcGroup.omit(
       ...[...WsRpcGroup.requests.keys()].filter(
@@ -788,7 +896,9 @@ it.effect("API key metadata is readable but expiry and deletion require settings
         ),
       ),
     );
-    expect(yield* client[WS_METHODS.apiKeysManage]({ action: "list" })).toEqual([]);
+    expect(
+      yield* client[WS_METHODS.apiKeysManage]({ action: "list" }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
     expect(
       yield* client[WS_METHODS.apiKeysManage]({ action: "delete", id: "fake-key" }).pipe(
         Effect.flip,
@@ -801,7 +911,7 @@ it.effect("API key metadata is readable but expiry and deletion require settings
         expiresAt: null,
       }).pipe(Effect.flip),
     ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
-    expect(handled).toEqual(["list"]);
+    expect(handled).toEqual([]);
   }).pipe(Effect.scoped),
 );
 

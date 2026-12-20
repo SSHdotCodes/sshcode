@@ -54,4 +54,27 @@ it.layer(NodeServices.layer)("DesktopPreReadyFileSystem", (it) => {
         assert.isTrue(Exit.isFailure(exit));
       }),
   );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "applies explicit POSIX file and directory modes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pre-ready-mode-" });
+        const privateDir = path.join(root, "private-profile");
+        const privateFile = path.join(privateDir, "Local State");
+
+        yield* Effect.gen(function* () {
+          const syncFs = yield* FileSystem.FileSystem;
+          yield* syncFs.makeDirectory(privateDir, { recursive: true, mode: 0o700 });
+          yield* syncFs.writeFileString(privateFile, "state", { flag: "wx", mode: 0o600 });
+        }).pipe(Effect.provide(DesktopPreReadyFileSystem.layer));
+
+        const dirInfo = yield* fs.stat(privateDir);
+        const fileInfo = yield* fs.stat(privateFile);
+        assert.equal(dirInfo.mode & 0o777, 0o700);
+        assert.equal(fileInfo.mode & 0o777, 0o600);
+      }),
+  );
 });

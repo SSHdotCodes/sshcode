@@ -44,6 +44,7 @@ import * as MacPermissions from "../../permissions/MacPermissions.ts";
 import { safariPermissionCheck } from "../../preview/BrowserImport/SafariPermission.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
+import { isTrustedMainFrameSender } from "../trustedOrigin.ts";
 import {
   extractDistroFromUncPath,
   resolveWslPickFolderDefaultPath,
@@ -366,12 +367,7 @@ export const pasteAsText = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.window.pasteAsText")(function* (_input, event) {
     const electronWindow = yield* ElectronWindow.ElectronWindow;
     const window = yield* electronWindow.main;
-    if (
-      event === undefined ||
-      Option.isNone(window) ||
-      window.value.isDestroyed() ||
-      window.value.webContents.id !== event.sender.id
-    ) {
+    if (Option.isNone(window) || !isTrustedMainFrameSender({ event, window: window.value })) {
       return;
     }
     const focused = Electron.webContents.getFocusedWebContents();
@@ -463,12 +459,11 @@ export const readClipboardFiles = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.window.readClipboardFiles")(function* (_, event) {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const main = yield* (yield* ElectronWindow.ElectronWindow).main;
-    // Only the app's own window may read files off the clipboard.
+    // Only the app's own main frame at a trusted origin may read files off the clipboard.
     if (
       environment.platform !== "darwin" ||
-      event === undefined ||
       Option.isNone(main) ||
-      main.value.webContents.id !== event.sender.id
+      !isTrustedMainFrameSender({ event, window: main.value })
     ) {
       return [];
     }

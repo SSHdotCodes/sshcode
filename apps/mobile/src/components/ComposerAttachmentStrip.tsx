@@ -2,6 +2,7 @@ import { FilePreviewGallery, useFilePreviewGallery } from "./FilePreviewGallery"
 import { composerImageGallery } from "../lib/composerImageGallery";
 import { cn } from "../lib/cn";
 import { SymbolView } from "../components/AppSymbol";
+import { audioInputLabel } from "@t3tools/shared/audioInput";
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
@@ -28,6 +29,20 @@ import {
   retryComposerAttachmentUpload,
   useComposerAttachmentUploadState,
 } from "../state/composer-attachment-uploads";
+
+/** Audio already has an inline file chip. Confirm that the selected model can listen. */
+export function ComposerAudioInput(props: {
+  readonly attachments: readonly DraftComposerAttachment[];
+  readonly listens: boolean | undefined;
+}) {
+  const label = audioInputLabel(props.attachments, props.listens);
+  return label ? (
+    <View className="flex-row items-center gap-1.5 px-[14px] pb-1.5">
+      <SymbolView name="headphones" size={14} tintColorClassName="accent-adaptive-blue-600-400" />
+      <Text className="text-xs font-t3-medium text-adaptive-blue-600-400">{label}</Text>
+    </View>
+  ) : null;
+}
 
 export interface ComposerAttachmentStripProps {
   readonly environmentId?: EnvironmentId;

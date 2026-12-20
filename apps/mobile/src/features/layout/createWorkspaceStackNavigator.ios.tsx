@@ -26,6 +26,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { WorkspaceTabsProvider } from "../workspace/WorkspaceTabsContext";
 import { WorkspaceNativeTabs } from "../workspace/WorkspaceNativeTabs.ios";
+import { sidebarHasWorkspaceStatus } from "../workspace/workspaceHeaderLayout";
 import { useNativeLayoutMetrics } from "../../native/native-layout-metrics";
 
 import { useAdaptiveWorkspaceLayout } from "./AdaptiveWorkspaceLayout";
@@ -286,7 +287,7 @@ function WorkspaceColumns(
 }
 
 function WorkspaceStackView(props: ViewProps & { readonly nativeColumns: boolean }) {
-  const { layout } = useAdaptiveWorkspaceLayout();
+  const { layout, panes } = useAdaptiveWorkspaceLayout();
   // Native dismiss commits the route pop after the transition. Restore the dock
   // when the primary screen starts appearing, including interactive back gestures.
   const [primaryVisible, setPrimaryVisible] = useState(false);
@@ -313,6 +314,11 @@ function WorkspaceStackView(props: ViewProps & { readonly nativeColumns: boolean
     options: { headerShown: false },
     render: () => (
       <WorkspaceNativeTabs
+        sidebarStatus={sidebarHasWorkspaceStatus(
+          props.nativeColumns,
+          layout.usesSplitView,
+          panes.primarySidebarVisible,
+        )}
         onNewTask={() => props.navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
         hidden={
           projection.detail.length > 0 &&
@@ -320,7 +326,15 @@ function WorkspaceStackView(props: ViewProps & { readonly nativeColumns: boolean
           !layout.usesSplitView &&
           (metrics?.verticalBarEdge ?? "none") === "none"
         }
-        listShowing={projection.detail.length === 0 && !layout.usesSplitView}
+        statusStrip={
+          layout.usesSplitView
+            ? null
+            : projection.detail.length === 0
+              ? "list"
+              : visibleRoute.name === "Thread"
+                ? "chat"
+                : null
+        }
         onSelect={() => {
           if (props.state.index > 0)
             props.navigation.dispatch({ type: "POP_TO_TOP", target: props.state.key });

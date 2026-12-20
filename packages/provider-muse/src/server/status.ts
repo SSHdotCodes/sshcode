@@ -62,6 +62,70 @@ export const makePendingMuseProvider = Effect.fn("makePendingMuseProvider")(func
   });
 });
 
+const checkMuseBinaryVersion = Effect.fn("checkMuseBinaryVersion")(function* (
+  settings: MuseSettings,
+  museEnvironment: NodeJS.ProcessEnv,
+  cwd?: string,
+) {
+  const versionResult = yield* Effect.gen(function* () {
+    const spawnCommand = yield* resolveSpawnCommand(settings.binaryPath, ["--version"], {
+      env: museEnvironment,
+    });
+    return yield* spawnAndCollect(
+      settings.binaryPath,
+      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        env: museEnvironment,
+        shell: spawnCommand.shell,
+        ...(cwd ? { cwd } : {}),
+      }),
+    );
+  }).pipe(Effect.timeoutOption(DEFAULT_TIMEOUT_MS), Effect.result);
+
+  if (Result.isFailure(versionResult)) {
+    const missing = isCommandMissingCause(versionResult.failure);
+    return {
+      ok: false as const,
+      probe: {
+        installed: !missing,
+        version: null,
+        status: "error" as const,
+        auth: { status: "unknown" as const },
+        message: missing
+          ? "Muse Code CLI (`muse`) was not found. Install Muse Code and run `muse login` on this SSHCode server host."
+          : "Failed to execute Muse Code CLI. Check its binary path on this SSHCode server host.",
+      },
+    };
+  }
+  if (Option.isNone(versionResult.success)) {
+    return {
+      ok: false as const,
+      probe: {
+        installed: true,
+        version: null,
+        status: "error" as const,
+        auth: { status: "unknown" as const },
+        refreshing: true,
+        message: "Muse Code CLI version check timed out.",
+      },
+    };
+  }
+  const versionOutput = versionResult.success.value;
+  const version = parseMuseVersion(`${versionOutput.stdout}\n${versionOutput.stderr}`);
+  if (versionOutput.code !== 0) {
+    return {
+      ok: false as const,
+      probe: {
+        installed: true,
+        version,
+        status: "error" as const,
+        auth: { status: "unknown" as const },
+        message: "Muse Code CLI is installed but failed to run.",
+      },
+    };
+  }
+  return { ok: true as const, version };
+});
+
 export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(function* (
   settings: MuseSettings,
   environment?: NodeJS.ProcessEnv,
@@ -81,53 +145,9 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
       slashCommands: [COMPACT_SLASH_COMMAND],
       probe,
     });
-  const versionResult = yield* Effect.gen(function* () {
-    const spawnCommand = yield* resolveSpawnCommand(settings.binaryPath, ["--version"], {
-      env: museEnvironment,
-    });
-    return yield* spawnAndCollect(
-      settings.binaryPath,
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        env: museEnvironment,
-        shell: spawnCommand.shell,
-        ...(cwd ? { cwd } : {}),
-      }),
-    );
-  }).pipe(Effect.timeoutOption(DEFAULT_TIMEOUT_MS), Effect.result);
-
-  if (Result.isFailure(versionResult)) {
-    const missing = isCommandMissingCause(versionResult.failure);
-    return snapshot({
-      installed: !missing,
-      version: null,
-      status: "error",
-      auth: { status: "unknown" },
-      message: missing
-        ? "Muse Code CLI (`muse`) was not found. Install Muse Code and run `muse login` on this SSHCode server host."
-        : "Failed to execute Muse Code CLI. Check its binary path on this SSHCode server host.",
-    });
-  }
-  if (Option.isNone(versionResult.success)) {
-    return snapshot({
-      installed: true,
-      version: null,
-      status: "error",
-      auth: { status: "unknown" },
-      refreshing: true,
-      message: "Muse Code CLI version check timed out.",
-    });
-  }
-  const versionOutput = versionResult.success.value;
-  const version = parseMuseVersion(`${versionOutput.stdout}\n${versionOutput.stderr}`);
-  if (versionOutput.code !== 0) {
-    return snapshot({
-      installed: true,
-      version,
-      status: "error",
-      auth: { status: "unknown" },
-      message: "Muse Code CLI is installed but failed to run.",
-    });
-  }
+  const checked = yield* checkMuseBinaryVersion(settings, museEnvironment, cwd);
+  if (!checked.ok) return snapshot(checked.probe);
+  const { version } = checked;
 
   const catalog = yield* discoverMuseModels(settings, museEnvironment, cwd, createHost).pipe(
     Effect.scoped,

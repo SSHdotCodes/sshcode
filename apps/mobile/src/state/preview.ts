@@ -1,8 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { PREVIEW_STREAM_BASE_PATH } from "@t3tools/client-runtime/preview/server-browser-stream";
+import type { PreviewChannelTarget } from "@t3tools/shared/e2e/client/socket";
 import { createPreviewEnvironmentAtoms } from "@t3tools/client-runtime/state/preview";
-import { resolveDeviceHubAccess } from "@t3tools/client-runtime/state/deviceHubAccess";
+import { resolvePreviewStreamAccess } from "@t3tools/client-runtime/state/deviceHubAccess";
 import type {
   EnvironmentId,
   PreviewEvent,
@@ -10,14 +10,13 @@ import type {
   PreviewSessionSnapshot,
   ThreadId,
 } from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useMemo } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { useEnvironmentQuery } from "./query";
-import { environmentSession, usePreparedConnection } from "./session";
+import { usePreparedConnection } from "./session";
 
 export const previewEnvironment = createPreviewEnvironmentAtoms(connectionAtomRuntime);
 
@@ -155,22 +154,37 @@ export function useThreadServerBrowserTabs(input: {
   return { tabs: sessions, loaded: tabs.listed };
 }
 
-const previewStreamAccessAtom = Atom.family((environmentId: EnvironmentId) =>
-  connectionAtomRuntime
-    .atom((get) => {
-      const prepared = Option.getOrNull(
-        get(environmentSession.preparedConnectionValueAtom(environmentId)),
-      );
-      return prepared === null
-        ? Effect.never
-        : resolveDeviceHubAccess({ prepared, hubBasePath: PREVIEW_STREAM_BASE_PATH });
-    })
-    .pipe(Atom.setIdleTTL(60_000), Atom.withLabel(`mobile-preview-stream-access:${environmentId}`)),
-);
-
-export function usePreviewStreamAccess(environmentId: EnvironmentId) {
-  const prepared = usePreparedConnection(environmentId);
-  const query = useEnvironmentQuery(previewStreamAccessAtom(environmentId));
-  const access = query.data && query.error === null && Option.isSome(prepared) ? query.data : null;
-  return { access, error: query.error, refresh: query.refresh };
+export function usePreviewStreamAccess(
+  environmentId: EnvironmentId,
+  { threadId, tabId, interactive }: PreviewChannelTarget,
+  paused = false,
+) {
+  const prepared = Option.getOrNull(usePreparedConnection(environmentId));
+  // A floating watcher and an interactive view of the same tab have different grants.
+  const atom = useMemo(
+    () =>
+      !prepared || paused
+        ? null
+        : connectionAtomRuntime
+            .atom((get) => {
+              const view = new AbortController();
+              get.addFinalizer(() => view.abort());
+              return resolvePreviewStreamAccess(
+                prepared,
+                { threadId, tabId, interactive },
+                view.signal,
+              );
+            })
+            .pipe(
+              Atom.setIdleTTL(0),
+              Atom.withLabel(`mobile-preview-stream-access:${environmentId}`),
+            ),
+    [environmentId, prepared, threadId, tabId, interactive, paused],
+  );
+  const query = useEnvironmentQuery(atom);
+  return {
+    access: query.error === null ? query.data : null,
+    error: query.error,
+    refresh: query.refresh,
+  };
 }

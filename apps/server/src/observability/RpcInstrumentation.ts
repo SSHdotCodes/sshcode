@@ -31,12 +31,15 @@ const RPC_AGGREGATES = {
   [ORCHESTRATION_V2_WS_METHODS.searchThread]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.searchThreadStream]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: "orchestration",
+  [ORCHESTRATION_V2_WS_METHODS.getThreadCatchUp]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.launchThread]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.startSubagent]: "orchestration",
+  [ORCHESTRATION_V2_WS_METHODS.subagentTakeoverSources]: "orchestration",
+  [ORCHESTRATION_V2_WS_METHODS.takeOverSubagents]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.subscribeArchivedShell]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: "orchestrationV2",
@@ -98,6 +101,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverRetryResourceTelemetry]: "server",
   [WS_METHODS.serverCheckOtlpEndpoint]: "server",
   [WS_METHODS.serverGetUsageSummary]: "server",
+  [WS_METHODS.serverGetUsageContributors]: "server",
   [WS_METHODS.serverGetThreadUsage]: "server",
   [WS_METHODS.serverGetAgentTokenCost]: "server",
   [WS_METHODS.serverRefreshUsageRates]: "server",
@@ -118,6 +122,12 @@ const RPC_AGGREGATES = {
   [WS_METHODS.scheduledTasksGetWebhookDelivery]: "scheduledTasks",
   [WS_METHODS.apiKeysManage]: "secrets",
   [WS_METHODS.secretsAnswerRequest]: "secrets",
+  [WS_METHODS.e2eDevicesList]: "auth",
+  [WS_METHODS.e2eDevicesRemove]: "auth",
+  [WS_METHODS.ownerPhonesList]: "auth",
+  [WS_METHODS.ownerPhonesRemove]: "auth",
+  [WS_METHODS.ownerPhonesStartPairing]: "auth",
+  [WS_METHODS.ownerPhonesClaim]: "auth",
   [WS_METHODS.cloudGetRelayClientStatus]: "cloud",
   [WS_METHODS.cloudInstallRelayClient]: "cloud",
   [WS_METHODS.pullRequestsList]: "pull-requests",
@@ -167,6 +177,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.projectsEnsureScratch]: "orchestration",
   [WS_METHODS.projectsCreateNew]: "orchestration",
   [WS_METHODS.shellOpenInEditor]: "workspace",
+  [WS_METHODS.shellMacAppStatus]: "workspace",
+  [WS_METHODS.shellOpenMacApp]: "workspace",
   [WS_METHODS.filesystemBrowse]: "workspace",
   [WS_METHODS.filesystemGetMetadata]: "workspace",
   [WS_METHODS.nativeSessionsDiscover]: "workspace",
@@ -195,6 +207,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.workflowsStart]: "orchestration",
   [WS_METHODS.draftsSubscribe]: "orchestration",
   [WS_METHODS.draftsWrite]: "orchestration",
+  [WS_METHODS.composerPersonalWords]: "orchestration",
   [WS_METHODS.notesSubscribe]: "orchestration",
   [WS_METHODS.notesMutate]: "orchestration",
   [WS_METHODS.subagentRankingsSubscribe]: "orchestration",
@@ -289,14 +302,74 @@ const DEFAULT_RPC_SPAN_ATTRIBUTES = {
   "rpc.transport": "websocket",
   "rpc.system": "effect-rpc",
 } as const;
-const RPC_METHODS_WITH_TRACING_DISABLED: ReadonlySet<string> = new Set([
+const TRACING_DISABLED_AGGREGATES: ReadonlySet<string> = new Set(["secrets", "auth"]);
+
+/**
+ * RPCs whose inputs, outputs, or child operations carry credentials, sign-in
+ * material, auth tokens, write-only headers, private drafts, or diagnostics
+ * that would create trace feedback loops. They still record metrics, but never
+ * emit spans for the call or anything it runs.
+ */
+export const RPC_METHODS_WITH_TRACING_DISABLED: ReadonlySet<string> = new Set([
+  // Secrets, API keys, write-only credential patches, and OTLP credential checks
   WS_METHODS.secretsAnswerRequest,
+  WS_METHODS.apiKeysManage,
   WS_METHODS.serverReplaceProviderCredential,
+  WS_METHODS.serverSetAcpRegistryProvider,
+  WS_METHODS.serverLogoutAcpRegistry,
+  WS_METHODS.serverAcceptAcpRegistryUrlAuth,
+  WS_METHODS.serverUpdateSettings,
+  WS_METHODS.serverCheckOtlpEndpoint,
+  // Provider & account sign-ins
+  WS_METHODS.providerAuthStart,
+  WS_METHODS.providerAuthRespond,
+  WS_METHODS.providerAuthComplete,
+  WS_METHODS.providerAuthCancel,
+  WS_METHODS.providerAuthLogout,
+  WS_METHODS.providerAuthSubscribe,
+  WS_METHODS.chatGptReconnectProfile,
+  WS_METHODS.chatGptImportProfile,
+  WS_METHODS.chatGptHandoffSubscribe,
+  WS_METHODS.codexAuthCallbackSubscribe,
+  // Auth access, environment pairing, OAuth, and remote machine admin
+  WS_METHODS.subscribeAuthAccess,
+  WS_METHODS.e2eDevicesList,
+  WS_METHODS.e2eDevicesRemove,
+  WS_METHODS.ownerPhonesList,
+  WS_METHODS.ownerPhonesRemove,
+  WS_METHODS.ownerPhonesStartPairing,
+  WS_METHODS.ownerPhonesClaim,
+  WS_METHODS.outsideAgentsCommand,
+  WS_METHODS.outsideAgentsSubscribe,
+  // Webhooks and signed asset/upload URLs
+  WS_METHODS.scheduledTasksUpsert,
+  WS_METHODS.scheduledTasksRotateWebhookToken,
+  WS_METHODS.scheduledTasksPreviewWebhook,
+  WS_METHODS.scheduledTasksListWebhookDeliveries,
+  WS_METHODS.scheduledTasksGetWebhookDelivery,
+  WS_METHODS.assetsCreateUrl,
+  WS_METHODS.attachmentsCreateUploadUrl,
+  // Private drafts and diagnostics
+  WS_METHODS.draftsSubscribe,
+  WS_METHODS.draftsWrite,
   WS_METHODS.serverGetTraceDiagnostics,
   WS_METHODS.serverGetProcessDiagnostics,
   WS_METHODS.serverGetProcessResourceHistory,
+  WS_METHODS.serverGetResourceTelemetryHistory,
+  WS_METHODS.subscribeResourceTelemetry,
   WS_METHODS.serverSignalProcess,
 ]);
+
+/** Returns true when tracing must stay disabled for `method` (fail-closed for unknown methods). */
+export function isRpcTracingDisabled(method: string): boolean {
+  if (RPC_METHODS_WITH_TRACING_DISABLED.has(method)) {
+    return true;
+  }
+  if (!Object.hasOwn(RPC_AGGREGATES, method)) {
+    return true;
+  }
+  return TRACING_DISABLED_AGGREGATES.has(RPC_AGGREGATES[method as WsRpcMethod]);
+}
 
 /**
  * Records each WebSocket RPC's span and request metrics. `ws.ts` adds it to the server's group
@@ -309,8 +382,8 @@ export class RpcInstrumentation extends RpcMiddleware.Service<RpcInstrumentation
 /**
  * Wraps each WebSocket RPC call in its `ws.rpc.<method>` span and records its request counter and
  * duration. For a stream RPC, the middleware receives the whole stream run, so the span and the
- * metrics cover the subscription until it ends, fails, or is interrupted. Methods in
- * `RPC_METHODS_WITH_TRACING_DISABLED` record metrics but no spans, for the call or anything it runs.
+ * metrics cover the subscription until it ends, fails, or is interrupted. Sensitive methods
+ * (`isRpcTracingDisabled`) record metrics but no spans, for the call or anything it runs.
  */
 export const rpcInstrumentationLayer = Layer.succeed(RpcInstrumentation)((effect, { rpc }) => {
   const method = rpc._tag;
@@ -318,7 +391,7 @@ export const rpcInstrumentationLayer = Layer.succeed(RpcInstrumentation)((effect
     withMetrics({ counter: rpcRequestsTotal, timer: rpcRequestDuration, attributes: { method } }),
   );
 
-  if (RPC_METHODS_WITH_TRACING_DISABLED.has(method)) {
+  if (isRpcTracingDisabled(method)) {
     return measured.pipe(Effect.provideService(References.TracerEnabled, false));
   }
   return measured.pipe(

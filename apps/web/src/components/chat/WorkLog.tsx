@@ -1,4 +1,5 @@
 import {
+  Children,
   createContext,
   use,
   useLayoutEffect,
@@ -40,11 +41,14 @@ export function WorkLogBlock({
   );
 }
 
-/** Expanded members nest under their group header on a quiet hairline rail. */
+/**
+ * Expanded members nest under their group header on a quiet hairline rail. The
+ * rail runs under the header's icon and member icons start where its label does.
+ */
 export function WorkLogList({ children }: { children: ReactNode }) {
   return (
     <GroupedRows value>
-      <div className="work-log-reveal ms-3.5 mt-0.5 flex min-w-0 flex-col border-l border-border/55 ps-2">
+      <div className="work-log-reveal ms-3.75 mt-0.5 flex min-w-0 flex-col border-l border-border/55 ps-2.5">
         {children}
       </div>
     </GroupedRows>
@@ -63,13 +67,20 @@ function WorkLogLine({
   label,
   trailing,
   wrapLabel,
-  interactive,
-}: RowContent & { interactive: boolean }) {
+  hover,
+  className,
+}: RowContent & {
+  /** The element whose hover brightens the label, when the row is interactive. */
+  hover: "row" | "line" | null;
+  className?: string | undefined;
+}) {
   return (
     <div
       className={cn(
         "flex min-h-6 min-w-0 gap-1.5 text-sm leading-relaxed select-none [&_*]:select-none",
         wrapLabel ? "items-start" : "items-center",
+        hover === "line" && "group/work-line",
+        className,
       )}
     >
       <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
@@ -85,8 +96,10 @@ function WorkLogLine({
         <div
           className={cn(
             "min-w-0 flex-1 text-secondary-label",
-            interactive &&
-              "transition-colors duration-100 ease-out motion-reduce:transition-none group-hover/timeline-row:text-foreground",
+            hover !== null &&
+              "transition-colors duration-100 ease-out motion-reduce:transition-none",
+            hover === "row" && "group-hover/timeline-row:text-foreground",
+            hover === "line" && "group-hover/work-line:text-foreground",
             !wrapLabel && "truncate [&_*]:whitespace-nowrap",
           )}
         >
@@ -103,16 +116,18 @@ function WorkLogLine({
   );
 }
 
-const interactionClassName =
-  "cursor-pointer hover:bg-accent/40 active:scale-[0.995] active:bg-accent/55 motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70";
+const rowClassName = "group/timeline-row relative w-full min-w-0 rounded-lg text-left";
+const focusClassName =
+  "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70";
+const pressClassName =
+  "hover:bg-accent/40 active:scale-[0.995] active:bg-accent/55 motion-reduce:active:scale-100";
 
-function useRowClassName(interactive: boolean) {
+function useLineFrameClassName() {
   const grouped = use(GroupedRows);
   return cn(
-    "group/timeline-row relative w-full min-w-0 rounded-lg px-1 text-left transition-[background-color,color,scale] duration-100 ease-out motion-reduce:transition-none",
+    "rounded-lg px-1 transition-[background-color,color,scale] duration-100 ease-out motion-reduce:transition-none",
     // Grouped rows stay 24 px: the virtualized group list estimates rows at that height.
     grouped ? "py-0" : "py-0.5",
-    interactive && interactionClassName,
   );
 }
 
@@ -124,21 +139,28 @@ export function WorkLogButton({
   wrapLabel = false,
   ...buttonProps
 }: RowContent & Omit<ComponentProps<"button">, "className" | "style" | "children">) {
-  const className = useRowClassName(true);
+  const frameClassName = useLineFrameClassName();
   return (
-    <button {...buttonProps} type="button" className={className}>
+    <button
+      {...buttonProps}
+      type="button"
+      className={cn(rowClassName, frameClassName, focusClassName, pressClassName)}
+    >
       <WorkLogLine
         icon={icon}
         label={label}
         trailing={trailing}
         wrapLabel={wrapLabel}
-        interactive
+        hover="row"
       />
     </button>
   );
 }
 
-/** Div-based disclosure supports selectable detail and nested actions in an entry. */
+/**
+ * Div-based disclosure supports selectable detail and nested actions in an entry.
+ * Hover and press paint only the line, so reading or selecting open detail stays still.
+ */
 export function WorkLogRow({
   icon,
   label,
@@ -148,17 +170,19 @@ export function WorkLogRow({
   ...rowProps
 }: RowContent & Omit<ComponentProps<"div">, "className" | "style">) {
   const interactive = rowProps.onClick !== undefined;
-  const className = useRowClassName(interactive);
+  const frameClassName = useLineFrameClassName();
   return (
-    <div {...rowProps} className={className}>
+    <div {...rowProps} className={cn(rowClassName, interactive && focusClassName)}>
       <WorkLogLine
         icon={icon}
         label={label}
         trailing={trailing}
         wrapLabel={wrapLabel}
-        interactive={interactive}
+        hover={interactive ? "line" : null}
+        className={cn(frameClassName, interactive && pressClassName)}
       />
-      {children}
+      {/* Detail keeps the row's inset, so it lines up with the label column. */}
+      {Children.toArray(children).length > 0 ? <div className="px-1">{children}</div> : null}
     </div>
   );
 }
@@ -198,7 +222,7 @@ export function WorkLogDetails({
         kind === "text"
           ? "ms-7 flex max-h-96 flex-col gap-3 overflow-auto px-0.5 py-1 select-text"
           : kind === "panel"
-            ? "mt-0.5 mb-1.5 pb-2"
+            ? "ms-7.5 mt-0.5 mb-1.5 pb-2"
             : "mt-1",
       )}
       onClick={(event) => event.stopPropagation()}

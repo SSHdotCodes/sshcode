@@ -10,8 +10,10 @@ import * as Option from "effect/Option";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import {
+  allowedAttachmentThreadIdsForCaller,
   allowedThreadIdsForCaller,
   assertTargetWithinLimits,
+  callerAttachmentAccess,
   callerThreadAccess,
   isTargetAllowedForCaller,
   parseThreadReference,
@@ -558,4 +560,84 @@ it.effect("resolveTaskThreadReference treats blank decoded URIs as no match with
     );
     expect(resolved).toBe("t3-context://v1/thread/%20");
   }),
+);
+
+it.effect(
+  "allowedAttachmentThreadIdsForCaller includes same-tree parents, subagents, workflow siblings, and forks while excluding unrelated chats and isolating guest-shared forks",
+  () =>
+    Effect.gen(function* () {
+      const rootId = ThreadId.make("att-root");
+      const sub1Id = ThreadId.make("att-sub-1");
+      const sub2Id = ThreadId.make("att-sub-2");
+      const fork1Id = ThreadId.make("att-fork-1");
+      const fork2SharedId = ThreadId.make("att-fork-2-shared");
+      const fork2ChildId = ThreadId.make("att-fork-2-child");
+      const unrelatedId = ThreadId.make("att-unrelated");
+
+      const root = liveThreadShell(rootId);
+      const sub1: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(sub1Id),
+        lineage: { rootThreadId: rootId, parentThreadId: rootId, relationshipToParent: "subagent" },
+      };
+      const sub2: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(sub2Id),
+        lineage: { rootThreadId: rootId, parentThreadId: rootId, relationshipToParent: "subagent" },
+      };
+      const fork1: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(fork1Id),
+        lineage: { rootThreadId: rootId, parentThreadId: rootId, relationshipToParent: "fork" },
+      };
+      const fork2Shared: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(fork2SharedId),
+        lineage: { rootThreadId: rootId, parentThreadId: rootId, relationshipToParent: "fork" },
+      };
+      const fork2Child: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(fork2ChildId),
+        lineage: {
+          rootThreadId: rootId,
+          parentThreadId: fork2SharedId,
+          relationshipToParent: "subagent",
+        },
+      };
+      const unrelated = liveThreadShell(unrelatedId);
+      const all = [root, sub1, sub2, fork1, fork2Shared, fork2Child, unrelated];
+
+      const threads = yield* ThreadManagement.ThreadManagementService.pipe(
+        Effect.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(all.find((s) => s.id === id) ?? null),
+            mayHaveThreadLink: () => Effect.succeed(false),
+            getShellSnapshot: (options) =>
+              Effect.succeed({
+                schemaVersion: 1,
+                snapshotSequence: 0,
+                threads: all.filter((s) => {
+                  if (options?.excludeSubagents) {
+                    return s.lineage.relationshipToParent !== "subagent";
+                  }
+                  if (options?.subagentFamilyOf !== undefined) {
+                    const target = all.find((x) => x.id === options.subagentFamilyOf);
+                    return (
+                      s.lineage.relationshipToParent === "subagent" &&
+                      s.lineage.rootThreadId === target?.lineage.rootThreadId
+                    );
+                  }
+                  return true;
+                }),
+                archivedThreads: [],
+              }),
+          }),
+        ),
+      );
+
+      // Unshared subagent sees its whole tree (root, siblings, forks) with shared:false and never unrelated chats.
+      const sub1Access = yield* callerAttachmentAccess(threads, sub1);
+      expect(sub1Access.shared).toBe(false);
+      const sub1Allowed = yield* allowedAttachmentThreadIdsForCaller(threads, sub1);
+      expect(sub1Allowed.has(rootId)).toBe(true);
+      expect(sub1Allowed.has(sub1Id)).toBe(true);
+      expect(sub1Allowed.has(sub2Id)).toBe(true);
+      expect(sub1Allowed.has(fork1Id)).toBe(true);
+      expect(sub1Allowed.has(unrelatedId)).toBe(false);
+    }),
 );

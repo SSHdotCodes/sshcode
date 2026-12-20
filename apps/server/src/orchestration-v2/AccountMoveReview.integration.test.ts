@@ -93,6 +93,9 @@ const reviewFixture = Effect.fnUntraced(function* (
     readonly driver?: ProviderDriverKind;
     readonly wakeWorker?: boolean;
     readonly onSwitchPlan?: Effect.Effect<void>;
+    readonly holdSecondTurn?: Deferred.Deferred<void>;
+    /** Destination-account runs, by run ordinal, that stop at a usage limit. */
+    readonly limitedTargetRunOrdinals?: ReadonlySet<number>;
   } = {},
 ) {
   const driver = options.driver ?? codex;
@@ -135,6 +138,12 @@ const reviewFixture = Effect.fnUntraced(function* (
       capabilities,
       modelSelection,
       capturedTurns: captured,
+      ...(options.holdSecondTurn && modelSelection.instanceId === target.instanceId
+        ? { holdFirstTurn: options.holdSecondTurn, holdRunOrdinal: 2 }
+        : {}),
+      ...(options.limitedTargetRunOrdinals && modelSelection.instanceId === target.instanceId
+        ? { limitedRunOrdinals: options.limitedTargetRunOrdinals }
+        : {}),
       responseByRunOrdinal: {},
     });
   const base = adapter(old);
@@ -499,7 +508,7 @@ const reviewFixture = Effect.fnUntraced(function* (
   };
 });
 
-const startSource = Effect.fnUntraced(function* (workspace: string) {
+const startSource = Effect.fnUntraced(function* (workspace: string, initial: ModelSelection = old) {
   const o = yield* Orchestrator.OrchestratorV2;
   const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
   yield* o.dispatch({
@@ -508,7 +517,7 @@ const startSource = Effect.fnUntraced(function* (workspace: string) {
     projectId,
     threadId: root,
     title: "Account move review",
-    modelSelection: old,
+    modelSelection: initial,
     runtimeMode: "full-access",
     interactionMode: "default",
     branch: null,
@@ -527,7 +536,7 @@ const startSource = Effect.fnUntraced(function* (workspace: string) {
     text: "original work",
     messageId: MessageId.make("original work"),
     attachments: [],
-    modelSelection: old,
+    modelSelection: initial,
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
     creationSource: "web",
@@ -588,6 +597,640 @@ const queueMessage = (text: string, modelSelection = old) =>
       creationSource: "web",
     }),
   );
+
+it.live.each(["effort", "account", "queued"] as const)(
+  "an MCP %s edit leaves existing turns alone and records one notice",
+  (change) =>
+    Effect.gen(function* () {
+      const workspace = yield* checkpointWorkspace("agent-next-selection");
+      // The important milestone is the next provider accepting the user's turn.
+      // Keep both fake accounts open there without starting another terminal reaction.
+      const holdSecondTurn = yield* Deferred.make<void>();
+      const fixture = yield* reviewFixture("agent-next-selection", { holdSecondTurn });
+      yield* Effect.gen(function* () {
+        const initial = { ...old, options: [{ id: "reasoningEffort", value: "persistent" }] };
+        const next = {
+          ...(change === "effort" ? old : target),
+          options: [{ id: "reasoningEffort", value: "xhigh" }],
+        };
+        const { o, worker, run } = yield* startSource(workspace, initial);
+        if (change === "queued") yield* queueMessage("Already submitted", initial);
+        const before = yield* o.getThreadProjection(root);
+        const previousShell = yield* o.getThreadShell(root);
+        const edit = {
+          type: "thread.model-selection.set",
+          commandId: CommandId.make("agent-change"),
+          threadId: root,
+          creationSource: "mcp",
+          expectedSelection: initial,
+          modelSelection: next,
+          notice: "Level changed to Extra High by its lead",
+        } as const;
+        const applied = yield* o.dispatch(edit);
+        assert.deepEqual(
+          applied.storedEvents.map(({ event }) => event.type),
+          [
+            change === "effort" ? "thread.model-selection-updated" : "thread.provider-switched",
+            "turn-item.updated",
+          ],
+        );
+        assert.equal((yield* o.dispatch(edit)).sequence, applied.sequence);
+        const same = yield* o.dispatch({
+          ...edit,
+          commandId: CommandId.make("same-selection"),
+          expectedSelection: next,
+        });
+        assert.isEmpty(same.storedEvents);
+        yield* o
+          .dispatch({
+            ...edit,
+            commandId: CommandId.make("stale-choice"),
+            modelSelection: third,
+          })
+          .pipe(Effect.flip);
+        yield* worker.drain();
+        const after = yield* o.getThreadProjection(root);
+        assert.deepEqual(after.runs, before.runs);
+        assert.deepEqual(after.messages, before.messages);
+        assert.deepEqual(after.thread.lastVisitedAt, before.thread.lastVisitedAt);
+        assert.deepEqual(after.thread.updatedAt, before.thread.updatedAt);
+        assert.deepEqual(after.thread.modelSelection, next);
+        const shell = yield* o.getThreadShell(root);
+        assert.deepEqual(shell?.updatedAt, previousShell?.updatedAt);
+        assert.deepEqual(shell?.lastVisitedAt, previousShell?.lastVisitedAt);
+        assert.deepEqual(shell?.latestVisibleMessage, previousShell?.latestVisibleMessage);
+        assert.equal(shell?.activeRunProviderInstanceId, initial.instanceId);
+        assert.isUndefined(after.thread.pendingAccountMove);
+        assert.isEmpty(fixture.interruptedTurns);
+        assert.isEmpty(fixture.acceptedSteers);
+        assert.equal(fixture.sourceStarts.length, 1);
+        assert.isEmpty(yield* Ref.get(fixture.captured));
+        if (change === "queued") {
+          assert.equal(after.runs.at(-1)?.status, "queued");
+          assert.lengthOf(
+            after.turnItems.filter((item) => item.type === "system_notice"),
+            1,
+          );
+          return;
+        }
+        yield* finishSourceTurn(fixture.completeSourceTurn, run.id);
+        yield* worker.drain();
+        assert.equal((yield* o.getThreadProjection(root)).runs.length, 1);
+        yield* o.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("user-next"),
+          messageId: MessageId.make("user-next"),
+          threadId: root,
+          text: "The next user turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        const later = yield* o.getThreadProjection(root);
+        assert.deepEqual(
+          later.runs.map((r) => r.modelSelection),
+          [initial, next],
+        );
+        assert.deepEqual(
+          [
+            ...fixture.sourceStarts.map((turn) => turn.selection),
+            ...(yield* Ref.get(fixture.captured)).map((turn) => turn.modelSelection),
+          ],
+          [initial, next],
+        );
+        const notices = later.turnItems.filter((item) => item.type === "system_notice");
+        assert.lengthOf(notices, 1);
+        assert.include(notices[0]!, { message: edit.notice, runId: null });
+        const send = later.turnItems.find(
+          (item) => item.type === "user_message" && item.messageId === "user-next",
+        );
+        assert.isDefined(send);
+        assert.isBelow(notices[0]!.ordinal, send!.ordinal);
+        assert.notProperty(send!, "modelSwitch");
+        if (change === "account") {
+          assert.isUndefined(later.thread.pendingAccountMove);
+          assert.isTrue(yield* Deferred.isDone(holdSecondTurn));
+          return;
+        }
+        const ownerChoice = { ...next, options: initial.options };
+        yield* select(ownerChoice, "owner-restores");
+        yield* worker.drain();
+        yield* o.dispatch(edit);
+        yield* o.dispatch({
+          ...edit,
+          commandId: CommandId.make("same-selection"),
+          expectedSelection: next,
+        });
+        const restored = (yield* o.getThreadProjection(root)).thread;
+        assert.deepEqual(restored.modelSelection, ownerChoice);
+        assert.isUndefined(restored.agentSelectionAfterRunId);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped),
+);
+
+const level = (value: string): ModelSelection => ({
+  ...old,
+  options: [{ id: "reasoningEffort", value }],
+});
+
+const agentEdit = (expectedSelection: ModelSelection, modelSelection: ModelSelection, id: string) =>
+  Orchestrator.OrchestratorV2.use((o) =>
+    o.dispatch({
+      type: "thread.model-selection.set",
+      commandId: CommandId.make(id),
+      threadId: root,
+      creationSource: "mcp",
+      expectedSelection,
+      modelSelection,
+      notice: `Level changed by its lead (${id})`,
+    }),
+  );
+
+/** The queue starts a run outside the effect worker; drain the worker after it to reach the provider. */
+const queuedRunStarts = (text: string) =>
+  watch(
+    (e) =>
+      e.type === "run.updated" &&
+      e.payload.userMessageId === text &&
+      e.payload.status === "starting",
+  );
+
+const runFor = <Run extends { readonly userMessageId: string }>(
+  runs: ReadonlyArray<Run>,
+  text: string,
+) => runs.find((run) => run.userMessageId === text)!;
+
+const sendNextTurn = Orchestrator.OrchestratorV2.use((o) =>
+  o.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make("next turn"),
+    messageId: MessageId.make("next turn"),
+    threadId: root,
+    text: "next turn",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  }),
+);
+
+it.live.each(["running", "held"] as const)(
+  "already-queued work follows an MCP next-turn pick without undoing it · %s queue",
+  (queue) =>
+    Effect.gen(function* () {
+      const workspace = yield* checkpointWorkspace("agent-edit-queued-work");
+      const fixture = yield* reviewFixture("agent-edit-queued-work");
+      yield* Effect.gen(function* () {
+        const persistent = level("persistent");
+        const xhigh = level("xhigh");
+        const ownLevel = level("high");
+        const { o, worker, run } = yield* startSource(workspace, persistent);
+        yield* queueMessage("follows the chat", persistent);
+        yield* queueMessage("chose its own level", ownLevel);
+        if (queue === "held") {
+          // Stop holds the queue. This fixture has no delegated tasks to stop.
+          yield* o.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("stop"),
+            threadId: root,
+            stopDelegatedTasks: false,
+          });
+          yield* worker.drain();
+        }
+        const before = yield* o.getThreadProjection(root);
+        const beforeShell = yield* o.getThreadShell(root);
+        const queued = before.runs.filter((r) => r.status === "queued");
+        assert.lengthOf(queued, 2);
+        assert.isTrue(queued.every((r) => (r.queueHeld === true) === (queue === "held")));
+
+        const first = yield* agentEdit(persistent, level("low"), "agent-low");
+        assert.deepEqual(
+          first.storedEvents.map(({ event }) => event.type),
+          ["thread.model-selection-updated", "turn-item.updated", "run.updated"],
+        );
+        // A retry replays its receipt; a later edit wins; a same or stale edit changes nothing.
+        assert.equal(
+          (yield* agentEdit(persistent, level("low"), "agent-low")).sequence,
+          first.sequence,
+        );
+        yield* agentEdit(level("low"), xhigh, "agent-xhigh");
+        assert.isEmpty((yield* agentEdit(xhigh, xhigh, "agent-same")).storedEvents);
+        yield* agentEdit(level("low"), persistent, "agent-stale").pipe(Effect.flip);
+        yield* worker.drain();
+
+        const edited = yield* o.getThreadProjection(root);
+        assert.deepEqual(edited.thread.modelSelection, xhigh);
+        assert.deepEqual(runFor(edited.runs, "follows the chat"), {
+          ...runFor(before.runs, "follows the chat"),
+          modelSelection: xhigh,
+        });
+        assert.deepEqual(
+          runFor(edited.runs, "chose its own level"),
+          runFor(before.runs, "chose its own level"),
+        );
+        assert.deepEqual(
+          edited.runs.map((r) => [r.id, r.status, r.queuePosition, r.queueHeld]),
+          before.runs.map((r) => [r.id, r.status, r.queuePosition, r.queueHeld]),
+        );
+        assert.deepEqual(edited.messages, before.messages);
+        assert.deepEqual(edited.thread.updatedAt, before.thread.updatedAt);
+        assert.deepEqual((yield* o.getThreadShell(root))?.updatedAt, beforeShell?.updatedAt);
+        assert.lengthOf(fixture.sourceStarts, 1);
+        assert.lengthOf(fixture.interruptedTurns, queue === "held" ? 1 : 0);
+        assert.isEmpty(fixture.acceptedSteers);
+        assert.isEmpty(yield* Ref.get(fixture.captured));
+
+        // The queue starts in its order: the following message on the pick, the other on its own.
+        const followsStarted = yield* queuedRunStarts("follows the chat");
+        if (queue === "held")
+          yield* o.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("resume"),
+            threadId: root,
+          });
+        else yield* finishSourceTurn(fixture.completeSourceTurn, run.id);
+        yield* worker.drain();
+        yield* Fiber.join(followsStarted).pipe(Effect.timeout("10 seconds"));
+        yield* worker.drain();
+        assert.lengthOf(fixture.sourceStarts, 2);
+        assert.deepEqual((yield* o.getThreadProjection(root)).thread.modelSelection, xhigh);
+
+        const ownStarted = yield* queuedRunStarts("chose its own level");
+        yield* finishSourceTurn(
+          fixture.completeSourceTurn,
+          runFor((yield* o.getThreadProjection(root)).runs, "follows the chat").id,
+        );
+        yield* worker.drain();
+        yield* Fiber.join(ownStarted).pipe(Effect.timeout("10 seconds"));
+        yield* worker.drain();
+        assert.lengthOf(fixture.sourceStarts, 3);
+        assert.deepEqual((yield* o.getThreadProjection(root)).thread.modelSelection, xhigh);
+
+        yield* finishSourceTurn(
+          fixture.completeSourceTurn,
+          runFor((yield* o.getThreadProjection(root)).runs, "chose its own level").id,
+        );
+        yield* worker.drain();
+        yield* sendNextTurn;
+        yield* worker.drain();
+
+        assert.deepEqual(
+          fixture.sourceStarts.map((turn) => [turn.text, turn.selection]),
+          [
+            ["original work", persistent],
+            ["follows the chat", xhigh],
+            ["chose its own level", ownLevel],
+            ["next turn", xhigh],
+          ],
+        );
+        const after = yield* o.getThreadProjection(root);
+        assert.deepEqual(after.thread.modelSelection, xhigh);
+        assert.lengthOf(
+          after.turnItems.filter((item) => item.type === "system_notice"),
+          2,
+        );
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped),
+);
+
+it.live("an owner's pick after an MCP edit carries the queue and the turns after it", () =>
+  Effect.gen(function* () {
+    const workspace = yield* checkpointWorkspace("agent-edit-owner-after");
+    const fixture = yield* reviewFixture("agent-edit-owner-after");
+    yield* Effect.gen(function* () {
+      const persistent = level("persistent");
+      const ownerPick = level("medium");
+      const { o, worker, run } = yield* startSource(workspace, persistent);
+      yield* queueMessage("follows the chat", persistent);
+      yield* agentEdit(persistent, level("xhigh"), "agent-xhigh");
+      yield* select(ownerPick, "owner-pick");
+      const picked = yield* o.getThreadProjection(root);
+      assert.deepEqual(picked.thread.modelSelection, ownerPick);
+      assert.isUndefined(picked.thread.agentSelectionAfterRunId);
+      assert.isUndefined(picked.thread.agentSelectionAt);
+      assert.deepEqual(runFor(picked.runs, "follows the chat").modelSelection, ownerPick);
+
+      const queuedStarted = yield* queuedRunStarts("follows the chat");
+      yield* finishSourceTurn(fixture.completeSourceTurn, run.id);
+      yield* worker.drain();
+      yield* Fiber.join(queuedStarted).pipe(Effect.timeout("10 seconds"));
+      yield* worker.drain();
+      yield* finishSourceTurn(
+        fixture.completeSourceTurn,
+        runFor((yield* o.getThreadProjection(root)).runs, "follows the chat").id,
+      );
+      yield* worker.drain();
+      yield* sendNextTurn;
+      yield* worker.drain();
+      assert.deepEqual(
+        fixture.sourceStarts.map((turn) => [turn.text, turn.selection]),
+        [
+          ["original work", persistent],
+          ["follows the chat", ownerPick],
+          ["next turn", ownerPick],
+        ],
+      );
+      assert.deepEqual((yield* o.getThreadProjection(root)).thread.modelSelection, ownerPick);
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.scoped),
+);
+
+it.live("an MCP account change leaves already-queued work on its account and keeps the pick", () =>
+  Effect.gen(function* () {
+    const workspace = yield* checkpointWorkspace("agent-edit-account-queue");
+    const fixture = yield* reviewFixture("agent-edit-account-queue");
+    yield* Effect.gen(function* () {
+      const persistent = level("persistent");
+      const next = { ...target, options: [{ id: "reasoningEffort", value: "xhigh" }] };
+      const { o, worker, run } = yield* startSource(workspace, persistent);
+      yield* queueMessage("already submitted", persistent);
+      const before = yield* o.getThreadProjection(root);
+      const applied = yield* agentEdit(persistent, next, "agent-account");
+      assert.deepEqual(
+        applied.storedEvents.map(({ event }) => event.type),
+        ["thread.provider-switched", "turn-item.updated"],
+      );
+      assert.deepEqual((yield* o.getThreadProjection(root)).runs, before.runs);
+
+      const queuedStarted = yield* queuedRunStarts("already submitted");
+      yield* finishSourceTurn(fixture.completeSourceTurn, run.id);
+      yield* worker.drain();
+      yield* Fiber.join(queuedStarted).pipe(Effect.timeout("10 seconds"));
+      yield* worker.drain();
+      assert.lengthOf(fixture.sourceStarts, 2);
+      const during = (yield* o.getThreadProjection(root)).thread;
+      assert.deepEqual(during.modelSelection, next);
+      assert.equal(during.providerInstanceId, target.instanceId);
+
+      yield* finishSourceTurn(
+        fixture.completeSourceTurn,
+        runFor((yield* o.getThreadProjection(root)).runs, "already submitted").id,
+      );
+      yield* worker.drain();
+      yield* sendNextTurn;
+      yield* worker.drain();
+      assert.deepEqual(
+        fixture.sourceStarts.map((turn) => [turn.text, turn.selection]),
+        [
+          ["original work", persistent],
+          ["already submitted", persistent],
+        ],
+      );
+      assert.deepEqual(
+        (yield* Ref.get(fixture.captured)).map((turn) => [turn.text, turn.modelSelection]),
+        [["next turn", next]],
+      );
+      assert.deepEqual((yield* o.getThreadProjection(root)).thread.modelSelection, next);
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.scoped),
+);
+
+const resumeQueue = (id: string) =>
+  Orchestrator.OrchestratorV2.use((o) =>
+    o.dispatch({ type: "queue.resume", commandId: CommandId.make(id), threadId: root }),
+  );
+
+/** The destination adapter ends its turn on its own event stream, outside the effect worker. */
+const sendNextTurnToEnd = Effect.gen(function* () {
+  const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+  const ended = yield* watch(
+    (e) =>
+      e.type === "run.updated" &&
+      e.payload.userMessageId === "next turn" &&
+      (e.payload.status === "waiting" ||
+        e.payload.status === "completed" ||
+        e.payload.status === "failed"),
+  );
+  yield* sendNextTurn;
+  yield* worker.drain();
+  yield* Fiber.join(ended).pipe(Effect.timeout("10 seconds"));
+  yield* worker.drain();
+});
+
+/** Ends the source account's turn at a usage limit that resets in an hour. */
+const failSourceAtLimit = Effect.fnUntraced(function* (
+  failSourceTurn: Map<ThreadId, (failure: OrchestrationV2ProviderFailure) => Effect.Effect<void>>,
+  runId: string,
+) {
+  const failed = yield* watch(
+    (e) => e.type === "run.updated" && e.payload.id === runId && e.payload.status === "failed",
+  );
+  const resetAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+  yield* failSourceTurn.get(root)!({
+    class: "usage_limit",
+    message: "Usage limit",
+    code: null,
+    retryable: false,
+    resetAt,
+  });
+  yield* Fiber.join(failed).pipe(Effect.timeout("10 seconds"));
+  yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+});
+
+const stopAndHold = Orchestrator.OrchestratorV2.use((o) =>
+  o.dispatch({
+    type: "thread.stop",
+    commandId: CommandId.make("stop"),
+    threadId: root,
+    // This fixture has no delegated tasks to stop.
+    stopDelegatedTasks: false,
+  }),
+);
+
+it.live.each(["resume", "fresh turn, then resume"] as const)(
+  "a limit on the old account keeps its already-queued work after an MCP account change · %s",
+  (path) =>
+    Effect.gen(function* () {
+      const workspace = yield* checkpointWorkspace("agent-account-old-limit");
+      const fixture = yield* reviewFixture("agent-account-old-limit");
+      yield* Effect.gen(function* () {
+        const persistent = level("persistent");
+        const next = { ...target, options: [{ id: "reasoningEffort", value: "xhigh" }] };
+        const { o, worker, run } = yield* startSource(workspace, persistent);
+        yield* queueMessage("queued on the old account", persistent);
+        yield* agentEdit(persistent, next, "agent-account");
+        yield* failSourceAtLimit(fixture.failSourceTurn, run.id);
+        const limited = yield* o.getThreadProjection(root);
+        assert.equal(runFor(limited.runs, "queued on the old account").status, "queued");
+        assert.lengthOf(fixture.sourceStarts, 1);
+
+        if (path === "fresh turn, then resume") {
+          // The first turn on the new account starts past the old account's limit and
+          // resumes the old account's conversation, as the shared continuation group allows.
+          const native = limited.providerThreads.find(
+            (thread) => thread.providerInstanceId === old.instanceId,
+          )?.nativeThreadRef?.nativeId;
+          assert.isDefined(native);
+          yield* sendNextTurnToEnd;
+          const fresh = yield* o.getThreadProjection(root);
+          assert.deepEqual(
+            [
+              runFor(fresh.runs, "next turn").status,
+              runFor(fresh.runs, "next turn").providerInstanceId,
+            ],
+            ["completed", target.instanceId],
+          );
+          assert.deepEqual(
+            (yield* Ref.get(fixture.captured)).map((turn) => [
+              turn.text,
+              turn.modelSelection,
+              turn.nativeThreadId,
+            ]),
+            [["next turn", next, native]],
+          );
+        }
+
+        // A turn elsewhere does not clear the old account's limit for its own queued work.
+        yield* resumeQueue("resume").pipe(Effect.flip);
+        yield* worker.drain();
+        assert.lengthOf(fixture.sourceStarts, 1);
+        assert.equal(
+          runFor((yield* o.getThreadProjection(root)).runs, "queued on the old account").status,
+          "queued",
+        );
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "an unread steer moves to the new account and leaves the old account's queue at its limit",
+  () =>
+    Effect.gen(function* () {
+      const workspace = yield* checkpointWorkspace("agent-account-steer-limit");
+      const fixture = yield* reviewFixture("agent-account-steer-limit");
+      yield* Effect.gen(function* () {
+        const persistent = level("persistent");
+        const next = { ...target, options: [{ id: "reasoningEffort", value: "xhigh" }] };
+        const { o, worker, run } = yield* startSource(workspace, persistent);
+        yield* queueMessage("queued on the old account", persistent);
+        yield* agentEdit(persistent, next, "agent-account");
+        yield* o.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("steer"),
+          threadId: root,
+          messageId: MessageId.make("steer"),
+          text: "a steer the turn never read",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "steer",
+          createdBy: "user",
+          creationSource: "web",
+        });
+        // The turn ends at the limit before the steer reaches it, so the steer stays unread
+        // and goes back to the queue on the chat's new account.
+        const steerStarts = yield* watch(
+          (e) =>
+            (e.type === "run.created" || e.type === "run.updated") &&
+            e.payload.userMessageId === "steer" &&
+            e.payload.status === "starting",
+        );
+        const steerEnds = yield* watch(
+          (e) =>
+            e.type === "run.updated" &&
+            e.payload.userMessageId === "steer" &&
+            (e.payload.status === "waiting" ||
+              e.payload.status === "completed" ||
+              e.payload.status === "failed"),
+        );
+        yield* failSourceAtLimit(fixture.failSourceTurn, run.id);
+        yield* Fiber.join(steerStarts).pipe(Effect.timeout("10 seconds"));
+        yield* worker.drain();
+        yield* Fiber.join(steerEnds).pipe(Effect.timeout("10 seconds"));
+        yield* worker.drain();
+        const after = yield* o.getThreadProjection(root);
+        assert.deepEqual(
+          [runFor(after.runs, "steer").status, runFor(after.runs, "steer").providerInstanceId],
+          ["completed", target.instanceId],
+        );
+        assert.deepEqual(
+          (yield* Ref.get(fixture.captured)).map((turn) => [turn.text, turn.modelSelection]),
+          [["a steer the turn never read", next]],
+        );
+        // The steer's turn on the new account leaves the old account's work behind its own limit.
+        assert.lengthOf(fixture.sourceStarts, 1);
+        assert.equal(runFor(after.runs, "queued on the old account").status, "queued");
+        yield* resumeQueue("resume").pipe(Effect.flip);
+        yield* worker.drain();
+        assert.lengthOf(fixture.sourceStarts, 1);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped),
+);
+
+it.live.each(["old account's work next", "new account's work next"] as const)(
+  "a limit on the new account holds only its own queued work · %s",
+  (order) =>
+    Effect.gen(function* () {
+      const workspace = yield* checkpointWorkspace("agent-account-new-limit");
+      // Runs 1-3 are the original turn and the two queued messages; the fresh turn is run 4.
+      const fixture = yield* reviewFixture("agent-account-new-limit", {
+        limitedTargetRunOrdinals: new Set([4]),
+      });
+      yield* Effect.gen(function* () {
+        const persistent = level("persistent");
+        const next = { ...target, options: [{ id: "reasoningEffort", value: "xhigh" }] };
+        const { o, worker } = yield* startSource(workspace, persistent);
+        yield* queueMessage("queued on the old account", persistent);
+        yield* agentEdit(persistent, next, "agent-account");
+        yield* queueMessage("queued on the new account", next);
+        yield* stopAndHold;
+        yield* worker.drain();
+        const held = yield* o.getThreadProjection(root);
+        const oldWork = runFor(held.runs, "queued on the old account");
+        const newWork = runFor(held.runs, "queued on the new account");
+        if (order === "new account's work next")
+          yield* o.dispatch({
+            type: "queued-run.reorder",
+            commandId: CommandId.make("new-account-first"),
+            threadId: root,
+            runId: newWork.id,
+            beforeRunId: oldWork.id,
+          });
+        const oldWorkStarts = yield* queuedRunStarts("queued on the old account");
+        // A fresh send releases the held queue, starts first and stops at the new account's limit.
+        yield* sendNextTurnToEnd;
+        const fresh = runFor((yield* o.getThreadProjection(root)).runs, "next turn");
+        assert.deepEqual(
+          [fresh.status, fresh.ordinal, fresh.providerInstanceId],
+          ["failed", 4, target.instanceId],
+        );
+        assert.deepEqual(
+          (yield* Ref.get(fixture.captured)).map((turn) => turn.text),
+          ["next turn"],
+        );
+
+        if (order === "new account's work next") {
+          // The new account's own work waits for its limit, and so does what is queued behind it.
+          assert.equal((yield* o.getThreadShell(root))?.lastErrorClass, "usage_limit");
+          yield* resumeQueue("resume").pipe(Effect.flip);
+          yield* worker.drain();
+          assert.lengthOf(fixture.sourceStarts, 1);
+          assert.lengthOf(yield* Ref.get(fixture.captured), 1);
+          return;
+        }
+        // The old account's work is not behind the new account's limit.
+        yield* Fiber.join(oldWorkStarts).pipe(Effect.timeout("10 seconds"));
+        yield* worker.drain();
+        assert.deepEqual(
+          fixture.sourceStarts.map((turn) => [turn.text, turn.selection]),
+          [
+            ["original work", persistent],
+            ["queued on the old account", persistent],
+          ],
+        );
+        // Its success does not clear the new account's limit for the new account's work.
+        yield* finishSourceTurn(fixture.completeSourceTurn, oldWork.id);
+        yield* worker.drain();
+        yield* resumeQueue("resume").pipe(Effect.flip);
+        yield* worker.drain();
+        const after = yield* o.getThreadProjection(root);
+        assert.equal(runFor(after.runs, "queued on the old account").status, "completed");
+        assert.equal(runFor(after.runs, "queued on the new account").status, "queued");
+        assert.lengthOf(yield* Ref.get(fixture.captured), 1);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped),
+);
 
 it.live.each(["already queued", "sent after completion"])(
   "a completed source releases its queue while the move is still pending · %s",

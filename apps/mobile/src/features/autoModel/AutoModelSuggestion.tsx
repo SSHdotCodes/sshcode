@@ -84,7 +84,7 @@ export const AutoModelSuggestion = memo(
       text: props.text,
       attachmentCount: props.attachmentCount,
       selectionKey: selectionKeyOf(props.currentSelection),
-      evidenceKey: autoModelEvidenceKey(candidates, picks),
+      evidenceKey: useMemo(() => autoModelEvidenceKey(candidates, picks), [candidates, picks]),
       latest: {
         environmentId: props.environmentId,
         currentSelection: props.currentSelection,

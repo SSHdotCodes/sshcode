@@ -10,6 +10,11 @@ export const MESSAGE_PREVIEW_MAX_CHARS = 120;
 
 /** One plain line from a message's opening: markdown marks, code blocks and extra space removed. */
 export function messagePreviewLine(text: string): string | null {
+  return messagePreviewExcerpt(text, MESSAGE_PREVIEW_MAX_CHARS);
+}
+
+/** A longer, still bounded quote for surfaces with space for more than one line. */
+export function messagePreviewExcerpt(text: string, maxChars: number): string | null {
   const parts: string[] = [];
   let length = 0;
   let fenced = false;
@@ -40,11 +45,9 @@ export function messagePreviewLine(text: string): string | null {
     if (plain === "") continue;
     parts.push(plain);
     length += plain.length + 1;
-    if (length >= MESSAGE_PREVIEW_MAX_CHARS) break;
+    if (length >= maxChars) break;
   }
   if (parts.length === 0) return null;
   const line = parts.join(" ");
-  return line.length > MESSAGE_PREVIEW_MAX_CHARS
-    ? `${line.slice(0, MESSAGE_PREVIEW_MAX_CHARS - 1)}…`
-    : line;
+  return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
 }

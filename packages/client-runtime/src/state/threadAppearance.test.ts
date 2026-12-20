@@ -1,8 +1,10 @@
 import { expect, it } from "vite-plus/test";
 import { EnvironmentId, ThreadId, type ThreadAppearanceCommand } from "@t3tools/contracts";
+import { TITLE_COLORS } from "@t3tools/shared/titleLook";
 import { AtomRegistry } from "effect/reactivity";
 import {
   createUseThreadAppearance,
+  chosenThreadBackground,
   createPictureColorAtom,
   resolveThreadAppearance,
   thumbnailPictureColor,
@@ -76,6 +78,64 @@ it("binds Tower image URLs, sampled colors and upload commands to the same envir
     { type: "picture", commandId: "edit", picture: null },
     { type: "background", commandId: "edit", background: null },
   ]);
+});
+
+it("keeps the original header color and effect when the row changes", () => {
+  const useAppearance = createUseThreadAppearance({
+    useShell: () => ({
+      appearance: {
+        titleLook: "TWA121",
+        picture: { kind: "image", assetId: "logo", mimeType: "image/png" },
+        background: { color: "#123456", effect: "rain" },
+      },
+    }),
+    usePictureUrl: () => "https://example.test/logo.png",
+    usePictureColor: (source) => (source ? "#abcdef" : null),
+    useCanEdit: () => false,
+    useCommand: () => async () => {},
+    newId: () => "new",
+  });
+  const env = EnvironmentId.make("mac");
+  const chat = ThreadId.make("chat");
+  expect(useAppearance(env, chat).rowAuraProps).toMatchObject({
+    color: "#123456",
+    effectSetting: "rain",
+  });
+  expect(useAppearance(env, chat, "header").rowAuraProps).toEqual({
+    picture: "https://example.test/logo.png",
+    color: "#abcdef",
+    effectSetting: "auto",
+  });
+});
+
+it("keeps detailed tuning on automatic list rows only", () => {
+  const titleLook = "TWL212";
+  expect(chosenThreadBackground({ titleLook })).toMatchObject({
+    tuning: titleLook,
+    effect: "waves",
+    color: TITLE_COLORS.T.hex,
+  });
+  expect(
+    chosenThreadBackground({ titleLook, background: { color: "#123456", effect: "auto" } }).tuning,
+  ).toBeUndefined();
+  expect(
+    chosenThreadBackground({ titleLook, background: { color: "auto", effect: "prism" } }).tuning,
+  ).toBeUndefined();
+});
+it("gives manual color, effect and off separate precedence over the title suggestion", () => {
+  const automatic = { titleLook: "TW" };
+  const teal = TITLE_COLORS.T.hex;
+  expect(chosenThreadBackground(automatic)).toMatchObject({ color: teal, effect: "waves" });
+  expect(
+    chosenThreadBackground({ ...automatic, background: { color: "#fedcba", effect: "auto" } }),
+  ).toMatchObject({ color: "#fedcba", effect: "waves" });
+  expect(
+    chosenThreadBackground({ ...automatic, background: { color: "auto", effect: "rain" } }),
+  ).toMatchObject({ color: teal, effect: "rain" });
+  expect(
+    chosenThreadBackground({ ...automatic, background: { color: "auto", effect: "none" } }).effect,
+  ).toBe("none");
+  expect(chosenThreadBackground({ titleLook: "bad" })).toEqual(chosenThreadBackground(undefined));
 });
 
 it("samples a native thumbnail once across signed URLs and immutable revisions", async () => {

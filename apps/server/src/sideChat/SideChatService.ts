@@ -42,6 +42,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
@@ -160,6 +161,10 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+  const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const resolveSelection = Option.isSome(registry)
+    ? registry.value.resolveTurnModelSelection
+    : Effect.succeed;
   const runtimePolicies = yield* RuntimePolicy.RuntimePolicyV2;
   const crypto = yield* Crypto.Crypto;
   const fs = yield* FileSystem.FileSystem;
@@ -470,8 +475,9 @@ const make = Effect.gen(function* () {
     if (kind === null || adapter.openSideChat === undefined) {
       return yield* failed("unsupported-provider");
     }
+    const modelSelection = yield* resolveSelection(thread.modelSelection);
     const runtimePolicy = yield* runtimePolicies
-      .resolve({ thread, modelSelection: thread.modelSelection })
+      .resolve({ thread, modelSelection })
       .pipe(Effect.mapError((cause) => failed("failed", errorText(cause))));
     const boundProviderThread = providerThread;
     const liveRuntimeFor = (row: typeof boundProviderThread) =>
@@ -507,14 +513,15 @@ const make = Effect.gen(function* () {
                   providerInstanceId: adapter.instanceId,
                   providerSessionId: null,
                 };
+          const selection = yield* resolveSelection(latest.thread.modelSelection);
           const policy = yield* runtimePolicies.resolve({
             thread: latest.thread,
-            modelSelection: latest.thread.modelSelection,
+            modelSelection: selection,
           });
           const runtime = yield* liveRuntimeFor(row);
           return {
             providerThread: row,
-            modelSelection: latest.thread.modelSelection,
+            modelSelection: selection,
             runtimePolicy: policy,
             ...(runtime === undefined ? {} : { liveRuntime: runtime }),
           } satisfies ProviderAdapter.ProviderAdapterV2SideChatCurrent;
@@ -555,7 +562,7 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         isSubagent: thread.lineage.relationshipToParent === "subagent",
         providerThread,
-        modelSelection: thread.modelSelection,
+        modelSelection,
         runtimePolicy,
         ...(liveRuntime === undefined ? {} : { liveRuntime }),
         current,

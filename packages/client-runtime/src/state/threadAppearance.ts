@@ -10,6 +10,7 @@ import {
   type ScopedThreadRef,
   type AssetResource,
 } from "@t3tools/contracts";
+import { titleLook } from "@t3tools/shared/titleLook";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
@@ -19,6 +20,25 @@ type AppearanceFields = {
   readonly appearance?: ThreadAppearance | undefined;
   readonly detectedPicture?: DetectedThreadPicture | null | undefined;
 };
+
+/** Resolve the two Auto switches independently, without turning a suggestion into an edit. */
+export function chosenThreadBackground(appearance: ThreadAppearance | undefined) {
+  const suggested = titleLook(appearance?.titleLook);
+  const background = appearance?.background;
+  const color =
+    background?.color && background.color !== "auto" ? background.color : suggested?.color;
+  const effect =
+    background?.effect && background.effect !== "auto" ? background.effect : suggested?.effect;
+  // A manual field keeps its owner's hue and timing. Turn the richer
+  // suggestions back on only when both fields are on Auto.
+  const tuning =
+    suggested?.detail &&
+    (!background || (background.color === "auto" && background.effect === "auto"))
+      ? appearance?.titleLook
+      : undefined;
+  return { color, effect, suggested, ...(tuning ? { tuning } : {}) };
+}
+
 type AttachmentResource = Extract<AssetResource, { _tag: "attachment" }>;
 type PictureSource = NonNullable<Extract<ThreadAppearanceCommand, { type: "picture" }>["picture"]>;
 export type ThreadPictureInput =
@@ -119,7 +139,11 @@ export function createUseThreadAppearance(bindings: {
   }) => Promise<void>;
   newId(): string;
 }) {
-  return function useThreadAppearance(environmentId: EnvironmentId, threadId: ThreadId) {
+  return function useThreadAppearance(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    surface: "list" | "header" = "list",
+  ) {
     const shell = bindings.useShell({ environmentId, threadId });
     const thread = shell ?? {};
     const selected = displayPicture(thread);
@@ -142,8 +166,10 @@ export function createUseThreadAppearance(bindings: {
       });
     };
     const resolved = resolveThreadAppearance(thread, url);
+    // A saved row suggestion must not suppress sampling the original picture in the header.
+    const choice = chosenThreadBackground(surface === "header" ? undefined : thread.appearance);
     const sampled = bindings.usePictureColor(
-      selected.kind === "image" && !("color" in selected) && url
+      !choice.suggested && selected.kind === "image" && !("color" in selected) && url
         ? { assetId: selected.assetId, url, mimeType: selected.mimeType }
         : null,
     );
@@ -151,13 +177,15 @@ export function createUseThreadAppearance(bindings: {
       selected.kind === "image" && "color" in selected ? selected.color : sampled;
     return {
       ...resolved,
+      suggestedBackground: choice.suggested,
       picture:
         resolved.picture.kind === "image"
           ? { ...resolved.picture, color: pictureColor }
           : resolved.picture,
       rowAuraProps: {
-        effectSetting: resolved.background.effect,
-        color: resolved.background.color === "auto" ? pictureColor : resolved.background.color,
+        effectSetting: choice.effect ?? "auto",
+        ...(choice.tuning ? { tuning: choice.tuning } : {}),
+        color: choice.color ?? pictureColor,
         picture: url,
       },
       pictureSetting: thread.appearance?.picture ?? { kind: "auto" as const },

@@ -43,6 +43,9 @@ const harness = vi.hoisted(() => ({
   linkItems: [] as Array<{ id: string; label: string; icon: string }>,
   linkPicks: [] as string[],
   openedPeers: [] as string[],
+  chatMenuItems: [] as Array<Record<string, unknown>>,
+  chatMenuDelete: null as null | Record<string, unknown>,
+  chatMenuPicks: [] as string[],
 }));
 
 vi.mock("@react-navigation/native", () => {
@@ -103,6 +106,19 @@ vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
 }));
 vi.mock("../computer-use/useComputerUseStatus", () => ({
   useComputerUseStatus: () => null,
+}));
+vi.mock("./useSubagentTakeover", () => ({ useSubagentTakeover: () => null }));
+vi.mock("./CustomSnoozeSheet", () => ({ CustomSnoozeSheet: () => null }));
+vi.mock("./SubagentTakeoverSheet", () => ({ SubagentTakeoverSheet: () => null }));
+vi.mock("./useThreadChatMenu", () => ({
+  useThreadChatMenu: (_thread: unknown, enabled: boolean) => ({
+    items: enabled ? harness.chatMenuItems : [],
+    deleteItem: enabled ? harness.chatMenuDelete : null,
+    handle: (id: string) => harness.chatMenuPicks.push(id),
+    customSnoozeOpen: false,
+    closeCustomSnooze: () => {},
+    snoozeUntil: () => {},
+  }),
 }));
 vi.mock("../../state/entities", () => ({
   useThreadShell: () => harness.threadShell,
@@ -259,6 +275,9 @@ afterEach(() => {
   harness.linkItems = [];
   harness.linkPicks = [];
   harness.openedPeers = [];
+  harness.chatMenuItems = [];
+  harness.chatMenuDelete = null;
+  harness.chatMenuPicks = [];
 });
 
 describe("ThreadHeader", () => {
@@ -273,6 +292,56 @@ describe("ThreadHeader", () => {
     expect(menu?.menu.items.map((item) => item.label)).toEqual(["Archive"]);
     act(() => menu?.menu.items[0]?.onPress());
     expect(archive).toHaveBeenCalledOnce();
+  });
+  it("adds the chat's own actions as one section above Archive, and Delete after Archive", () => {
+    harness.chatMenuItems = [
+      { id: "pin", label: "Pin", icon: "pin" },
+      {
+        id: "auto-settle",
+        label: "Auto-settle",
+        items: [
+          { id: "auto-settle:enabled", label: "Enabled", checked: true },
+          { id: "auto-settle:disabled", label: "Disabled", checked: false },
+        ],
+      },
+    ];
+    harness.chatMenuDelete = { id: "delete", label: "Delete", destructive: true };
+    render(<Header gitStatus={null} onArchiveChat={() => {}} />);
+    type Entry = {
+      type: string;
+      label: string;
+      inline?: boolean;
+      state?: string;
+      destructive?: boolean;
+      onPress?: () => void;
+      items?: Entry[];
+    };
+    const menu = harness.renderedRightItems
+      .at(-1)
+      ?.find((item) => item.identifier === "thread-right-more") as
+      | { menu: { items: Entry[] } }
+      | undefined;
+    const items = menu?.menu.items ?? [];
+    expect(items.map((item) => item.label)).toEqual(["", "Archive", "Delete"]);
+    const section = items[0]!;
+    expect(section.type).toBe("submenu");
+    expect(section.inline).toBe(true);
+    expect(section.items?.map((item) => item.label)).toEqual(["Pin", "Auto-settle"]);
+    // The current Auto-settle choice is checked.
+    expect(section.items?.[1]?.items?.map((item) => item.state)).toEqual(["on", "off"]);
+    expect(items[2]?.destructive).toBe(true);
+    act(() => section.items?.[1]?.items?.[1]?.onPress?.());
+    act(() => items[2]?.onPress?.());
+    expect(harness.chatMenuPicks).toEqual(["auto-settle:disabled", "delete"]);
+  });
+  it("offers none of the chat's own actions where Archive is not offered", () => {
+    harness.chatMenuItems = [{ id: "pin", label: "Pin" }];
+    harness.chatMenuDelete = { id: "delete", label: "Delete", destructive: true };
+    render(<Header gitStatus={null} />);
+    const menu = harness.renderedRightItems
+      .at(-1)
+      ?.find((item) => item.identifier === "thread-right-more");
+    expect(menu).toBeUndefined();
   });
   it("updates native chrome when switching harnesses and clears overrides when disabled", () => {
     for (const driver of ["grok", "claudeAgent"]) {

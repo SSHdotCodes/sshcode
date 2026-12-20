@@ -6,7 +6,7 @@ import type { ConnectionAttemptError } from "../connection/model.ts";
 
 export type E2eSessionHandle = Pick<
   Extract<E2eClientEvent, { readonly type: "open" }>["session"],
-  "openStream"
+  "openStream" | "grantPreview"
 >;
 export type E2eStreamEvent = Extract<StreamSessionEvent, { readonly stream: EncryptedStream }>;
 type StreamListener = (event: E2eStreamEvent | { readonly type: "session-ended" }) => void;

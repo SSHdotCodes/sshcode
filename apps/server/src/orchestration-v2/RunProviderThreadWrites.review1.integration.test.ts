@@ -32,6 +32,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import { HttpServer } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as NetAddress from "effect/net/NetAddress";
@@ -164,6 +165,7 @@ function makeSharedTestLayer(input: {
     Layer.provide(Layer.merge(layerStores, layerSessionManager)),
   );
   const layerTurnStart = ProviderTurnStartService.layer.pipe(
+    Layer.provide(BackgroundCompactionService.layer),
     Layer.provide(
       Layer.mergeAll(
         layerHandoffBriefs,

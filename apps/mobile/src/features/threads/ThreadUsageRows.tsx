@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 import {
   AuthDiagnosticsReadScope,
@@ -20,6 +20,7 @@ import {
   remainingPercent,
 } from "@t3tools/shared/usageLimits";
 import { describeLimitForecast, usageWindowForecast } from "@t3tools/shared/usageLimitForecast";
+import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { useEnvironmentScope } from "../../state/session";
 import { useEnvironmentQuery } from "../../state/query";
@@ -29,11 +30,75 @@ import { serverEnvironment } from "../../state/server";
 export interface ThreadUsageContext {
   readonly usedTokens: number;
   readonly maxTokens?: number | null | undefined;
+  readonly autoCompactThreshold?: number | null | undefined;
+  readonly compactsAutomatically?: boolean | null | undefined;
 }
 
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const clockFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const clock = (ms: number) => clockFormatter.format(new Date(ms));
+
+// The Usage fold is the section's choice, not the chat's: it stays as the user left it
+// for every chat and each time the panel opens, until the app restarts.
+let usageFoldOpen = false;
+const usageFoldListeners = new Set<() => void>();
+const subscribeUsageFold = (listener: () => void) => {
+  usageFoldListeners.add(listener);
+  return () => void usageFoldListeners.delete(listener);
+};
+const readUsageFold = () => usageFoldOpen;
+function setUsageFoldOpen(open: boolean) {
+  usageFoldOpen = open;
+  for (const listener of usageFoldListeners) listener();
+}
+
+/** The chat's totals on one line; the rows behind it carry the rest. */
+function chatUsageSummary(
+  rows: ReadonlyArray<{ readonly label: string; readonly value: string }>,
+): string {
+  const value = (label: string) => rows.find((row) => row.label === label)?.value;
+  const tokens = value("Tokens");
+  const cost = value("Cost");
+  if (tokens !== undefined) return cost === undefined ? `${tokens} tokens` : `${tokens} · ${cost}`;
+  return rows[0] ? `${rows[0].label} ${rows[0].value}` : "";
+}
+
+/** One line for several rows. It keeps a row's height and touch area; a tap shows the rows. */
+function UsageFoldRow({
+  label,
+  value,
+  expanded,
+  onPress,
+}: {
+  readonly label: string;
+  readonly value: string;
+  readonly expanded: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${label}: ${value}`}
+      accessibilityHint="Shows tokens, cost and the chat's other totals"
+      accessibilityState={{ expanded }}
+      onPress={onPress}
+      hitSlop={4}
+      className="min-h-9 flex-row items-center gap-3 px-4"
+    >
+      <Text className="text-xs text-foreground-muted">{label}</Text>
+      <View className="min-w-6 flex-1" />
+      {/* Shrinks and wraps at large text sizes instead of pushing past the panel's edge. */}
+      <Text className="shrink text-right text-xs font-t3-medium tabular-nums text-foreground-muted">
+        {value}
+      </Text>
+      <SymbolView
+        name={expanded ? "chevron.up" : "chevron.down"}
+        size={10}
+        tintColorClassName="accent-icon-subtle"
+      />
+    </Pressable>
+  );
+}
 
 export function UsageRow({
   label,
@@ -151,6 +216,9 @@ export function ThreadChatUsageRows({
       : null,
   );
   const rows = result.data ? threadUsageRows(result.data, threadId, clock) : [];
+  const foldOpen = useSyncExternalStore(subscribeUsageFold, readUsageFold, readUsageFold);
+  // A lone stat needs no fold.
+  const folds = rows.length > 1;
   return (
     <>
       {context ? (
@@ -160,12 +228,23 @@ export function ThreadChatUsageRows({
           fill={context.maxTokens ? (context.usedTokens / context.maxTokens) * 100 : null}
           details={[
             `${formatCount(context.usedTokens)}${context.maxTokens ? ` of ${formatCount(context.maxTokens)}` : ""} tokens`,
+            ...(context.compactsAutomatically === false
+              ? ["Auto-compact is off"]
+              : context.autoCompactThreshold
+                ? ["Compacts at " + formatCount(context.autoCompactThreshold) + " tokens"]
+                : []),
           ]}
         />
       ) : null}
-      {rows.map((row) => (
-        <UsageRow key={row.label} {...row} />
-      ))}
+      {folds ? (
+        <UsageFoldRow
+          label="Usage"
+          value={chatUsageSummary(rows)}
+          expanded={foldOpen}
+          onPress={() => setUsageFoldOpen(!foldOpen)}
+        />
+      ) : null}
+      {folds && !foldOpen ? null : rows.map((row) => <UsageRow key={row.label} {...row} />)}
     </>
   );
 }

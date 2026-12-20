@@ -27,6 +27,7 @@ import {
   resolveSpawnCommand,
   withPathDirectoryListings,
 } from "@t3tools/shared/shell";
+import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
@@ -491,23 +492,19 @@ const buildAvailableEditors = Effect.fn("externalLauncher.buildAvailableEditors"
   never,
   FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner
 > {
-  const available: EditorId[] = [];
-
-  for (const editor of EDITORS) {
-    if (editor.commands === null) {
-      if ((yield* resolveUsableFileManagerCommand(platform, env)) !== undefined) {
-        available.push(editor.id);
-      }
-      continue;
-    }
-
-    const command = yield* resolveEditorCommand(editor, env);
-    if (Option.isSome(command)) {
-      available.push(editor.id);
-    }
-  }
-
-  return available;
+  // Probe a few editors at once. Preserve catalog order and each editor's
+  // own command precedence even if one directory is slow.
+  const available = yield* Effect.forEach(
+    EDITORS,
+    (editor) =>
+      editor.commands === null
+        ? resolveUsableFileManagerCommand(platform, env).pipe(
+            Effect.map((cmd) => cmd !== undefined),
+          )
+        : resolveEditorCommand(editor, env).pipe(Effect.map(Option.isSome)),
+    { concurrency: 4 },
+  );
+  return EDITORS.flatMap((editor, index) => (available[index] ? [editor.id] : []));
 });
 
 const resolveBrowserLaunch = Effect.fn("externalLauncher.resolveBrowserLaunch")(function* (
@@ -521,7 +518,24 @@ const resolveBrowserLaunch = Effect.fn("externalLauncher.resolveBrowserLaunch")(
 const resolveAvailableEditors = Effect.fn("externalLauncher.resolveAvailableEditors")(function* () {
   const platform = yield* HostProcess.Platform;
   const env = { ...(yield* readBrowserLaunchEnv), ...(yield* readCommandLookupEnv) };
-  return yield* buildAvailableEditors(platform, env).pipe(withPathDirectoryListings);
+  // This is one snapshot. A long PATH used to get a stat for every editor
+  // and the same Applications folders were listed repeatedly. Never reuse
+  // these probes for a launch or a later discovery pass.
+  const fs = yield* FileSystem.FileSystem;
+  const stats = yield* Cache.make({ capacity: 1024, lookup: (path: string) => fs.stat(path) });
+  const directories = yield* Cache.make({
+    capacity: 1024,
+    lookup: (path: string) => fs.readDirectory(path),
+  });
+  return yield* buildAvailableEditors(platform, env).pipe(
+    withPathDirectoryListings,
+    Effect.provideService(FileSystem.FileSystem, {
+      ...fs,
+      stat: (path) => Cache.get(stats, path),
+      readDirectory: (path, options) =>
+        options?.recursive ? fs.readDirectory(path, options) : Cache.get(directories, path),
+    }),
+  );
 });
 
 const resolveFileManagerRevealKind = Effect.fn("externalLauncher.resolveFileManagerRevealKind")(

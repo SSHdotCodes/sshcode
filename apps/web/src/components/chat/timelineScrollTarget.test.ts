@@ -4,7 +4,11 @@ import {
   createComposerScrollGestureState,
   recordComposerScrollGestureEvent,
 } from "./composerScrollGesture";
-import { createUpwardScrollDetector, isTimelineScrollTarget } from "./timelineScrollTarget";
+import {
+  createUpwardScrollDetector,
+  createUpwardWheelIntent,
+  isTimelineScrollTarget,
+} from "./timelineScrollTarget";
 
 class ScrollElement extends EventTarget {
   scrollTop = 0;
@@ -142,26 +146,76 @@ describe("timeline scroll targets", () => {
 });
 
 describe("timeline scroll follow opt-out", () => {
+  const reader = { readerInput: () => true };
+
   it("detects iframe-only upward scrolling after following streaming content", () => {
     const scrolledUp = createUpwardScrollDetector({ top: 1000, height: 1500 });
-    expect(scrolledUp({ top: 1000, height: 1800 })).toBe(false);
-    expect(scrolledUp({ top: 1300, height: 1800 })).toBe(false);
-    expect(scrolledUp({ top: 1200, height: 1700 })).toBe(false);
+    expect(scrolledUp({ top: 1000, height: 1800, ...reader })).toBe(false);
+    expect(scrolledUp({ top: 1300, height: 1800, ...reader })).toBe(false);
+    expect(scrolledUp({ top: 1200, height: 1700, ...reader })).toBe(false);
 
     // Sandboxed frames deliver no wheel or touch event to the parent timeline.
-    expect(scrolledUp({ top: 1199.5, height: 1700 })).toBe(false);
-    expect(scrolledUp({ top: 1199, height: 1700 })).toBe(false);
-    expect(scrolledUp({ top: 1198.5, height: 1700 })).toBe(true);
+    expect(scrolledUp({ top: 1199.5, height: 1700, ...reader })).toBe(false);
+    expect(scrolledUp({ top: 1199, height: 1700, ...reader })).toBe(false);
+    expect(scrolledUp({ top: 1198.5, height: 1700, ...reader })).toBe(true);
   });
 
   it("preserves upward new-turn positioning, then detects the reader leaving that anchor", () => {
     const scrolledUp = createUpwardScrollDetector({ top: 1400, height: 2400 });
     // The caller must distinguish its animated positioning from iframe scroll chaining.
-    const positioning = { top: 1200, height: 2400, programmatic: true };
+    const positioning = { top: 1200, height: 2400, programmatic: true, ...reader };
     expect(scrolledUp(positioning)).toBe(false);
     expect(scrolledUp({ ...positioning, top: 1100 })).toBe(false);
 
-    expect(scrolledUp({ top: 1100, height: 2400 })).toBe(false);
-    expect(scrolledUp({ top: 950, height: 2400 })).toBe(true);
+    expect(scrolledUp({ top: 1100, height: 2400, ...reader })).toBe(false);
+    expect(scrolledUp({ top: 950, height: 2400, ...reader })).toBe(true);
+  });
+
+  it("ignores the browser pulling the timeline up while rows re-measure", () => {
+    // Scroll events recorded in the QA sandbox while following a send: the
+    // content shrank for a few frames under a smooth follow scroll, and the
+    // browser later moved the scroll back to that shrink's clamp, with no
+    // reader input. At turn end the same happens as the working rows collapse.
+    const noReader = { readerInput: () => false };
+    const scrolledUp = createUpwardScrollDetector({ top: 1863, height: 2777 });
+    expect(scrolledUp({ top: 1864, height: 2702, ...noReader })).toBe(false);
+    expect(scrolledUp({ top: 1970, height: 2777, ...noReader })).toBe(false);
+    expect(scrolledUp({ top: 1954, height: 2777, ...noReader })).toBe(false);
+    expect(scrolledUp({ top: 1720, height: 2793, ...noReader })).toBe(false);
+
+    // The same movement chained out of a hovered or focused frame is the reader's.
+    const chained = createUpwardScrollDetector({ top: 1970, height: 2777 });
+    expect(chained({ top: 1954, height: 2777, ...reader })).toBe(true);
+  });
+});
+
+describe("createUpwardWheelIntent", () => {
+  const wheel = (deltaY: number, timeStamp: number, deltaMode = 0) => ({
+    deltaY,
+    deltaMode,
+    timeStamp,
+  });
+
+  it("ignores a brush of the trackpad but breaks on a real upward swipe", () => {
+    const intent = createUpwardWheelIntent();
+    expect(intent(wheel(-2, 0))).toBe(false);
+    expect(intent(wheel(-3, 16))).toBe(false);
+    // A swipe keeps adding up within the window.
+    expect(intent(wheel(-12, 32))).toBe(false);
+    expect(intent(wheel(-10, 48))).toBe(true);
+  });
+
+  it("breaks on the first event of a mouse notch or a line-mode wheel", () => {
+    expect(createUpwardWheelIntent()(wheel(-100, 0))).toBe(true);
+    expect(createUpwardWheelIntent()(wheel(-1, 0, 1))).toBe(true);
+  });
+
+  it("starts over after a pause or a downward wheel", () => {
+    const intent = createUpwardWheelIntent();
+    expect(intent(wheel(-20, 0))).toBe(false);
+    expect(intent(wheel(-20, 900))).toBe(false);
+    expect(intent(wheel(4, 910))).toBe(false);
+    expect(intent(wheel(-20, 920))).toBe(false);
+    expect(intent(wheel(-4, 930))).toBe(true);
   });
 });

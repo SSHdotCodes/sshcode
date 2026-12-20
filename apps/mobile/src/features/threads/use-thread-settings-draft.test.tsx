@@ -74,7 +74,10 @@ it("stages Ultrathink in the prompt and keeps effort IDs for ordinary choices", 
   act(() => draft.applyOptionChange("effort", "high"));
   act(() => draft.save(draft.runtimeMode));
   expect(onPromptChange).toHaveBeenLastCalledWith("Investigate the bug");
-  expect(onUpdateOptionSelections).toHaveBeenLastCalledWith([{ id: "effort", value: "high" }]);
+  expect(onUpdateOptionSelections).toHaveBeenLastCalledWith([{ id: "effort", value: "high" }], {
+    model: "current",
+    effort: { id: "effort", value: "high", pickedAt: expect.any(Number) },
+  });
 });
 afterEach(() => {
   act(() => root.unmount());
@@ -209,5 +212,20 @@ it("saves Default without an effort option and clears a typed effort prefix", ()
   act(() => draft.applyOptionChange("effort", ""));
   act(() => draft.save(draft.runtimeMode));
   expect(onPromptChange).toHaveBeenLastCalledWith("Check this");
-  expect(onUpdateOptionSelections).toHaveBeenLastCalledWith([]);
+  expect(onUpdateOptionSelections).toHaveBeenLastCalledWith([], {
+    model: "current",
+    effort: { id: "effort", value: null, pickedAt: expect.any(Number) },
+  });
+});
+
+it("timestamps the explicit effort tap, not opening or saving a chat with a native default", () => {
+  act(() => root.render(<Probe prompt="" existing />));
+  expect(onUpdateOptionSelections).not.toHaveBeenCalled();
+  act(() => draft.applyOptionChange("effort", "high"));
+  expect(onUpdateOptionSelections).toHaveBeenCalledWith([{ id: "effort", value: "high" }], {
+    model: "current",
+    effort: { id: "effort", value: "high", pickedAt: expect.any(Number) },
+  });
+  act(() => draft.save(draft.runtimeMode));
+  expect(onUpdateOptionSelections).toHaveBeenCalledTimes(1);
 });

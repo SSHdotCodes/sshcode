@@ -3,6 +3,16 @@ const TRAILING_BUTTONS_WIDTH = 160;
 /** One more header button, such as Recent searches: its 40 pt plus the gap to the next. */
 const EXTRA_BUTTON_WIDTH = 56;
 
+/** The persistent chat sidebar already owns a row of usage rings. Native
+ * primary columns use the home list instead and still need the accessory. */
+export function sidebarHasWorkspaceStatus(
+  nativeColumns: boolean,
+  split: boolean,
+  sidebarVisible: boolean,
+): boolean {
+  return !nativeColumns && split && sidebarVisible;
+}
+
 /**
  * The widest the root header's title may be. The title is a pressable view, so where it
  * reaches under a trailing button it takes that button's taps: every button beyond

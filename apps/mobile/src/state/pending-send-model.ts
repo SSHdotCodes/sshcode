@@ -29,8 +29,22 @@ export const PendingSendSchema = Schema.Union([
 ]);
 export type PendingSend = typeof PendingSendSchema.Type;
 
+// These are in-memory keys. Persisted command IDs and payloads stay unchanged.
+export const pendingEnvironmentPrefix = (environmentId: EnvironmentId) =>
+  `${encodeURIComponent(environmentId)}:`;
+export const pendingThreadKey = (environmentId: EnvironmentId, threadId: ThreadId) =>
+  `${pendingEnvironmentPrefix(environmentId)}${encodeURIComponent(threadId)}`;
+
 export function pendingSendKey(send: PendingSend): string {
-  return `${send.environmentId}:${send.threadId}:${send.kind}:${send.kind === "user-input" ? send.requestId : ""}`;
+  return `${pendingThreadKey(send.environmentId, send.threadId)}:${send.kind}:${send.kind === "user-input" ? send.requestId : ""}`;
+}
+
+export class PendingAnswerConflict extends Error {
+  constructor() {
+    super(
+      "An earlier answer is already waiting to send. Your changes are still in the question card.",
+    );
+  }
 }
 
 /**

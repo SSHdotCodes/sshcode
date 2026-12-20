@@ -13,6 +13,9 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as ServerConfig from "../config.ts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { makeWebhookCredentials } from "./WebhookCredentials.ts";
 
 export const PendingWebhookDelivery = Schema.Struct({
   deliveryId: ScheduledTaskWebhookDeliveryId,
@@ -37,6 +40,7 @@ export class ScheduledTaskState extends Context.Service<
   ScheduledTaskState,
   {
     readonly read: Effect.Effect<StoredState>;
+    readonly webhooks: ReturnType<typeof makeWebhookCredentials>;
     readonly update: (
       f: (state: StoredState) => StoredState,
     ) => Effect.Effect<StoredState, ScheduledTaskError>;
@@ -60,7 +64,9 @@ const make = Effect.gen(function* () {
   );
   const state = yield* Ref.make(initial);
   const lock = yield* Semaphore.make(1);
+  const secrets = yield* ServerSecretStore.make.pipe(Effect.provide(NodeCrypto.layer));
   return ScheduledTaskState.of({
+    webhooks: makeWebhookCredentials(secrets),
     read: Ref.get(state),
     update: (f) =>
       Effect.gen(function* () {

@@ -6,6 +6,7 @@ import {
   createInboxReturnTracker,
   failureNeedsYou,
   sortWorkingThreadsBySend,
+  sortInboxThreadsByReturn,
 } from "./threadInbox.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -193,4 +194,17 @@ describe("failureNeedsYou", () => {
     expect(failureNeedsYou(failed({ subagent: true, lastVisitedAt: null }), soon)).toBe(false);
     expect(failureNeedsYou(failed({ status: "completed", lastVisitedAt: null }), soon)).toBe(false);
   });
+});
+
+it("reorders unchanged rows when an observed return arrives and expires", () => {
+  const a = thread("a", false);
+  const b = thread("b", false);
+  const rows = [a, b];
+  expect(sortInboxThreadsByReturn(rows)).toEqual([a, b]);
+  expect(
+    sortInboxThreadsByReturn(rows, (t) =>
+      t === b ? Date.parse("2026-06-02T00:00:00Z") : undefined,
+    ),
+  ).toEqual([b, a]);
+  expect(sortInboxThreadsByReturn(rows)).toEqual([a, b]);
 });

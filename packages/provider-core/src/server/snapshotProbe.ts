@@ -13,6 +13,9 @@ import type {
   ServerProviderUsageLimits,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -20,6 +23,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveCommandPath } from "@t3tools/shared/shell";
 import { createProviderVersionAdvisory } from "./maintenanceResolver.ts";
 import { collectUint8StreamText } from "./collectStreamText.ts";
 
@@ -263,6 +267,9 @@ export function buildServerProvider(input: {
   slashCommands?: ReadonlyArray<ServerProviderSlashCommand>;
   skills?: ReadonlyArray<ServerProviderSkill>;
   probe: ProviderProbeResult;
+  nativeAutoCompactTokens?: ServerProvider["nativeAutoCompactTokens"];
+  desktopPlugins?: ServerProvider["desktopPlugins"];
+  homeInstructions?: ServerProvider["homeInstructions"];
 }): ServerProviderDraft {
   const versionAdvisory = input.driver
     ? createProviderVersionAdvisory({
@@ -273,6 +280,11 @@ export function buildServerProvider(input: {
     : undefined;
   return {
     displayName: input.presentation.displayName,
+    ...(input.desktopPlugins?.length ? { desktopPlugins: input.desktopPlugins } : {}),
+    ...(input.nativeAutoCompactTokens === undefined
+      ? {}
+      : { nativeAutoCompactTokens: input.nativeAutoCompactTokens }),
+    ...(input.homeInstructions === undefined ? {} : { homeInstructions: input.homeInstructions }),
     ...(typeof input.presentation.supportsConversationRollback === "boolean"
       ? { supportsConversationRollback: input.presentation.supportsConversationRollback }
       : {}),
@@ -313,3 +325,63 @@ export const collectStreamAsString = <E>(
   options?: { readonly maxBytes?: number | undefined },
 ): Effect.Effect<string, E> =>
   collectUint8StreamText({ stream, ...options }).pipe(Effect.map((collected) => collected.text));
+
+/** Longest a stat-keyed provider probe is reused while its backing files look unchanged. */
+export const PROVIDER_STAT_CACHE_MAX_AGE_MS = 5 * 60_000;
+
+/**
+ * Package installs pin mtimes and a freed inode is quickly reused, so a replaced
+ * file of the same size can match on mtime, size and inode; its creation time
+ * still differs.
+ */
+function formatStatInfo(info: FileSystem.File.Info): string {
+  return [
+    Option.getOrNull(info.mtime)?.getTime(),
+    info.size,
+    Option.getOrNull(info.ino),
+    Option.getOrNull(info.birthtime)?.getTime(),
+  ].join(":");
+}
+
+/**
+ * Fingerprint of a resolved CLI executable (`realPath`, mtime, size, inode), or
+ * `null` when the executable cannot be resolved or stat'd. Callers skip caching
+ * on `null` so missing or synthetic binaries always run their probe.
+ */
+export const statBinaryFingerprint = (
+  binaryPath: string,
+  env?: NodeJS.ProcessEnv,
+): Effect.Effect<string | null, never, FileSystem.FileSystem | Path.Path> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const resolved = yield* resolveCommandPath(binaryPath, env ? { env } : {});
+    if (resolved === null) return null;
+    const real = yield* fs.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
+    const info = yield* fs.stat(resolved);
+    return `${real}:${formatStatInfo(info)}`;
+  }).pipe(Effect.orElseSucceed(() => null));
+
+/**
+ * Fingerprint of a fixed list of config/auth paths. Missing paths contribute a
+ * stable marker so creating or deleting a file invalidates the cache on the
+ * next read; unexpected stat errors return `null` so callers bypass the cache.
+ */
+export const statPathsFingerprint = (
+  paths: ReadonlyArray<string>,
+): Effect.Effect<string | null, never, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const parts: Array<string> = [];
+    for (const filePath of paths) {
+      const part = yield* fs.stat(filePath).pipe(
+        Effect.map((info) => `E:${formatStatInfo(info)}`),
+        Effect.catch((error) =>
+          error instanceof PlatformError.PlatformError && error.reason._tag === "NotFound"
+            ? Effect.succeed("M")
+            : Effect.fail(error),
+        ),
+      );
+      parts.push(part);
+    }
+    return parts.join("|");
+  }).pipe(Effect.orElseSucceed(() => null));

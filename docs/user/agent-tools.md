@@ -46,10 +46,9 @@ An older environment shows an update prompt instead of tool controls. Read-only 
 
 Every agent can read an X post from its link (`read_x_post`) and search X (`search_x`). Agents are told to search X on their own, the way they use web search, for news, launches, reactions and anything recent; you do not have to ask for it. Reading needs no account or key.
 
-By default, `search_x` tries the X API first.
+**Grok Build searches first.** Switch on Grok and sign in under **Settings > Providers**. SSHCode alternates between enabled accounts and tries another account if one fails. Searches cover the last seven days by default. Use `deep: true` for older posts. A history search can return partial results if one time range fails.
 
-- **X API key (fast).** Save an X API Bearer Token for **All sessions** under the name `X_API_BEARER_TOKEN` in [API keys](api-keys.md). The API searches the last 7 days in about a second. If it finds nothing, the search ends there with “No posts in the last 7 days.” X bills each returned post, up to 10 per search.
-- **Grok Build (no key).** With Grok switched on and signed in, ask your agent to run `search_x` with `deep: true` for older posts. This goes straight to Grok and takes 1–4 minutes. SSHCode also uses Grok if there’s no API key or the API refuses the query or doesn’t respond.
+**The paid X API is optional.** To enable it as a backup, save an X API bearer token for **All sessions** as `X_API_BEARER_TOKEN` in [API keys](api-keys.md). SSHCode uses it only when no Grok searcher is enabled or all attempts fail. An empty or partial Grok answer never triggers a paid search. The backup requests one page of up to ten posts. Reading linked posts still uses X's free embed endpoints.
 
 A Grok search runs in Grok's strict sandbox from an empty folder with web fetch off. It cannot read your files, and SSHCode refuses any command or file request it makes.
 

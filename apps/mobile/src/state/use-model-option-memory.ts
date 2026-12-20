@@ -1,4 +1,5 @@
-import type { ProviderOptionSelection } from "@t3tools/contracts";
+import { rememberedOptionsForModel } from "@t3tools/shared/harnessDefaults";
+import type { ProviderOptionSelection, ProviderOptionDescriptor } from "@t3tools/contracts";
 import { appAtomRegistry } from "./atom-registry";
 import {
   modelOptionMemoryAtom,
@@ -73,9 +74,16 @@ export function withRememberedModelOptions<
     readonly model: string;
     readonly options?: ReadonlyArray<ProviderOptionSelection>;
   },
->(selection: T, explicitOptions?: ReadonlyArray<ProviderOptionSelection>): T {
+>(
+  selection: T,
+  explicitOptions?: ReadonlyArray<ProviderOptionSelection>,
+  descriptors?: ReadonlyArray<ProviderOptionDescriptor>,
+): T {
   if (explicitOptions !== undefined) return { ...selection, options: explicitOptions };
-  const remembered = rememberedModelOptions(selection.instanceId, selection.model);
+  const remembered = rememberedOptionsForModel(
+    descriptors,
+    rememberedModelOptions(selection.instanceId, selection.model),
+  );
   if (
     remembered === undefined ||
     JSON.stringify(remembered) === JSON.stringify(selection.options ?? [])

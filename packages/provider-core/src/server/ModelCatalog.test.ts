@@ -33,6 +33,22 @@ const prefixFamily: ModelCatalog.CatalogMatching = {
 };
 
 describe("classifyCatalogModels", () => {
+  it("passes release dates to both static and discovered models without rewriting ids", () => {
+    const entry = { ...catalogModel("model-next", "current"), releasedAt: "2026-10-05" };
+    const catalog = { models: [entry], defaultChatModel: undefined };
+    const offered = model({ slug: "vendor.model-next" });
+    const custom = model({ slug: "model-next", isCustom: true });
+    const classified = ModelCatalog.classifyCatalogModels([offered, custom], catalog, prefixFamily);
+    assert.deepStrictEqual(classified, [{ ...offered, releasedAt: entry.releasedAt }, custom]);
+    assert.strictEqual(
+      ModelCatalog.catalogServerModel(catalog, entry).releasedAt,
+      entry.releasedAt,
+    );
+    assert.deepStrictEqual(ModelCatalog.classifyCatalogModels(classified, undefined), [
+      offered,
+      custom,
+    ]);
+  });
   it("flags only known legacy models, clears stale flags, and skips custom models", () => {
     const catalog: ModelCatalog.ProviderCatalog = {
       models: [catalogModel("old-model", "legacy")],

@@ -85,9 +85,26 @@ export const ServerProviderAuth = Schema.Struct({
 });
 export type ServerProviderAuth = typeof ServerProviderAuth.Type;
 
+const ReferencePrice = Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100_000 }));
 export const ServerProviderModel = Schema.Struct({
+  /** Optional publisher reference, not the amount a subscription was charged. */
+  published: Schema.optionalKey(
+    Schema.Struct({
+      maker: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
+      prices: Schema.optionalKey(
+        Schema.Struct({
+          input: ReferencePrice,
+          output: ReferencePrice,
+          cachedInput: Schema.optionalKey(ReferencePrice),
+        }),
+      ),
+    }),
+  ),
   /** Durable family identity for catalogs whose model names do not identify their maker. */
   family: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+  /** The configured slug runs on the harness. Its target identifies the release in a picker. */
+  aliasFor: Schema.optionalKey(TrimmedNonEmptyString),
+  releasedAt: Schema.optionalKey(TrimmedNonEmptyString),
   slug: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   shortName: Schema.optional(TrimmedNonEmptyString),
@@ -245,7 +262,11 @@ export const ServerProviderUpdateStatus = Schema.Literals([
 ]);
 export type ServerProviderUpdateStatus = typeof ServerProviderUpdateStatus.Type;
 
+const UndoProviderUpdateId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/));
 export const ServerProviderUpdateState = Schema.Struct({
+  /** Opaque receipt for the current checked install on this computer. */
+  undoId: Schema.optionalKey(UndoProviderUpdateId),
+  previousVersion: Schema.optionalKey(TrimmedNonEmptyString),
   status: ServerProviderUpdateStatus,
   startedAt: Schema.NullOr(IsoDateTime),
   finishedAt: Schema.NullOr(IsoDateTime),
@@ -289,6 +310,31 @@ export type ServerProviderIncident = typeof ServerProviderIncident.Type;
 export const ServerProvider = Schema.Struct({
   // Fork defaults are projected onto native snapshots, never persisted in the provider cache.
   nativeModelDefaults: Schema.optional(HarnessModelDefaults),
+  /** Native launch settings at the last probe. Null means no explicit setting.
+   * Older servers and inconclusive probes omit the value. */
+  nativeAutoCompactTokens: Schema.optional(Schema.NullOr(PositiveInt)),
+  /** Local desktop integrations from the account's live Codex config.
+   * This list carries no launch parameters, filesystem paths, or permissions. */
+  desktopPlugins: Schema.optional(
+    Schema.Array(
+      Schema.Literals([
+        "browser",
+        "messages",
+        "codex-app-tools",
+        "computer-use",
+        "unified-computer-use",
+      ]),
+    ),
+  ),
+  homeInstructions: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        name: TrimmedNonEmptyString,
+        signature: Schema.NullOr(TrimmedNonEmptyString),
+        machineNote: Schema.Boolean,
+      }),
+    ),
+  ),
   isHarnessDefault: Schema.optional(Schema.Boolean),
   // Routing key for the configured instance this snapshot represents. This
   // is the only stable identity consumers may use for provider routing.
@@ -369,6 +415,8 @@ export const ServerProvider = Schema.Struct({
   usageLimits: Schema.optional(ServerProviderUsageLimits),
   versionAdvisory: Schema.optionalKey(ServerProviderVersionAdvisory),
   compatibilityAdvisory: Schema.optionalKey(ServerProviderCompatibilityAdvisory),
+  /** A paired computer handles routine updates without a launch prompt. */
+  automaticUpdates: Schema.optionalKey(Schema.Boolean),
   updateState: Schema.optionalKey(ServerProviderUpdateState),
   recentFailure: Schema.optionalKey(ServerProviderRecentFailure),
   /** Open incident on the provider's public status feed; absent while none is open or feed checking is off. */
@@ -1124,6 +1172,7 @@ export const ServerProviderUpdatedPayload = Schema.Struct({
 export type ServerProviderUpdatedPayload = typeof ServerProviderUpdatedPayload.Type;
 
 export const ServerProviderUpdateInput = Schema.Struct({
+  undoId: Schema.optionalKey(UndoProviderUpdateId),
   provider: ProviderDriverKind,
   targetVersion: Schema.optionalKey(TrimmedNonEmptyString),
   instanceId: Schema.optionalKey(ProviderInstanceId),

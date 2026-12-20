@@ -11,6 +11,7 @@ import * as AgentToolPolicy from "../mcp/AgentToolPolicy.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import {
+  privateToolChat,
   registerThreadLinkAndLineageCheck,
   resetBotsRuntimeForTests,
   setBotThreads,
@@ -27,6 +28,38 @@ const visible = (name: string, threadId: string) =>
 
 describe("bot tool visibility", () => {
   afterEach(() => resetBotsRuntimeForTests());
+  it("requires a live, entirely private local chain before giving a tool access", () => {
+    const live = new Set(["root", "child", "remote", "orphan", "grandchild", "fork"]);
+    const parent = new Map([
+      ["child", "root"],
+      ["remote", "unknown"],
+      ["grandchild", "child"],
+      ["fork", "root"],
+      ["orphan", "gone"],
+    ]);
+    let linked = false;
+    expect(privateToolChat("root")).toBe(false);
+    registerThreadLinkAndLineageCheck({
+      isLive: (id) => live.has(id),
+      isLinked: (id) => id === "root" && linked,
+      lineageOf: (id) =>
+        parent.has(id)
+          ? {
+              parentThreadId: parent.get(id)!,
+              relationshipToParent: id === "fork" ? "fork" : "subagent",
+              ...(id === "remote" ? { parentEnvironmentId: "paired" } : {}),
+            }
+          : undefined,
+    });
+    expect(privateToolChat("grandchild")).toBe(true);
+    for (const id of ["orphan", "remote", "unknown"]) expect(privateToolChat(id)).toBe(false);
+    linked = true;
+    expect(privateToolChat("fork")).toBe(false);
+    expect(privateToolChat("grandchild")).toBe(false);
+    linked = false;
+    live.delete("child");
+    expect(privateToolChat("grandchild")).toBe(false);
+  });
 
   it("lists bot tools only in a bot's chat and message_bot only elsewhere", () => {
     setBotThreads({
@@ -117,6 +150,7 @@ describe("bot tool visibility", () => {
         ["linked-fork", { parentThreadId: "linked-root", relationshipToParent: "fork" }],
       ]);
       registerThreadLinkAndLineageCheck({
+        isLive: () => true,
         isLinked: (id) => linkedIds.has(id),
         lineageOf: (id) => lineages.get(id),
       });

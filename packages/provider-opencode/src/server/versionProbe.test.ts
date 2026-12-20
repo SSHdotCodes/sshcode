@@ -3,11 +3,14 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+import { makeOpenCode2ModelLoader, OPENCODE_2_CATALOG_CACHE_MAX_AGE_MS } from "./status.ts";
 import {
   classifyOpenCodeCliVersion,
   makeOpenCodeRuntimeProbe,
+  OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS,
   probeOpenCodeRuntime,
 } from "./versionProbe.ts";
 import {
@@ -207,6 +210,90 @@ describe("OpenCode version probe", () => {
       // A status refresh re-probes, so an in-place downgrade or upgrade re-routes.
       assert.strictEqual((yield* probe.refresh).generation, "v1");
       assert.strictEqual((yield* probe.get).generation, "v1");
+      assert.strictEqual(calls, 3);
+    }),
+  );
+
+  it.effect("reuses binary probe while stat is unchanged and re-probes on stat change or max age", () =>
+    Effect.gen(function* () {
+      let fingerprint: string | null = "/bin/opencode:100:50:1";
+      let version = "opencode v2.0.18\n";
+      let calls = 0;
+      const runtime = {
+        runOpenCodeCommand: () => {
+          calls += 1;
+          return Effect.succeed({ stdout: version, stderr: "", code: 0 });
+        },
+      } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
+
+      const probe = yield* makeOpenCodeRuntimeProbe(
+        probeOpenCodeRuntime({ binaryPath: "opencode", serverUrl: "", serverPassword: "" }).pipe(
+          Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP")),
+          ),
+        ),
+        { statKey: Effect.sync(() => fingerprint) },
+      );
+
+      assert.strictEqual((yield* probe.refresh).version, "2.0.18");
+      assert.strictEqual(calls, 1);
+
+      // Unchanged binary stat within max age does not spawn again.
+      yield* TestClock.adjust(`${OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS - 1_000} millis`);
+      assert.strictEqual((yield* probe.refresh).version, "2.0.18");
+      assert.strictEqual(calls, 1);
+
+      // An in-place upgrade changes stat and re-probes immediately.
+      fingerprint = "/bin/opencode:200:52:2";
+      version = "opencode v2.1.0\n";
+      assert.strictEqual((yield* probe.refresh).version, "2.1.0");
+      assert.strictEqual(calls, 2);
+
+      // After max age with unchanged stat, one verification probe runs.
+      yield* TestClock.adjust(`${OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS} millis`);
+      assert.strictEqual((yield* probe.refresh).version, "2.1.0");
+      assert.strictEqual(calls, 3);
+    }),
+  );
+
+  it.effect("reuses OpenCode 2 catalog while backing file stat is unchanged, re-reads on change or max age", () =>
+    Effect.gen(function* () {
+      let fingerprint: string | null = "0:/bin/opencode:1|M";
+      let calls = 0;
+      let models = [{ providerID: "opencode", id: "m1", name: "Model 1", variants: [] }];
+      const load = yield* makeOpenCode2ModelLoader(
+        Effect.sync(() => {
+          calls += 1;
+          return models;
+        }),
+        { statKey: Effect.sync(() => fingerprint) },
+      );
+
+      const first = yield* load;
+      assert.isTrue(first.fresh);
+      assert.strictEqual(first.models.length, 1);
+      assert.strictEqual(calls, 1);
+
+      yield* TestClock.adjust(`${OPENCODE_2_CATALOG_CACHE_MAX_AGE_MS - 1_000} millis`);
+      const cached = yield* load;
+      assert.isTrue(cached.fresh);
+      assert.strictEqual(calls, 1);
+
+      // Sign-in or config edit changes stat -> immediately re-reads catalog.
+      fingerprint = "0:/bin/opencode:1|E:200:42:9";
+      models = [
+        ...models,
+        { providerID: "opencode", id: "m2", name: "Model 2", variants: [] },
+      ];
+      const updated = yield* load;
+      assert.strictEqual(updated.models.length, 2);
+      assert.strictEqual(calls, 2);
+
+      // Max age expiry re-reads once even when stat stayed identical.
+      yield* TestClock.adjust(`${OPENCODE_2_CATALOG_CACHE_MAX_AGE_MS} millis`);
+      yield* load;
       assert.strictEqual(calls, 3);
     }),
   );

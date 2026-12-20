@@ -1,5 +1,6 @@
 import {
-  clampedPositiveInt,
+  AgentQueueInput,
+  AgentQueueResult,
   ScheduledTaskId,
   ScheduledTask,
   OrchestrationSearchThreadsInput,
@@ -17,7 +18,6 @@ import {
   OrchestrationV2DispatchCommandResult,
   OrchestratorMcpThreadReference,
   ThreadId,
-  RunId,
   NonNegativeInt,
   ProjectId,
 } from "@t3tools/contracts";
@@ -73,52 +73,30 @@ const commandTool = {
     Crypto.Crypto,
   ],
 };
-const queueEntry = Schema.Struct({
-  queuedRunId: RunId,
-  text: Schema.String,
-  truncated: Schema.Boolean,
-});
-const QUEUE_READ_ACTIONS = ["list", "read"] as const;
 const QueueTool = Tool.make("t3_queue", {
   ...commandTool,
   description:
-    "Manage a thread's queued messages. Omit `threadId` for this thread. list: send order, paged by `cursor` and `limit`. read: up to 16,000 chars of one. edit: replace its `text`; attachments stay. cancel. reorder: before `beforeRunId`, or to the end with null. promote_to_steer: send it now as steering to active `targetRunId`. Writes fail once the run is no longer queued.",
-  parameters: Schema.Struct({
-    action: Schema.Literals([
-      ...QUEUE_READ_ACTIONS,
-      "edit",
-      "cancel",
-      "reorder",
-      "promote_to_steer",
-    ]),
-    threadId: Schema.optional(OrchestratorMcpThreadReference),
-    queuedRunId: Schema.optional(RunId),
-    text: Schema.optional(Schema.String.check(Schema.isMaxLength(100000))),
-    beforeRunId: Schema.optional(Schema.NullOr(RunId)),
-    targetRunId: Schema.optional(RunId),
-    cursor: Schema.optional(NonNegativeInt),
-    limit: Schema.optional(clampedPositiveInt(100)),
-  }),
-  success: Schema.Union([
-    Schema.Struct({ items: Schema.Array(queueEntry), nextCursor: Schema.NullOr(NonNegativeInt) }),
-    queueEntry,
-    OrchestrationV2DispatchCommandResult,
-  ]),
+    "Manage messages your chat queued on this or the paired computer. Omit threadId for this chat. List by position and age, page with cursor and limit. Read up to 16,000 characters. Edit text while keeping attachments. Cancel, reorder before your beforeRunId or use null for the end. promote_to_steer delivers now to the active turn, optionally matching targetRunId. Pass queuedRunId from list. Writes fail when the message has left the queue.",
+  parameters: AgentQueueInput,
+  success: AgentQueueResult,
 }).annotate(Tool.Destructive, true);
 
 const requestTarget = {
   threadId: Schema.optional(OrchestratorMcpThreadReference),
   requestId: RuntimeRequestId,
 };
+// A picture is its file name: the user sees it on the card.
 const question = Schema.Struct({
   id: Schema.String,
   header: Schema.String,
   question: Schema.String,
+  image: Schema.optional(Schema.String),
   options: Schema.Array(
     Schema.Struct({
       label: Schema.String,
       description: Schema.String,
       value: Schema.optional(Schema.String),
+      image: Schema.optional(Schema.String),
     }),
   ),
   multiSelect: Schema.optional(Schema.Boolean),
@@ -131,8 +109,7 @@ const pendingRequest = Schema.Struct({
 });
 const PendingRequestListTool = Tool.make("t3_pending_request_list", {
   ...commandTool,
-  description:
-    "List pending user questions in a thread. Omit threadId for this thread. Approval requests are not included.",
+  description: "List pending user questions in a thread. Default this thread; excludes approvals.",
   parameters: Schema.Struct({ threadId: Schema.optional(OrchestratorMcpThreadReference) }),
   success: Schema.Struct({ requestIds: Schema.Array(RuntimeRequestId) }),
 })
@@ -140,8 +117,7 @@ const PendingRequestListTool = Tool.make("t3_pending_request_list", {
   .annotate(Tool.Destructive, false);
 const PendingRequestReadTool = Tool.make("t3_pending_request_read", {
   ...commandTool,
-  description:
-    "Read a pending user question. Answer with t3_pending_request_respond; existing live or message response handling is used.",
+  description: "Read a pending user question. Answer via t3_pending_request_respond.",
   parameters: Schema.Struct(requestTarget),
   success: pendingRequest,
 })
@@ -149,8 +125,7 @@ const PendingRequestReadTool = Tool.make("t3_pending_request_read", {
   .annotate(Tool.Destructive, false);
 const PendingRequestRespondTool = Tool.make("t3_pending_request_respond", {
   ...commandTool,
-  description:
-    "Answer a pending user-input request using the existing runtime response command. This cannot approve a permission request.",
+  description: "Answer a pending user question. Cannot approve permission requests.",
   parameters: Schema.Struct({ ...requestTarget, answers: ProviderUserInputAnswers }),
 })
   .annotate(Tool.Destructive, true)

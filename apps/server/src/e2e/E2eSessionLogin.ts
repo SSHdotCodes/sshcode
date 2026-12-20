@@ -28,6 +28,7 @@ import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { ownerKeyRemoved } from "../auth/TrustedOwnerKeys.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import { E2E_SOCKET_PATH, type SessionCredential, type SessionLogin } from "./E2eSocket.ts";
 
@@ -93,6 +94,15 @@ export const authenticate = (
       invalidated: sessions
         .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
         // A login that can no longer be checked ends like a revoked one.
-        .pipe(Effect.orElseSucceed(() => undefined)),
+        .pipe(
+          Effect.orElseSucceed(() => undefined),
+          // An owner phone's encrypted socket and its viewers end when its key is removed,
+          // whichever session it is on (renewed sessions included).
+          Effect.raceFirst(
+            session.subject === "cloud-connect"
+              ? ownerKeyRemoved(session.proofKeyThumbprint)
+              : Effect.never,
+          ),
+        ),
     } satisfies SessionLogin;
   });

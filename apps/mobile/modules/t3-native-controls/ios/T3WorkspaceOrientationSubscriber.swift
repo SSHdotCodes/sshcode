@@ -3,6 +3,7 @@ import ExpoModulesCore
 import Foundation
 import Security
 import UIKit
+import UserNotifications
 
 /// Caches cold-launch URL and protected-data readiness from UIKit lifecycle callbacks so JS can
 /// read both synchronously without an async main-actor round-trip or deadlocking on main.sync.
@@ -31,6 +32,9 @@ final class T3LaunchState: @unchecked Sendable {
     }
     if needsObservers {
       installObservers()
+      if available && ProcessInfo.processInfo.environment["ActivePrewarm"] != "1" {
+        T3BuildExpiryWarning.checkInBackground()
+      }
     }
   }
 
@@ -86,6 +90,15 @@ final class T3LaunchState: @unchecked Sendable {
       self.lock.withLock {
         self.protectedDataAvailable = true
       }
+      T3BuildExpiryWarning.checkInBackground()
+    }
+    // This notification also reaches scene-based apps on a warm return from iOS Settings.
+    let becameActive = center.addObserver(
+      forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      if self?.isProtectedDataAvailableSync() == true {
+        T3BuildExpiryWarning.checkInBackground()
+      }
     }
     let willBecomeUnavailable = center.addObserver(
       forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
@@ -99,10 +112,11 @@ final class T3LaunchState: @unchecked Sendable {
     }
     lock.withLock {
       if observers.isEmpty {
-        observers = [becameAvailable, willBecomeUnavailable]
+        observers = [becameAvailable, willBecomeUnavailable, becameActive]
       } else {
         center.removeObserver(becameAvailable)
         center.removeObserver(willBecomeUnavailable)
+        center.removeObserver(becameActive)
       }
     }
   }
@@ -218,6 +232,167 @@ public final class T3BackgroundGraceSubscriber: ExpoAppDelegateSubscriber {
     guard task != .invalid else { return }
     application.endBackgroundTask(task)
     task = .invalid
+  }
+}
+
+/// Warns once, two days ahead, before iOS stops opening this build because its provisioning
+/// profile expires. It reads only this app's own bundle, off the main thread; never asks for
+/// notification permission; logs nothing; and keeps one request under a stable identifier that
+/// the next renewed build replaces when it is first opened.
+actor T3BuildExpiryWarning {
+  static let shared = T3BuildExpiryWarning()
+
+  private static let identifier = "t3.build-expiry-warning"
+  private static let handledKey = "T3BuildExpiryWarningHandled"
+  private static let statusKey = "T3BuildExpiryWarningStatus"
+  private var checking: Task<String, Never>?
+
+  static func checkInBackground() {
+    Task(priority: .utility) { _ = await shared.refresh() }
+  }
+
+  func refresh() async -> String {
+    if let checking { return await checking.value }
+    let task = Task { await Self.check() }
+    checking = task
+    let status = await task.value
+    // Store only the local outcome. A missing receipt used to mean any of six things.
+    UserDefaults.standard.set(status, forKey: Self.statusKey)
+    checking = nil
+    return status
+  }
+
+  private static func check() async -> String {
+    let defaults = UserDefaults.standard
+    let handled = defaults.object(forKey: handledKey) as? Date
+    let bundle = Bundle.main.bundleURL
+    // Never cache a failed read across an unlock.
+    let expiry = T3BuildExpiry.earliestExpiry(appBundle: bundle)
+    if expiry == nil && FileManager.default.fileExists(atPath: bundle.appendingPathComponent("embedded.mobileprovision").path) {
+      return "unreadable"
+    }
+    if let handled, handled != expiry {
+      let center = UNUserNotificationCenter.current()
+      center.removePendingNotificationRequests(withIdentifiers: [identifier])
+      center.removeDeliveredNotifications(withIdentifiers: [identifier])
+      defaults.removeObject(forKey: handledKey)
+    }
+    guard let expiry else { return "noProfile" }
+    let center = UNUserNotificationCenter.current()
+    let settings = await center.notificationSettings()
+    switch settings.authorizationStatus {
+    case .notDetermined: return "needsPermission"
+    case .denied: return "denied"
+    case .authorized, .provisional, .ephemeral: break
+    @unknown default: return "unavailable"
+    }
+    let pending = await center.pendingNotificationRequests().contains { $0.identifier == identifier }
+    let now = Date()
+    switch T3BuildExpiry.plan(expiry: expiry, handled: handled, pending: pending, now: now) {
+    case .scheduled: return "scheduled"
+    case .pastDue: return "pastDue"
+    case .schedule(let fireDate):
+      let content = UNMutableNotificationContent()
+      content.title = T3BuildExpiry.title
+      content.body = T3BuildExpiry.message(expiry: expiry)
+      content.sound = .default
+      let trigger = UNTimeIntervalNotificationTrigger(
+        timeInterval: max(1, fireDate.timeIntervalSinceNow), repeats: false
+      )
+      do {
+        try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
+        guard await center.pendingNotificationRequests().contains(where: { $0.identifier == identifier }) else {
+          return "failed"
+        }
+        defaults.set(expiry, forKey: handledKey)
+        return "scheduled"
+      } catch {
+        return "failed"
+      }
+    }
+  }
+}
+
+/// Foundation-only expiry rules, compiled on the host by scripts/build-expiry-warning.test.ts.
+enum T3BuildExpiry {
+  static let warningLead: TimeInterval = 48 * 60 * 60
+  // Inside the last two days, warn a minute after the user opens the app rather than mid-launch.
+  static let lateDelay: TimeInterval = 60
+  static let maxProfileBytes = 512 * 1024
+  static let maxExtensions = 16
+  static let title = "Development build expires soon"
+
+  /// Earliest expiry across the app's own profile and its bundled extensions' profiles, or nil
+  /// when the app carries none (App Store, TestFlight and simulator builds).
+  static func earliestExpiry(appBundle: URL) -> Date? {
+    guard var earliest = readExpiry(bundle: appBundle) else { return nil }
+    for folder in ["PlugIns", "Extensions"] {
+      let items = (try? FileManager.default.contentsOfDirectory(
+        at: appBundle.appendingPathComponent(folder, isDirectory: true),
+        includingPropertiesForKeys: nil
+      )) ?? []
+      for item in items.filter({ $0.pathExtension == "appex" }).prefix(maxExtensions) {
+        if let expiry = readExpiry(bundle: item), expiry < earliest {
+          earliest = expiry
+        }
+      }
+    }
+    return earliest
+  }
+
+  /// Reads ExpirationDate from the XML plist inside a profile's CMS envelope. iOS verified the
+  /// signature at launch; nothing else from the profile leaves this function.
+  static func profileExpiry(_ data: Data) -> Date? {
+    guard
+      data.count <= maxProfileBytes,
+      let start = data.range(of: Data("<?xml".utf8)),
+      let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+      let plist = try? PropertyListSerialization.propertyList(
+        from: data.subdata(in: start.lowerBound..<end.upperBound),
+        format: nil
+      ) as? [String: Any]
+    else { return nil }
+    return plist["ExpirationDate"] as? Date
+  }
+
+  /// When to warn about `expiry`: two days ahead, or shortly after opening once inside that
+  /// window. Nil when a warning could no longer arrive before the build stops opening.
+  static func warningDate(expiry: Date, now: Date) -> Date? {
+    let due = expiry.addingTimeInterval(-warningLead)
+    if due > now { return due }
+    let soon = now.addingTimeInterval(lateDelay)
+    return soon < expiry ? soon : nil
+  }
+
+  enum Plan: Equatable {
+    case scheduled
+    case pastDue
+    case schedule(Date)
+  }
+
+  static func plan(expiry: Date, handled: Date?, pending: Bool, now: Date) -> Plan {
+    if expiry == handled {
+      if pending { return .scheduled }
+      // Before the due date a missing request was dropped. After it, avoid a second alert.
+      if expiry.timeIntervalSince(now) <= warningLead { return .pastDue }
+    }
+    guard let fire = warningDate(expiry: expiry, now: now) else { return .pastDue }
+    return .schedule(fire)
+  }
+
+  /// Body text with the expiry day and time in the device's locale, calendar and time zone.
+  static func message(expiry: Date, style: Date.FormatStyle = Date.FormatStyle()) -> String {
+    let when = expiry.formatted(style.weekday(.abbreviated).month(.abbreviated).day().hour().minute())
+    return "This build stops opening \(when). Renew it before then."
+  }
+
+  private static func readExpiry(bundle: URL) -> Date? {
+    guard let handle = try? FileHandle(forReadingFrom: bundle.appendingPathComponent("embedded.mobileprovision")) else {
+      return nil
+    }
+    defer { try? handle.close() }
+    guard let data = try? handle.read(upToCount: maxProfileBytes + 1) else { return nil }
+    return profileExpiry(data)
   }
 }
 

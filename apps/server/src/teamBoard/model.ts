@@ -1,6 +1,7 @@
 import { TeamBoardError } from "@t3tools/contracts";
 import type {
   NodeId,
+  OrchestrationV2ThreadShell,
   RunId,
   TeamBoardFile,
   TeamBoardPost,
@@ -11,6 +12,14 @@ import { TEAM_BOARD_CLAUSE_START } from "@t3tools/shared/teamBoardNote";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+
+/** Also covers tasks created before board preference was recorded in the lineage. */
+export const participatesInTeamBoard = (
+  thread: Pick<OrchestrationV2ThreadShell, "lineage" | "worktreePath">,
+) =>
+  thread.lineage.relationshipToParent !== "subagent" ||
+  (thread.lineage.parentEnvironmentId === undefined &&
+    (thread.lineage.teamBoard ?? thread.worktreePath === null));
 
 export const POST_LIMIT = 300;
 export const RETENTION_MS = 30 * 24 * 60 * 60_000;

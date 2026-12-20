@@ -95,7 +95,7 @@ export type RouterMethod = "*" | "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "
  * The listener a route is served on. The gate runs on `main` only; the control
  * listener (E0c) and the T3 Connect CLI login callback are separate servers.
  */
-export type RouteListener = "main" | "control" | "cli-login-callback";
+export type RouteListener = "main" | "control" | "cli-login-callback" | "tool-gate";
 
 /** One router call site (or middleware) that serves the entries pointing at it. */
 export interface RouteRegistration {
@@ -350,6 +350,12 @@ export const ROUTE_REGISTRATIONS = {
     id: "controlListener",
     file: "control/ControlRoutes.ts",
     listener: "control",
+    kind: "listener",
+  },
+  toolGateListener: {
+    id: "toolGateListener",
+    file: "secrets/ToolGate.ts",
+    listener: "tool-gate",
     kind: "listener",
   },
 } as const satisfies Record<string, RouteRegistration>;
@@ -965,6 +971,26 @@ const controlEntry = (
  * credential boundary. Control paths mirror `ControlRoutes.ts`.
  */
 export const OTHER_LISTENER_ENTRIES: ReadonlyArray<RouteEntry> = [
+  {
+    id: "toolGate.stream",
+    registration: "toolGateListener",
+    methods: ["GET"],
+    path: "/connect",
+    auth: "Direct loopback, sshcode-mcp upgrade with a one-use private chat ticket",
+    access: "ticket",
+    inner: "denied",
+    transport: "session",
+  },
+  {
+    id: "toolGate.model",
+    registration: "toolGateListener",
+    methods: ["GET", "POST"],
+    path: "/*",
+    auth: "Direct loopback, live private session handle for one approved model endpoint",
+    access: "session",
+    inner: "denied",
+    transport: "session",
+  },
   {
     id: "cliLogin.callback",
     registration: "cliLoginCallback",

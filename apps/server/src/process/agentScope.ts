@@ -232,7 +232,7 @@ export const DARWIN_TASKPOLICY = "/usr/sbin/taskpolicy";
 
 /**
  * Carries the chat's id to the agent and everything it starts, so the server
- * can tell which chat a busy process belongs to (see busyChats.ts).
+ * can tell which chat a process belongs to.
  */
 export const CHAT_ID_ENV = "T3CODE_THREAD_ID";
 export const CODEX_APP_SERVER_ENV = "T3CODE_CODEX_APP_SERVER";

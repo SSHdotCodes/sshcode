@@ -1199,6 +1199,16 @@ it("preserves every registry instance in multi-environment update keys and termi
     candidates: [one],
     providers: [one],
   };
+  expect(
+    localEnvironmentUpdateNotificationKey([
+      { ...group, candidates: [{ ...one, automaticUpdates: true }] },
+    ]),
+  ).toBeNull();
+  expect(
+    localEnvironmentUpdateNotificationKey([
+      { ...group, candidates: [one, { ...two, automaticUpdates: true }] },
+    ]),
+  ).toBe(localEnvironmentUpdateNotificationKey([group]));
   expect(localEnvironmentUpdateNotificationKey([group])).not.toBe(
     localEnvironmentUpdateNotificationKey([{ ...group, candidates: [two], providers: [two] }]),
   );

@@ -5,6 +5,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import { isTrustedMainFrameSender } from "./trustedOrigin.ts";
+
 export interface DesktopIpcInvokeEvent {
   readonly sender: { readonly id: number };
   readonly senderFrame?: unknown;
@@ -70,12 +72,18 @@ export interface DesktopSyncIpcMethod<E, R> {
   readonly handler: () => Effect.Effect<unknown, E, R>;
 }
 
+export interface DesktopIpcRegisterWindowOptions {
+  readonly allowedOriginUrl: string;
+}
+
 export class DesktopIpc extends Context.Service<
   DesktopIpc,
   {
     readonly registerWindow: (
       window: Pick<Electron.BrowserWindow, "webContents" | "isDestroyed">,
+      options: DesktopIpcRegisterWindowOptions,
     ) => Effect.Effect<void>;
+    readonly isTrustedEvent: (event: DesktopIpcInvokeEvent | undefined) => boolean;
     readonly handle: <E, R>(
       input: DesktopIpcMethod<E, R>,
     ) => Effect.Effect<void, DesktopIpcRegistrationError, R | Scope.Scope>;
@@ -88,23 +96,30 @@ export class DesktopIpc extends Context.Service<
 export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] => {
   const windows = new WeakMap<
     DesktopIpcInvokeEvent["sender"],
-    Pick<Electron.BrowserWindow, "webContents" | "isDestroyed">
+    {
+      readonly window: Pick<Electron.BrowserWindow, "webContents" | "isDestroyed">;
+      readonly allowedOriginUrl: string;
+    }
   >();
-  const trusted = (event: DesktopIpcInvokeEvent) => {
-    const window = windows.get(event.sender);
-    return (
-      window !== undefined &&
-      !window.isDestroyed() &&
-      !window.webContents.isDestroyed() &&
-      event.senderFrame != null &&
-      event.senderFrame === window.webContents.mainFrame
-    );
+  const trusted = (event: DesktopIpcInvokeEvent | undefined) => {
+    if (event === undefined) return false;
+    const entry = windows.get(event.sender);
+    if (entry === undefined) return false;
+    return isTrustedMainFrameSender({
+      event,
+      window: entry.window,
+      allowedOriginUrl: entry.allowedOriginUrl,
+    });
   };
   return DesktopIpc.of({
-    registerWindow: (window) =>
+    registerWindow: (window, options) =>
       Effect.sync(() => {
-        windows.set(window.webContents, window);
+        windows.set(window.webContents, {
+          window,
+          allowedOriginUrl: options.allowedOriginUrl,
+        });
       }),
+    isTrustedEvent: trusted,
     handle: Effect.fn("desktop.ipc.registerInvoke")(function* <E, R>({
       channel,
       handler,

@@ -53,6 +53,7 @@ import * as Effect from "effect/Effect";
 import { constVoid } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -80,6 +81,10 @@ import * as PreviewManager from "./Manager.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
+import {
+  createOsOwnerProfileKeyring,
+  createSealedOwnerProfileStore,
+} from "./SealedOwnerProfileStore.ts";
 import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import { sweepCrashDownloads } from "./BrowserDownloadCleanup.ts";
@@ -543,8 +548,25 @@ const make = Effect.gen(function* () {
   let hostConnectionId: string | null = null;
   let viewerResizeOrder = 0;
 
+  const profilesDir = NodePath.join(config.stateDir, "server-browser", "profiles");
+  const pairedStore = yield* Effect.serviceOption(ApiKeyStore.ApiKeyStore);
+  const pairedBrowserPeer = Option.isSome(pairedStore) ? pairedStore.value.browserPeer : undefined;
+  const browserImports = Option.isSome(pairedStore) ? pairedStore.value.browserImports : undefined;
   const contexts = new ServerBrowserContexts({
-    profilesDir: NodePath.join(config.stateDir, "server-browser", "profiles"),
+    ...(browserImports ? { browserImports } : {}),
+    onStorageWarning: (message, details) => {
+      runFork(Effect.logWarning(message, details));
+    },
+    ...(pairedBrowserPeer ? { peer: pairedBrowserPeer } : {}),
+    ...(pairedBrowserPeer || browserImports
+      ? {
+          sealedProfiles: createSealedOwnerProfileStore({
+            profilesDir,
+            keyring: createOsOwnerProfileKeyring(config.stateDir),
+          }),
+        }
+      : {}),
+    profilesDir,
     executable: () => Effect.runPromise(previewBrowser.executable),
     // Playwright's launch error drops Chrome's own output; its sandbox note survives.
     diagnose: (executable, cause) =>
@@ -1553,6 +1575,7 @@ const make = Effect.gen(function* () {
     readiness: "load" | "domContentLoaded" | "none",
     timeout: number,
   ) => {
+    if (!tab.desktop && !tab.ephemeralContext) await contexts.refreshProfile(tab.page.context());
     const navigation = tab.page.goto(url, {
       timeout,
       waitUntil:
@@ -1949,18 +1972,34 @@ const make = Effect.gen(function* () {
         }
         // Only an explicit tabId reuses a tab this session did not open; a tab
         // it last read (such as the user's) is not taken over implicitly.
+        const requestedProfile = request.restrictedCaller
+          ? INCOGNITO_BROWSER_PROFILE_ID
+          : resolveOpenProfile(open.profileId);
+        // A tab never switches storage. An explicit profile may need a fresh
+        // tab even when the broker remembers a prior isolated session.
+        const differentProfile =
+          found &&
+          !request.restrictedCaller &&
+          open.profileId !== undefined &&
+          (found.profileId ??
+            (found.ephemeralContext
+              ? INCOGNITO_BROWSER_PROFILE_ID
+              : DEFAULT_BROWSER_PROFILE_ID)) !== requestedProfile;
+        if (differentProfile && request.tabIdExplicit) {
+          throw new ServerBrowserPage.ServerBrowserOperationError(
+            "PreviewAutomationExecutionError",
+            "That tab uses a different browser profile. Omit tabId and pass reuseExistingTab=false to open a new tab.",
+          );
+        }
         const existing =
           found &&
+          !differentProfile &&
           isTabAllowedForRequest(found, request) &&
           (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
             ? found
             : undefined;
         const navigationTimeout = Math.min(request.timeoutMs, NAVIGATION_TIMEOUT_MS);
-        const profileId = existing
-          ? undefined
-          : request.restrictedCaller
-            ? INCOGNITO_BROWSER_PROFILE_ID
-            : resolveOpenProfile(open.profileId);
+        const profileId = existing ? undefined : requestedProfile;
         if (!existing) {
           closeIdleAgentTabs();
           assertTabCapacity(request.agentSessionId);
@@ -2280,7 +2319,10 @@ const make = Effect.gen(function* () {
             }
             await applyRendering(tab, event.snapshot);
             const request = event.request;
-            if (request?.clear === "cookies") await tab.cdp.send("Network.clearBrowserCookies");
+            if (request?.clear === "cookies") {
+              await tab.cdp.send("Network.clearBrowserCookies");
+              await contexts.clearedCookies(tab.page.context());
+            }
             if (request?.clear === "cache") await tab.cdp.send("Network.clearBrowserCache");
             if (request?.hardReload) await tab.cdp.send("Page.reload", { ignoreCache: true });
           })
@@ -2656,7 +2698,7 @@ const make = Effect.gen(function* () {
   // Whoever runs the server learns the fix before anyone opens a tab.
   if (
     !PreviewBrowserHost.sandboxDisabled(yield* HostProcess.Environment) &&
-    (yield* PreviewBrowserHost.sandboxBlocked)
+    (yield* PreviewBrowserHost.setupAdvised(previewBrowser.systemChrome !== undefined))
   ) {
     yield* Effect.logWarning(
       `This host blocks the sandbox SSHCode's browser runs in, so browser tabs and HTML previews will not start. Run \`${setupCommand}\` once to allow it.`,

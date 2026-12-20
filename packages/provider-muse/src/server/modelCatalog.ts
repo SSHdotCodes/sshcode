@@ -90,11 +90,16 @@ export function museContributorMode(selection: ModelSelection | null | undefined
 
 /**
  * Contributor mode is a launch flag of the Muse host, so changing it needs a fresh host
- * that resumes the session; every other choice applies on the next turn.
+ * that resumes the session; every other choice applies on the next turn. Model-owned sessions
+ * pin their endpoint and compaction settings at launch, so switching models opens a handoff.
  */
 export function museSelectionTransition(
   input: Pick<ProviderSelectionTransitionInput, "current" | "target">,
+  options?: { readonly modelOwnsSession?: boolean },
 ): ProviderSelectionTransitionPlan {
+  if (options?.modelOwnsSession && input.current.model !== input.target.model) {
+    return { type: "create_with_handoff" };
+  }
   return museContributorMode(input.current) === museContributorMode(input.target)
     ? { type: "apply_on_next_turn" }
     : { type: "restart_session" };

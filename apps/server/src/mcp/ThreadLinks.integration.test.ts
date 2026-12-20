@@ -359,7 +359,7 @@ const makeHarness = Effect.fnUntraced(function* (options?: {
     Layer.provide(ProviderRegistryMock.layer(catalog)),
     Layer.provide(layerSettings),
     Layer.provide(layerScheduledTasks),
-    Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+    Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined })),
     Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
     Layer.provide(
       Layer.mock(ProjectService.ProjectService)({

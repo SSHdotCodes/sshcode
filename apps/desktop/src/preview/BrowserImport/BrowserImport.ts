@@ -10,6 +10,7 @@ import type {
   BrowserImportSource,
   BrowserImportUnavailableReason,
 } from "@t3tools/contracts";
+import { googleSignInCookie } from "@t3tools/shared/browserPeer";
 import { BrowserImportFailureReason } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type { Session } from "electron";
@@ -119,9 +120,15 @@ export const writeCookies = Effect.fn("BrowserImport.writeCookies")(function* (
   read: CookieReadResult,
 ) {
   let imported = 0;
+  let googleSignInSkipped = false;
   let skipped = read.undecryptable;
   const skippedDomains = new Set(read.undecryptableHosts);
   for (const cookie of read.cookies) {
+    if (googleSignInCookie(cookie.name, cookieHost(cookie.url), cookie.domain)) {
+      skipped++;
+      googleSignInSkipped = true;
+      continue;
+    }
     const written = yield* Effect.tryPromise({
       try: () =>
         session.cookies.set({
@@ -140,7 +147,7 @@ export const writeCookies = Effect.fn("BrowserImport.writeCookies")(function* (
       catch: (cause) => new BrowserCookieWriteError({ url: cookie.url, name: cookie.name, cause }),
     }).pipe(
       Effect.as(true),
-      Effect.tapError((error) => Effect.logDebug(error.message, { cause: error.cause })),
+      Effect.tapError(() => Effect.logDebug("A cookie could not be imported.")),
       Effect.catchTags({ BrowserCookieWriteError: () => Effect.succeed(false) }),
     );
     if (written) {
@@ -157,13 +164,16 @@ export const writeCookies = Effect.fn("BrowserImport.writeCookies")(function* (
   // session and land on disk at the next scheduled write.
   if (imported > 0) {
     yield* Effect.tryPromise(() => session.cookies.flushStore()).pipe(
-      Effect.tapError((error) =>
-        Effect.logWarning("Imported cookies could not be flushed to disk", { cause: error.cause }),
-      ),
+      Effect.tapError(() => Effect.logWarning("Imported cookies could not be flushed to disk")),
       Effect.ignore,
     );
   }
-  return { imported, skipped, skippedDomains: [...skippedDomains].slice(0, 20) };
+  return {
+    imported,
+    skipped,
+    ...(googleSignInSkipped ? { googleSignInSkipped: true } : {}),
+    skippedDomains: [...skippedDomains].slice(0, 20),
+  };
 });
 
 /** @public Service construction is part of the canonical Effect module API. */
@@ -328,7 +338,12 @@ export const make = Effect.gen(function* BrowserImportMake() {
 
     // Written one at a time rather than in parallel: Chromium's cookie store
     // serialises writes anyway, and a rejected cookie should only cost itself.
-    return yield* writeCookies(session, result);
+    const written = yield* writeCookies(session, result);
+    // The owner can open an agent tab immediately after Done, before Electron's
+    // debounced change notification. Commit the local encrypted delivery first.
+    if (written.imported > 0 && browserSession.flushImported)
+      yield* browserSession.flushImported(session);
+    return written;
   });
 
   return BrowserImport.of({ listSources, importCookies });

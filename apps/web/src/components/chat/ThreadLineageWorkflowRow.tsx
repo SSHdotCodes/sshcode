@@ -53,7 +53,7 @@ function phaseStatusLabel(phase: SubagentWorkflowGroup["phases"][number]) {
   return phase.state === "done" ? "done" : "not started";
 }
 
-/** Members run under the coordinator's provider, so they share its glyph. */
+/** Members share the coordinator's provider but can run different models. */
 function WorkflowMemberRow({
   member,
   providerInstanceId,
@@ -87,7 +87,12 @@ function WorkflowMemberRow({
             />
           }
         >
-          <ThreadRelationshipIcon driver={driver} provider={provider} status={member.status} />
+          <ThreadRelationshipIcon
+            model={member.model}
+            driver={driver}
+            provider={provider}
+            status={member.status}
+          />
           <span className="min-w-0 flex-1 truncate">{member.title}</span>
           <span className="sr-only">{member.status}</span>
           {member.startedAt ? (

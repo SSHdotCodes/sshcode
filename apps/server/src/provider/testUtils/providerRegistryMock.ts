@@ -11,6 +11,7 @@ const makeProviderRegistryMock = (
     Effect.succeed(providers),
 ): ProviderRegistry.ProviderRegistry["Service"] => ({
   getProviders: Effect.succeed(providers),
+  resolveTurnModelSelection: Effect.succeed,
   getProvidersForUsageLimits,
   refresh: () => Effect.succeed(providers),
   refreshInstance: () => Effect.succeed(providers),

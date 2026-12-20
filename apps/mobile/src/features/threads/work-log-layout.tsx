@@ -66,7 +66,7 @@ export function WorkLogLabel({
 }: {
   children: ReactNode;
   tone?: "default" | "danger" | "warning";
-  ellipsizeMode?: "head" | "tail";
+  ellipsizeMode?: "head" | "middle" | "tail";
   emphasized?: boolean;
   lines?: number;
 }) {

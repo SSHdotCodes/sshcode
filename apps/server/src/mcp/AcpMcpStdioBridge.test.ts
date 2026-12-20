@@ -237,6 +237,47 @@ describe("AcpMcpStdioBridge", () => {
     }
   });
 
+  it("bridges a user's own server with its headers and without T3's credential", async () => {
+    const exitCode = process.exitCode;
+    const input = new NodeStream.PassThrough();
+    const sent: Array<Headers> = [];
+    const written: Array<string> = [];
+    vi.spyOn(process, "stdin", "get").mockReturnValue(input as unknown as typeof process.stdin);
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      written.push(String(chunk));
+      return true;
+    });
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    vi.stubEnv("T3_ACP_MCP_ENDPOINT", "https://mcp.user.test/mcp");
+    vi.stubEnv("T3_ACP_MCP_AUTHORIZATION", "");
+    vi.stubEnv("T3_ACP_MCP_HEADERS", JSON.stringify({ "x-api-key": "user-key" }));
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      expect(url).toBe("https://mcp.user.test/mcp");
+      sent.push(new Headers(init.headers));
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } });
+    });
+    try {
+      input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+      await runAcpMcpCliFastPath("acp-mcp-bridge", []);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.get("x-api-key")).toBe("user-key");
+      expect(sent[0]?.has("authorization")).toBe(false);
+      expect(JSON.parse(written.join(""))).toMatchObject({ id: 1 });
+
+      vi.stubEnv("T3_ACP_MCP_HEADERS", JSON.stringify({ "x-api-key": 1 }));
+      await runAcpMcpCliFastPath("acp-mcp-bridge", []);
+      expect(process.exitCode).toBe(2);
+      expect(sent).toHaveLength(1);
+    } finally {
+      process.exitCode = exitCode;
+      stdout.mockRestore();
+      stderr.mockRestore();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.effect("calls one tool through a fresh authenticated MCP session", () =>
     Effect.gen(function* () {
       const requests: Array<{ readonly body: unknown; readonly headers: Headers }> = [];

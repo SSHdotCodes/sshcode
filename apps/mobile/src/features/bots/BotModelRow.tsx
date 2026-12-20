@@ -10,7 +10,7 @@ import { AppText as Text } from "../../components/AppText";
 import { FastModeBolt } from "../../components/FastModeBolt";
 import { ListRowLayout } from "../../components/ListRowLayout";
 import { ProviderIcon } from "../../components/ProviderIcon";
-import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
+import { buildModelOptions, groupByProvider, modelOptionIconSource } from "../../lib/modelOptions";
 import { modelTraits, resolveProviderOptionDescriptors } from "../../lib/providerOptions";
 import { environmentServerConfigsAtom } from "../../state/server";
 import {
@@ -122,6 +122,7 @@ export function BotModelRow(props: {
       <ListRowLayout
         leading={
           <ProviderIcon
+            model={modelOptionIconSource(selectedOption, selection?.model)}
             iconUrl={selectedOption?.providerIconUrl}
             provider={selectedOption?.providerDriver}
             size={22}

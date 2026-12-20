@@ -40,6 +40,7 @@ import * as DebugLogHttp from "../debug/DebugLogHttp.ts";
 import * as DeviceHubProxy from "../device/DeviceHubProxy.ts";
 import { DEVICE_HUB_ROUTE_PREFIX, DeviceService } from "../device/DeviceService.ts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
+import { TOOL_GATE_ROUTES } from "../secrets/ToolGate.ts";
 import * as ServerHttp from "../http.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { isLoopbackHostname } from "../requestProvenance.ts";
@@ -176,6 +177,13 @@ const SEPARATE_LISTENERS: Readonly<
     {
       site: "NodeHttp.createServer((request, response)",
       reason: "Codex login callback: loopback, validates the callback path and its state value",
+    },
+  ],
+  "secrets/ToolGate.ts": [
+    {
+      site: "const server = NodeHttp.createServer((req, res) => {",
+      reason:
+        "Private IPv4 loopback. The model endpoint requires a bound session handle. MCP upgrades consume a one-use ticket. Both reject forwarded, browser-originated and nonprivate requests (OTHER_LISTENER_ENTRIES).",
     },
   ],
   "control/ControlListener.ts": [
@@ -1477,6 +1485,21 @@ describe("wildcard handler dispatch is the dispatch it replaced", () => {
 // Listeners the guard does not run on
 
 describe("other listeners' routes", () => {
+  it("lists the private MCP stream and model routes separately from public listeners", () => {
+    const routes = OTHER_LISTENER_ENTRIES.filter(
+      (entry) => entry.registration === "toolGateListener",
+    );
+    expect(routes.map(({ id, path, methods, inner }) => ({ id, path, methods, inner }))).toEqual([
+      {
+        id: "toolGate.stream",
+        path: TOOL_GATE_ROUTES.stream.path,
+        methods: [TOOL_GATE_ROUTES.stream.method],
+        inner: "denied",
+      },
+      { id: "toolGate.model", ...TOOL_GATE_ROUTES.model, inner: "denied" },
+    ]);
+    expect(MAIN_ENTRIES.some((entry) => entry.registration === "toolGateListener")).toBe(false);
+  });
   it("lists every control route the control handler names, and only those", () => {
     const source = NodeFS.readFileSync(
       NodePath.join(SERVER_SRC, "control/ControlRoutes.ts"),

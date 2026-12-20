@@ -203,14 +203,15 @@ it.layer(NodeServices.layer)("Muse sign-in", (it) => {
 const ptyBridge = `
 import errno, os, pty, select, signal, sys
 
-pid, terminal = pty.fork()
-if pid == 0:
-    os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
-
 def interrupt(*_):
     raise SystemExit(1)
 
 signal.signal(signal.SIGTERM, interrupt)
+pid, terminal = pty.fork()
+if pid == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
+
 try:
     while True:
         ready, _, _ = select.select([0, terminal], [], [])
@@ -225,8 +226,14 @@ try:
                 raise SystemExit(0)
             os.write(1 if fd == terminal else terminal, chunk)
 finally:
-    os.kill(pid, signal.SIGKILL)
-    os.waitpid(pid, 0)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
 `;
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
@@ -277,7 +284,6 @@ const setupProgram = Effect.fnUntraced(function* (
         child.stdout.setEncoding("utf8");
         child.once("spawn", () => Deferred.doneUnsafe(spawned, Effect.void));
         child.once("close", () => Deferred.doneUnsafe(stopped, Effect.void));
-        child.stdout.on("data", () => Deferred.doneUnsafe(printed, Effect.void));
         return {
           pid: child.pid!,
           write: (data) => {
@@ -288,9 +294,13 @@ const setupProgram = Effect.fnUntraced(function* (
             child.kill();
           },
           onData: (callback) => {
-            child.stdout.on("data", callback);
+            const onChunk = (chunk: string) => {
+              Deferred.doneUnsafe(printed, Effect.void);
+              callback(chunk);
+            };
+            child.stdout.on("data", onChunk);
             return () => {
-              child.stdout.off("data", callback);
+              child.stdout.off("data", onChunk);
             };
           },
           onExit: (callback) => {

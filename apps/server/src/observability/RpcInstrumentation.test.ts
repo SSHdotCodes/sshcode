@@ -1,13 +1,18 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
+  AuthAccessReadScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
+  AuthSettingsWriteScope,
   type AuthEnvironmentScope,
+  ProviderInstanceId,
   ScheduledTaskError,
   ScheduledTaskId,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
+import * as Redacted from "effect/Redacted";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,7 +28,11 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { RPC_REQUIRED_SCOPES } from "../auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
-import { RpcInstrumentation, rpcInstrumentationLayer } from "./RpcInstrumentation.ts";
+import {
+  isRpcTracingDisabled,
+  RpcInstrumentation,
+  rpcInstrumentationLayer,
+} from "./RpcInstrumentation.ts";
 
 type WsRpcMethod = keyof typeof RPC_REQUIRED_SCOPES;
 
@@ -38,7 +47,7 @@ const groupOf = <const Tags extends ReadonlyArray<WsRpcMethod>>(...tags: Tags) =
 
 /** The middleware ws.ts installs for a connection with `scopes`. */
 const connectionMiddleware = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
-  Layer.merge(RpcAuthorization.layer(scopes), rpcInstrumentationLayer);
+  Layer.merge(RpcAuthorization.layer(scopes, true), rpcInstrumentationLayer);
 const readOnlyConnection = connectionMiddleware([AuthOrchestrationReadScope]);
 const taskId = ScheduledTaskId.make("scheduled-task:instrumented");
 const rpcSpanDefaults = { "rpc.transport": "websocket", "rpc.system": "effect-rpc" };
@@ -304,6 +313,32 @@ describe("WS RPC instrumentation middleware", () => {
     ),
   );
 
+  it.effect("never traces a key entered in Settings or its child operations", () =>
+    withTelemetry((ended) =>
+      Effect.gen(function* () {
+        const method = WS_METHODS.apiKeysManage;
+        const group = groupOf(method);
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(method, () =>
+                Effect.succeed([]).pipe(Effect.withSpan("vault.child")),
+              ),
+              connectionMiddleware([AuthOrchestrationReadScope, AuthSettingsWriteScope]),
+            ),
+          ),
+        );
+        yield* client[method]({
+          action: "save",
+          name: "TEST_KEY",
+          replaceId: null,
+          secret: Redacted.make("disposable-fixture"),
+        });
+        assert.deepStrictEqual(appSpans(ended), []);
+        assert.equal(requestCount(yield* Metric.snapshot, method, "success")?.count, 1);
+      }),
+    ),
+  );
   it.effect("records metrics but no spans for methods with tracing disabled", () =>
     withTelemetry((ended) =>
       Effect.gen(function* () {
@@ -332,5 +367,110 @@ describe("WS RPC instrumentation middleware", () => {
         assert.equal(requestCount(snapshots, WS_METHODS.serverSignalProcess, "success")?.count, 1);
       }),
     ),
+  );
+
+  it.effect(
+    "suppresses spans on newly gated sensitive unary and stream RPCs while keeping metrics",
+    () =>
+      withTelemetry((ended) =>
+        Effect.gen(function* () {
+          const group = groupOf(
+            WS_METHODS.serverLogoutAcpRegistry,
+            WS_METHODS.serverCheckOtlpEndpoint,
+            WS_METHODS.subscribeAuthAccess,
+          );
+          const client = yield* RpcTest.makeClient(group).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                group.toLayerHandler(WS_METHODS.serverLogoutAcpRegistry, () =>
+                  Effect.succeed({ loggedOut: true as const }).pipe(
+                    Effect.withSpan("acpLogout.child"),
+                  ),
+                ),
+                group.toLayerHandler(WS_METHODS.serverCheckOtlpEndpoint, () =>
+                  Effect.succeed({ _tag: "Accepted" as const, latencyMs: 5 }).pipe(
+                    Effect.withSpan("otlpCheck.child"),
+                  ),
+                ),
+                group.toLayerHandler(WS_METHODS.subscribeAuthAccess, () =>
+                  Stream.fromEffect(
+                    Effect.succeed({
+                      version: 1 as const,
+                      revision: 1,
+                      type: "pairingLinkRemoved" as const,
+                      payload: { id: "pair-1" },
+                    }).pipe(Effect.withSpan("authAccess.child")),
+                  ),
+                ),
+                connectionMiddleware([
+                  AuthOrchestrationReadScope,
+                  AuthProvidersManageScope,
+                  AuthSettingsWriteScope,
+                  AuthAccessReadScope,
+                ]),
+              ),
+            ),
+          );
+
+          const loggedOut = yield* client[WS_METHODS.serverLogoutAcpRegistry]({
+            instanceId: ProviderInstanceId.make("acpRegistry_example"),
+          });
+          assert.equal(loggedOut.loggedOut, true);
+          const check = yield* client[WS_METHODS.serverCheckOtlpEndpoint]({
+            signal: "traces",
+            url: "https://otlp.example.com/v1/traces",
+          });
+          assert.equal(check._tag, "Accepted");
+          const events = yield* Stream.runCollect(client[WS_METHODS.subscribeAuthAccess]({}));
+          assert.equal(events.length, 1);
+
+          assert.deepStrictEqual(appSpans(ended), []);
+          const snapshots = yield* Metric.snapshot;
+          assert.equal(
+            requestCount(snapshots, WS_METHODS.serverLogoutAcpRegistry, "success")?.count,
+            1,
+          );
+          assert.equal(
+            requestCount(snapshots, WS_METHODS.serverCheckOtlpEndpoint, "success")?.count,
+            1,
+          );
+          assert.equal(
+            requestCount(snapshots, WS_METHODS.subscribeAuthAccess, "success")?.count,
+            1,
+          );
+        }),
+      ),
+  );
+
+  it.effect("gates sensitive auth, credential, webhook, and unknown RPC methods fail-closed", () =>
+    Effect.sync(() => {
+      for (const method of [
+        WS_METHODS.serverSetAcpRegistryProvider,
+        WS_METHODS.serverUpdateSettings,
+        WS_METHODS.subscribeAuthAccess,
+        WS_METHODS.outsideAgentsCommand,
+        WS_METHODS.outsideAgentsSubscribe,
+        WS_METHODS.scheduledTasksUpsert,
+        WS_METHODS.scheduledTasksGetWebhookDelivery,
+        WS_METHODS.scheduledTasksListWebhookDeliveries,
+        WS_METHODS.scheduledTasksPreviewWebhook,
+        WS_METHODS.assetsCreateUrl,
+        WS_METHODS.attachmentsCreateUploadUrl,
+        WS_METHODS.serverGetResourceTelemetryHistory,
+        WS_METHODS.subscribeResourceTelemetry,
+        "unknown.unmapped.method",
+      ]) {
+        assert.isTrue(isRpcTracingDisabled(method), `${method} should disable tracing`);
+      }
+
+      for (const method of [
+        WS_METHODS.serverProbe,
+        WS_METHODS.serverGetSettings,
+        WS_METHODS.scheduledTasksList,
+        WS_METHODS.pullRequestsList,
+      ]) {
+        assert.isFalse(isRpcTracingDisabled(method), `${method} should remain traced`);
+      }
+    }),
   );
 });

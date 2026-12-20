@@ -126,6 +126,7 @@ function HappeningNowRow({
 }) {
   const { thread, box } = entry;
   const privateLabel = usePrivacyLabel();
+  const ref = scopeThreadRef(thread.environmentId, thread.id);
   // A recording gets the status in a word.
   const status = usePrivacyMode() ? box.statusShort : box.status;
   const elapsed = useElapsed(box.tone === "working" ? box.since : null);
@@ -140,7 +141,6 @@ function HappeningNowRow({
       provider ? config?.settings.providerInstances[provider.instanceId]?.config : null,
     ),
   });
-  const ref = scopeThreadRef(thread.environmentId, thread.id);
   const title = privateLabel("Chat", scopedThreadKey(ref), thread.title);
   return (
     <Link

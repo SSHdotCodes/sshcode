@@ -2,6 +2,7 @@ import {
   createPreviewFramePainter,
   createPreviewStreamClient,
   previewStreamModifiers,
+  type OpenPreviewSocket,
   type PreviewStreamClient,
   type PreviewStreamControl,
   type PreviewStreamInput,
@@ -9,6 +10,10 @@ import {
   type PreviewStreamViewport,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
 
+import { startPreviewChannel, type PreviewChannelGrant } from "@t3tools/shared/e2e/client/socket";
+import { wireFromWebSocket } from "@t3tools/shared/e2e/client/rpcSocket";
+import type { EncryptedStream } from "@t3tools/shared/e2e/streams";
+import { webCryptoNoisePrimitives } from "@t3tools/shared/e2e/webCrypto";
 import type { PreviewStreamConfiguration, PreviewStreamMessage } from "./preview-stream-document";
 
 declare global {
@@ -69,6 +74,93 @@ export function pictureInPicture() {
   activeViewer?.togglePictureInPicture();
 }
 
+/** Only this bundled document holds the channel socket. JPEGs, acks and touch
+ * input stay here, including on a resize or a reconnect. */
+function encryptedSocket(grant: PreviewChannelGrant): OpenPreviewSocket {
+  const primitives = webCryptoNoisePrimitives();
+  return (url, events) => {
+    let stream: EncryptedStream | undefined;
+    let closed = false;
+    const close = (code = 1006, reason = "") => {
+      if (closed) return;
+      closed = true;
+      channel.close();
+      events.close({ code, reason });
+    };
+    const channel = startPreviewChannel(grant, {
+      primitives,
+      clock: {
+        now: () => performance.now(),
+        schedule: (delay, run) => {
+          const timer = setTimeout(run, delay);
+          return () => clearTimeout(timer);
+        },
+      },
+      // oxlint-disable-next-line t3code/no-plaintext-environment-io -- This is the encrypted channel socket itself.
+      openSocket: (endpoint) => wireFromWebSocket(new WebSocket(endpoint)),
+      onEvent: (event) => {
+        switch (event.type) {
+          case "open": {
+            const request = new URL(url);
+            void event.session
+              .openStream({
+                m: "GET",
+                p: request.pathname + request.search,
+                h: [],
+                ws: true,
+              })
+              .catch(() => close());
+            break;
+          }
+          case "response":
+            if (event.head.s !== 101) return close(4401);
+            stream = event.stream;
+            events.open();
+            break;
+          case "message": {
+            const data = event.message;
+            event.take();
+            events.message({
+              data:
+                typeof data === "string"
+                  ? data
+                  : data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+                    ? data.buffer
+                    : data.slice().buffer,
+            });
+            break;
+          }
+          case "stream-end":
+            if (event.end.kind === "socket-close") close(event.end.code, event.end.reason);
+            else close();
+        }
+      },
+    });
+    void channel.done.then(() => close());
+    // Only one message may be written at a time. Bound pending input when
+    // the path stalls so a reconnect cannot replay an old gesture.
+    let pending = 0;
+    let writes = Promise.resolve();
+    return {
+      get readyState() {
+        return closed ? WebSocket.CLOSED : stream ? WebSocket.OPEN : WebSocket.CONNECTING;
+      },
+      send: (message) => {
+        const writer = stream;
+        if (!writer || closed) return;
+        if (++pending > 256) return close();
+        writes = writes
+          .then(async () => {
+            if (!closed) await writer.writeMessage(message);
+            pending--;
+          })
+          .catch(() => close());
+      },
+      close: () => close(1000),
+    };
+  };
+}
+
 export function start(configuration: PreviewStreamConfiguration) {
   stop();
   const post = (message: PreviewStreamMessage) => {
@@ -76,6 +168,9 @@ export function start(configuration: PreviewStreamConfiguration) {
     window.ReactNativeWebView.postMessage(JSON.stringify(message));
   };
   const { interactive } = configuration;
+  const openSocket = configuration.access.channel
+    ? encryptedSocket(configuration.access.channel)
+    : undefined;
   document.body.style.background = configuration.background;
   const container = document.createElement("div");
   const canvas = document.createElement("canvas");
@@ -238,6 +333,7 @@ export function start(configuration: PreviewStreamConfiguration) {
         onGone: () => post({ type: "gone" }),
         onHostSetup: (setup) => post({ type: "hostSetup", ...setup }),
       },
+      openSocket,
     );
     client = next;
   };

@@ -49,7 +49,7 @@ const notification: DesktopNotification = {
   actions: ["First (Recommended)", "Second"],
   hasReply: true,
 };
-const frame = {};
+const frame = { url: "t3code://app/" };
 const contents = { id: 1, mainFrame: frame, isDestroyed: () => false };
 const event = { sender: contents, senderFrame: frame };
 
@@ -84,10 +84,13 @@ function withHandlers<A, E>(
   return Effect.gen(function* () {
     yield* Effect.scoped(
       Effect.gen(function* () {
-        yield* (yield* DesktopIpc.DesktopIpc).registerWindow({
-          webContents: contents as Electron.WebContents,
-          isDestroyed: () => false,
-        });
+        yield* (yield* DesktopIpc.DesktopIpc).registerWindow(
+          {
+            webContents: contents as Electron.WebContents,
+            isDestroyed: () => false,
+          },
+          { allowedOriginUrl: "t3code://app/" },
+        );
         yield* installNotifications();
         yield* test(
           handlers.get("desktop:show-notification")!,

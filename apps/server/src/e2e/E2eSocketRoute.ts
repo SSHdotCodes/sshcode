@@ -30,7 +30,10 @@ import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import * as DefectReporter from "../observability/DefectReporter.ts";
 import * as OtlpEndpointCheck from "../observability/OtlpEndpointCheck.ts";
 import { rpcInstrumentationLayer } from "../observability/RpcInstrumentation.ts";
+import { canManageApiKeys } from "../secrets/ApiKeyAccess.ts";
+import { httpRequestProvenance, noteOwnerPhone } from "../requestProvenance.ts";
 import * as ServerBrowser from "../preview/ServerBrowser.ts";
+import { servePreviewChannel } from "../preview/ServerBrowserStream.ts";
 import * as AgentSessionScanner from "../project/AgentSessionScanner.ts";
 import * as AcpRegistrySessions from "../provider/AcpRegistrySessions.ts";
 import * as AgentTokenCost from "../provider/AgentTokenCost.ts";
@@ -76,9 +79,11 @@ export const layerRouteGate = Layer.unwrap(
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     if (!(yield* e2eSocketEnabled)) return Layer.empty;
+    const serverScope = yield* Effect.scope;
     const previewAutomationBroker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
     const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
+    const maintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
     const pullRequests = yield* PullRequestService.PullRequestService;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const sql = yield* SqlClient.SqlClient;
@@ -96,6 +101,7 @@ export const layer = Layer.unwrap(
         router,
         routerConfig: ROUTER_CONFIG,
         authenticateSession: E2eSessionLogin.authenticate,
+        servePreview: (channel) => servePreviewChannel(serverBrowser, channel),
         serveRpc: (context, socket) =>
           Effect.flatMap(HttpServerRequest.HttpServerRequest, (outer) => {
             // The RPC protocol copies request headers into every request's
@@ -111,12 +117,29 @@ export const layer = Layer.unwrap(
               const clientAnalyticsProps = clientAnalyticsPropsOf(context.client);
               const analytics = yield* AnalyticsService.AnalyticsService;
               yield* analytics.record("client.connected", clientAnalyticsProps);
+              // A login shows as connected, with this client's details, as on `/ws`.
+              const login = context.session;
+              if (login) {
+                const sessions = yield* SessionStore.SessionStore;
+                yield* sessions.recordClientConnection(login.sessionId, clientOrigin);
+                yield* Effect.acquireRelease(sessions.markConnected(login.sessionId), () =>
+                  sessions.markDisconnected(login.sessionId),
+                );
+              }
+              // Inside the encrypted socket the owner's approved phone key is the proof.
+              noteOwnerPhone(session);
+              const directOwner = canManageApiKeys(session, httpRequestProvenance(outer), {
+                encrypted: true,
+              });
               const rpcHttpEffect = yield* Effect.gen(function* () {
                 const { protocol, httpEffect } =
                   yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
                 yield* RpcServer.make(AllWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
                   Effect.provide(
-                    Layer.mergeAll(RpcAuthorization.layer(context.scopes), rpcInstrumentationLayer),
+                    Layer.mergeAll(
+                      RpcAuthorization.layer(context.scopes, directOwner),
+                      rpcInstrumentationLayer,
+                    ),
                   ),
                   OwnerSession.withAuthenticatedSession(session, "e2e"),
                   Effect.provideService(RpcServer.Protocol, withTerminalOutputWindow(protocol)),
@@ -135,6 +158,8 @@ export const layer = Layer.unwrap(
                     previewAutomationBroker,
                     serverBrowser,
                     false,
+                    directOwner,
+                    serverScope,
                   ).pipe(
                     Layer.provide(
                       Layer.succeed(ThreadUsageService.ThreadUsageService, threadUsage),
@@ -146,7 +171,12 @@ export const layer = Layer.unwrap(
                     Layer.provide(AgentSessionScanner.layer),
                     Layer.provide(AcpRegistrySessions.layer),
                     Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
-                    Layer.provide(ProviderMaintenanceRunner.layer),
+                    Layer.provide(
+                      Layer.succeed(
+                        ProviderMaintenanceRunner.ProviderMaintenanceRunner,
+                        maintenance,
+                      ),
+                    ),
                     Layer.provide(
                       Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate),
                     ),

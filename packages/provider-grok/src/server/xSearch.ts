@@ -131,6 +131,16 @@ export function grokXSearchPermission(
  */
 export function grokXSearchAnswer(text: string): string {
   const trimmed = text.trim();
+  // A formatted empty answer still means the search worked. Treating it as
+  // a connector failure would try every account and then the paid endpoint.
+  // Match only a complete answer so an error or a post can't be swallowed.
+  if (
+    trimmed.length <= 64 &&
+    /^no(?:[_ ]matches| matching posts(?: on X)?| results found)$/iu.test(
+      trimmed.replace(/^[*"\x60\s]+|[*"\x60\s.]+$/gu, ""),
+    )
+  )
+    return "NO_MATCHES";
   return trimmed.length <= GROK_X_SEARCH_MAX_CHARS
     ? trimmed
     : `${trimmed.slice(0, GROK_X_SEARCH_MAX_CHARS)}\n[cut: ask for fewer posts]`;

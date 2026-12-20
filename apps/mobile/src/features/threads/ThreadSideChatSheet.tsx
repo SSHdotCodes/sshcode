@@ -50,7 +50,7 @@ import {
   pendingSendMetadata,
 } from "../../state/pending-sends";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { scopedThreadKey } from "../../lib/scopedEntities";
+import { pendingThreadKey } from "../../state/pending-send-model";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import {
   sideChatAcceptsInput,
@@ -110,7 +110,7 @@ function ThreadSideChatContent({ route }: StaticScreenProps<ThreadSideChatParams
       send.threadId === threadId,
   );
   const acceptedStates = useAtomValue(acknowledgedSideChatsAtom);
-  const openedState = acceptedStates[scopedThreadKey(environmentId, threadId)] ?? null;
+  const openedState = acceptedStates[pendingThreadKey(environmentId, threadId)] ?? null;
   const activeAttemptRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -148,7 +148,7 @@ function ThreadSideChatContent({ route }: StaticScreenProps<ThreadSideChatParams
   const liveState = openedState !== null && !openingAcknowledged ? openedState : subscriptionState;
   useEffect(() => {
     if (!openingAcknowledged) return;
-    const key = scopedThreadKey(environmentId, threadId);
+    const key = pendingThreadKey(environmentId, threadId);
     const current = appAtomRegistry.get(acknowledgedSideChatsAtom);
     if (current[key] !== openedState) return;
     const next = { ...current };

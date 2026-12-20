@@ -329,6 +329,7 @@ function runTimingsEqual(
     if (
       a.id !== b.id ||
       a.status !== b.status ||
+      a.restartContinuationOfRunId !== b.restartContinuationOfRunId ||
       !sameUtc(a.startedAt, b.startedAt) ||
       !sameUtc(a.completedAt, b.completedAt)
     ) {

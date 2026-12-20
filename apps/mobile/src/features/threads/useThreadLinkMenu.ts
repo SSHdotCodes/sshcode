@@ -15,14 +15,15 @@ import {
   threadLinkWith,
   type ThreadLinkActionMenuEntry,
 } from "@t3tools/client-runtime/thread-links";
-import { CommandId } from "@t3tools/contracts";
+import { CommandId, type ServerConfig } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { useCallback, useMemo } from "react";
 import { Alert } from "react-native";
 
 import { uuidv4 } from "../../lib/uuid";
-import { phoneLinkMenuEntries } from "./phoneLinkMenu";
+import { linkedPeerTitles, phoneLinkMenuEntries } from "./phoneLinkMenu";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { useEnvironmentServerConfig, useThreadShells } from "../../state/entities";
+import { useEnvironmentServerConfigValue } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells } from "../../state/threads";
 import { usePrivacyLabel } from "../../state/use-privacy-mode";
@@ -35,6 +36,28 @@ export type ThreadLinkMenuItem = {
   readonly destructive?: boolean;
   readonly items?: ReadonlyArray<ThreadLinkMenuItem>;
 };
+
+const NO_PEER_TITLES: ReadonlyMap<string, string> = new Map();
+const NO_PEER_TITLES_ATOM = Atom.make(NO_PEER_TITLES);
+
+/**
+ * A chat's linked peer titles, keyed by environment and peer ids. Every chat list row reads
+ * one, so it must hold through streaming: a subscription to the whole shell list re-rendered
+ * every visible row on each streamed reply.
+ */
+const linkedPeerTitlesAtom = Atom.family((key: string) => {
+  const [environmentId = "", ...peerIds] = key.split("\u0000");
+  let previous = NO_PEER_TITLES;
+  return Atom.make((get) => {
+    previous = linkedPeerTitles<string>(
+      get(environmentThreadShells.threadShellsAtom),
+      environmentId,
+      peerIds,
+      previous,
+    );
+    return previous;
+  }).pipe(Atom.withLabel(`mobile-linked-peer-titles:${key}`));
+});
 
 function hasMenuItem(items: ReadonlyArray<ThreadLinkMenuItem>, id: string): boolean {
   return items.some((item) => item.id === id || hasMenuItem(item.items ?? [], id));
@@ -59,6 +82,12 @@ function phoneMenuItem(item: ThreadLinkActionMenuEntry): ThreadLinkMenuItem {
   };
 }
 
+// Booleans, so each chat row's menu re-renders only when a capability changes.
+const selectThreadLinks = (config: ServerConfig | null) =>
+  config?.environment.capabilities.threadLinks === true;
+const selectRemoteThreadLinks = (config: ServerConfig | null) =>
+  supportsRemoteThreadLinks(config?.environment.capabilities ?? {});
+
 /**
  * One chat's Link menu items and what picking one does, for the chat list's long-press menu
  * and the open chat's menu. The shape comes from the shared web/phone helper; phone only adds
@@ -70,9 +99,8 @@ export function useThreadLinkMenu(
 ) {
   const navigation = useNavigation();
   const environmentId = thread?.environmentId ?? null;
-  const config = useEnvironmentServerConfig(environmentId);
-  const supported = config?.environment.capabilities.threadLinks === true;
-  const remoteSupported = supportsRemoteThreadLinks(config?.environment.capabilities ?? {});
+  const supported = useEnvironmentServerConfigValue(environmentId, selectThreadLinks);
+  const remoteSupported = useEnvironmentServerConfigValue(environmentId, selectRemoteThreadLinks);
   const permitted = useAtomValue(
     serverEnvironment.threadLinksCommand.permissionAtom(environmentId),
   );
@@ -80,27 +108,27 @@ export function useThreadLinkMenu(
     reportFailure: false,
     reportDefect: false,
   });
-  const shells = useThreadShells();
+  const peerIds = thread === null ? [] : linkedPeerIds(thread);
+  const peerTitles = useAtomValue(
+    thread === null || peerIds.length === 0
+      ? NO_PEER_TITLES_ATOM
+      : linkedPeerTitlesAtom([thread.environmentId, ...peerIds].join("\u0000")),
+  );
   const privateLabel = usePrivacyLabel();
   const items = useMemo<ReadonlyArray<ThreadLinkMenuItem>>(() => {
     if (thread === null) return [];
-    const peers = new Map(
-      shells
-        .filter((shell) => shell.environmentId === thread.environmentId)
-        .map((shell) => [shell.id, shell] as const),
-    );
     const entries = threadLinkActionMenuItems({
       thread,
       supported,
       remoteSupported,
       permitted,
       localPeerLabel: (peerThreadId) => {
-        const peer = peers.get(peerThreadId);
-        return peer ? privateLabel("Chat", peer.id, peer.title) : null;
+        const title = peerTitles.get(peerThreadId);
+        return title === undefined ? null : privateLabel("Chat", peerThreadId, title);
       },
     });
     return phoneLinkMenuEntries(entries, remoteSupported).map(phoneMenuItem);
-  }, [permitted, privateLabel, remoteSupported, shells, supported, thread]);
+  }, [peerTitles, permitted, privateLabel, remoteSupported, supported, thread]);
 
   const unlink = useCallback(
     (linkId: CommandId) => {

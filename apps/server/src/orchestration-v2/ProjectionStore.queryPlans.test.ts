@@ -171,6 +171,15 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     ],
   },
   {
+    name: "Workstation slots read live runs from the recovery index and threads by key",
+    capture: ({ store }) => store.getLiveThreadRuns(),
+    selectStatement: (q) => q.includes("SELECT r.payload_json, r.run_id, r.status, r.thread_id"),
+    requiredPlans: [
+      /SEARCH r USING (?:COVERING )?INDEX orchestration_v2_projection_runs_recovery_idx/,
+      /SEARCH t USING (?:COVERING )?INDEX sqlite_autoindex_orchestration_v2_projection_threads_1/,
+    ],
+  },
+  {
     name: "chat list: getShellSnapshot active preselect",
     capture: ({ store }) =>
       store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" }),
@@ -434,7 +443,30 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     name: "recovery: look up completion deliveries via the partial run index",
     capture: ({ store }) => store.getRecoveryThreadIds("delegated-completions"),
     selectStatement: (q) => q.includes("delegatedCompletion.delivery"),
-    requiredPlans: [/orchestration_v2_projection_runs_delivery_idx/],
+    requiredPlans: [
+      /orchestration_v2_projection_runs_delivery_idx/,
+      /orchestration_v2_projection_subagents_pending_delivery_idx/,
+    ],
+  },
+  {
+    name: "recovery: inspect only messages when finding unsent input",
+    allowedCandidateScan:
+      "SCAN item USING INDEX orchestration_v2_projection_turn_items_user_message_idx",
+    capture: ({ store }) => store.getRecoveryThreadIds("unread-steers"),
+    selectStatement: (q) => q.includes("promoted_queued_to_steer"),
+    requiredPlans: [/orchestration_v2_projection_turn_items_user_message_idx/],
+  },
+  {
+    name: "recovery: local child lineage, unresolved assignments and transfers by source",
+    capture: ({ store }) => store.getRecoveryThreadIds("subagent-results"),
+    selectStatement: (q) => q.includes("forkedFrom.type"),
+    requiredPlans: [
+      /orchestration_v2_projection_threads_local_child_idx/,
+      /orchestration_v2_projection_subagents_open_result_idx/,
+      /SEARCH requested USING INDEX orchestration_v2_projection_runs_thread_status_idx \(thread_id=\? AND status=\?\)/,
+      /SEARCH message USING INDEX orchestration_v2_projection_messages_thread_created_idx \(thread_id=\? AND created_at=\?\)/,
+      /orchestration_v2_projection_context_transfers_source_thread_idx/,
+    ],
   },
   {
     name: "recovery: getRuntimeRecoveryProjection uses live_idx and recovery_idx",
@@ -478,6 +510,17 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
       /SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 \(thread_id=\?\)/,
       /SEARCH error USING (?:COVERING )?INDEX orchestration_v2_projection_turn_items_failed_error_idx/,
     ],
+  },
+
+  {
+    name: "turn start: getRunFinalReply seeks one run's items by run_ordinal_idx",
+    capture: ({ store, busyThreadId, sampleRunId }) =>
+      store.getRunFinalReply(busyThreadId, sampleRunId),
+    selectStatement: (q) => q.includes("'$.text') AS text"),
+    requiredPlans: [
+      /SEARCH orchestration_v2_projection_turn_items USING INDEX orchestration_v2_projection_turn_items_run_ordinal_idx \(run_id=\?\)/,
+    ],
+    forbiddenPlans: [/USE TEMP B-TREE/],
   },
 
   // --- Narrowed ProjectionStore control filters ---
@@ -651,9 +694,10 @@ const allowedScans = [
   },
   {
     scenario: /^recovery\.boot\.subagent-results$/,
-    scan: "orchestration_v2_projection_threads",
+    scan: "orchestration_v2_projection_threads_local_child_idx",
     statement: /forkedFrom\.type/,
-    reason: "Startup must find legacy subagent lineages without a surviving assignment row.",
+    reason:
+      "Only indexed local children can have missing transfers, even without a surviving assignment row.",
   },
   {
     scenario: /^recovery\.boot\.delegated-completions$/,
@@ -662,9 +706,21 @@ const allowedScans = [
     reason: "Only the partial index of runs with a delivery may be scanned here.",
   },
   {
-    scenario: /^recovery\.boot\.(?:runtime|delegated-completions)$/,
+    scenario: /^recovery\.boot\.delegated-completions$/,
+    scan: "orchestration_v2_projection_subagents_pending_delivery_idx",
+    statement: /delegatedCompletion\.delivery/,
+    reason: "Only unacknowledged app-owned tasks are in this partial index.",
+  },
+  {
+    scenario: /^recovery\.boot\.unread-steers$/,
+    scan: "orchestration_v2_projection_turn_items_user_message_idx",
+    statement: /promoted_queued_to_steer/,
+    reason: "Only user messages can need redelivery. Exclude every tool and assistant row.",
+  },
+  {
+    scenario: /^recovery\.boot\.runtime$/,
     scan: "orchestration_v2_projection_subagents_thread_idx",
-    statement: /(?:pending_provider_threads|delegatedCompletion\.delivery)/,
+    statement: /pending_provider_threads/,
     reason: "Startup inspects persisted assignment state and completion policy across owners.",
   },
   {
@@ -1670,6 +1726,24 @@ it.effect(
         fromEnd: true,
         limit: 5,
       });
+      const reads: string[] = [];
+      const count = yield* observeReads(
+        store.getTimelinePage(fixture.busyThreadId, {
+          view: "activity",
+          limit: 0,
+        }),
+        (query) => reads.push(query),
+      );
+      assert.deepEqual(count, { items: [], totalItems: 2_002, hasMore: true });
+      assert.isFalse(reads.some((query) => query.includes("identities AS MATERIALIZED")));
+      assert.deepEqual(
+        yield* store.getTimelinePage(fixture.busyThreadId, {
+          view: "activity",
+          afterPosition: 2_001,
+          limit: 0,
+        }),
+        { ...count, hasMore: false },
+      );
       assert.equal(tailMessages.totalItems, 2_002);
       assert.isTrue(tailMessages.hasMore);
       assert.lengthOf(tailMessages.items, 5);

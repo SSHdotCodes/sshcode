@@ -23,6 +23,7 @@ import {
   OrchestrationV2DomainEventJson,
   OrchestrationV2StoredEvent,
   ProjectId,
+  type RunId,
   StoredProjectIcon,
   ThreadId,
 } from "@t3tools/contracts";
@@ -31,6 +32,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 import * as Effect from "effect/Effect";
+import { identity } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Option from "effect/Option";
@@ -88,7 +90,10 @@ export class OrchestrationEventStore extends Context.Service<
       readonly skipUnknownEventTypes?: boolean;
     }) => Stream.Stream<OrchestrationV2StoredEvent, OrchestrationEventStoreError>;
 
-    /** Measure one thread's bounded replay without loading or decoding its payloads. */
+    /**
+     * Measure one thread's replay. Above maxEvents, report maxEvents + 1
+     * and leave both payload-dependent fields null without visiting table rows.
+     */
     readonly getAgentReplayStats: (input: {
       readonly threadId: ThreadId;
       readonly afterSequence: number;
@@ -98,8 +103,8 @@ export class OrchestrationEventStore extends Context.Service<
       {
         readonly eventCount: number;
         /** UTF-8 bytes in persisted payload JSON before decoding or wire projection. */
-        readonly rawPayloadBytes: number;
-        readonly hasCreateEvent: boolean;
+        readonly rawPayloadBytes: number | null;
+        readonly hasCreateEvent: boolean | null;
       },
       OrchestrationEventStoreError
     >;
@@ -123,6 +128,13 @@ export class OrchestrationEventStore extends Context.Service<
     readonly latestAgentSequence: (
       threadId?: ThreadId,
     ) => Effect.Effect<number, OrchestrationEventStoreError>;
+
+    /** The latest event `threadId` recorded for one of `runIds` after `afterSequence`, or 0. */
+    readonly latestRunEventAfter: (input: {
+      readonly threadId: ThreadId;
+      readonly runIds: ReadonlyArray<RunId>;
+      readonly afterSequence: number;
+    }) => Effect.Effect<number, OrchestrationEventStoreError>;
 
     readonly latestApplicationSequence: Effect.Effect<number, OrchestrationEventStoreError>;
 
@@ -221,8 +233,21 @@ interface ApplicationEventRow {
 const decodeV2EventJson = Schema.decodeUnknownEffect(OrchestrationV2DomainEventJson);
 const encodeV2EventJson = Schema.encodeEffect(OrchestrationV2DomainEventJson);
 const decodeV2StoredEvent = Schema.decodeUnknownEffect(OrchestrationV2StoredEvent);
+// The domain codec validates the event. Only the envelope still needs decoding.
+const decodeV2StoredEventHeader = Schema.decodeUnknownEffect(
+  OrchestrationV2StoredEvent.mapFields(({ event: _event, ...fields }) => fields),
+);
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+const parseJson = (json: string) => {
+  if (typeof json !== "string") return decodeJson(json);
+  try {
+    return Effect.succeed<unknown>(JSON.parse(json));
+  } catch {
+    return decodeJson(json);
+  }
+};
 
 function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, unknown> {
   return {
@@ -237,11 +262,9 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
   };
 }
 
-const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent")(function* (
-  row: ApplicationEventRow,
-) {
-  const payload = yield* decodeJson(row.payload_json);
-  const metadata = yield* decodeJson(row.metadata_json);
+const rowToV2StoredEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
+  const payload = yield* parseJson(row.payload_json);
+  const metadata = yield* parseJson(row.metadata_json);
   const values =
     typeof metadata === "object" && metadata !== null ? (metadata as Record<string, unknown>) : {};
   const event = yield* decodeV2EventJson({
@@ -259,16 +282,14 @@ const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent
     ...(values.cleanup === undefined ? {} : { cleanup: values.cleanup }),
     ...(values.rawEventId === undefined ? {} : { rawEventId: values.rawEventId }),
   });
-  return yield* decodeV2StoredEvent({
+  const { sequence, commandId } = yield* decodeV2StoredEventHeader({
     sequence: row.sequence,
     commandId: row.command_id,
-    event,
   });
+  return { sequence, commandId, event };
 });
 
-const rowToProjectEvent = Effect.fn("OrchestrationEventStore.rowToProjectEvent")(function* (
-  row: ApplicationEventRow,
-) {
+const rowToProjectEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
   return yield* decodeProjectEvent({
     sequence: row.sequence,
     eventId: row.event_id,
@@ -279,8 +300,8 @@ const rowToProjectEvent = Effect.fn("OrchestrationEventStore.rowToProjectEvent")
     commandId: row.command_id,
     causationEventId: row.causation_event_id,
     correlationId: row.correlation_id,
-    payload: yield* decodeJson(row.payload_json),
-    metadata: yield* decodeJson(row.metadata_json),
+    payload: yield* parseJson(row.payload_json),
+    metadata: yield* parseJson(row.metadata_json),
   });
 });
 
@@ -300,11 +321,12 @@ type ApplicationEventHeader = Pick<
 >;
 
 /** Filter only unknown discriminants; known types still undergo strict payload decoding. */
-const keepReplayRow = (row: ApplicationEventHeader, skipUnknownEventTypes?: boolean) =>
-  skipUnknownEventTypes !== true ||
-  (row.aggregate_kind === "project"
-    ? isKnownProjectEventType(row.event_type)
-    : isKnownOrchestrationV2EventType(row.event_type))
+const keepReplayRow = (row: ApplicationEventHeader) =>
+  (
+    row.aggregate_kind === "project"
+      ? isKnownProjectEventType(row.event_type)
+      : isKnownOrchestrationV2EventType(row.event_type)
+  )
     ? Effect.succeed(true)
     : Effect.logWarning("Skipping an application event row with an unknown event type", {
         aggregateKind: row.aggregate_kind,
@@ -640,7 +662,7 @@ const makeEventStore = Effect.gen(function* () {
         );
       },
     ).pipe(
-      Stream.filterEffect((row) => keepReplayRow(row, input?.skipUnknownEventTypes)),
+      input?.skipUnknownEventTypes === true ? Stream.filterEffect(keepReplayRow) : identity,
       Stream.mapEffect((row) =>
         rowToV2StoredEvent(row).pipe(
           Effect.mapError(
@@ -648,38 +670,59 @@ const makeEventStore = Effect.gen(function* () {
           ),
         ),
       ),
+      Stream.withSpan("OrchestrationEventStore.readAgentEvents"),
     );
   };
 
   const getAgentReplayStats: OrchestrationEventStore["Service"]["getAgentReplayStats"] = (input) =>
-    sql<{
-      readonly eventCount: number;
-      readonly rawPayloadBytes: number;
-      readonly hasCreateEvent: number;
-    }>`
-      SELECT
-        COUNT(*) AS "eventCount",
-        COALESCE(SUM(octet_length(payload_json)), 0) AS "rawPayloadBytes",
-        COALESCE(MAX(event_type = 'thread.created'), 0) AS "hasCreateEvent"
-      FROM (
-        SELECT ${restoredPayloadJson} AS payload_json, event_type
+    Effect.gen(function* () {
+      const maxEvents = Math.max(0, Math.floor(input.maxEvents));
+      const range = sql`
         FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
         WHERE aggregate_kind = 'thread'
           AND stream_id = ${input.threadId}
           AND application_event_version = 2
           AND sequence > ${input.afterSequence}
           AND sequence <= ${input.throughSequence}
-        ORDER BY sequence ASC
-        LIMIT ${Math.max(0, Math.floor(input.maxEvents)) + 1}
-      )
-    `.pipe(
-      Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.getAgentReplayStats:query")),
-      Effect.map((rows) => ({
-        eventCount: rows[0]?.eventCount ?? 0,
-        rawPayloadBytes: rows[0]?.rawPayloadBytes ?? 0,
-        hasCreateEvent: (rows[0]?.hasCreateEvent ?? 0) !== 0,
-      })),
-    );
+      `;
+      // Sequence numbers are global. A wide gap can be just one update to
+      // this chat. Probe its covering index before restoring any prompt JSON.
+      if (input.throughSequence - input.afterSequence > maxEvents) {
+        const overflow = yield* sql`
+          SELECT sequence ${range} ORDER BY sequence ASC LIMIT 1 OFFSET ${maxEvents}
+        `.pipe(
+          Effect.mapError(
+            toPersistenceSqlError("OrchestrationEventStore.getAgentReplayStats:probe"),
+          ),
+        );
+        if (overflow.length > 0) {
+          return { eventCount: maxEvents + 1, rawPayloadBytes: null, hasCreateEvent: null };
+        }
+      }
+      return yield* sql<{
+        readonly eventCount: number;
+        readonly rawPayloadBytes: number;
+        readonly hasCreateEvent: number;
+      }>`
+        SELECT
+          COUNT(*) AS "eventCount",
+          COALESCE(SUM(octet_length(payload_json)), 0) AS "rawPayloadBytes",
+          COALESCE(MAX(event_type = 'thread.created'), 0) AS "hasCreateEvent"
+        FROM (
+          SELECT ${restoredPayloadJson} AS payload_json, event_type
+          ${range}
+          ORDER BY sequence ASC
+          LIMIT ${maxEvents + 1}
+        )
+      `.pipe(
+        Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.getAgentReplayStats:query")),
+        Effect.map((rows) => ({
+          eventCount: rows[0]?.eventCount ?? 0,
+          rawPayloadBytes: rows[0]?.rawPayloadBytes ?? 0,
+          hasCreateEvent: (rows[0]?.hasCreateEvent ?? 0) !== 0,
+        })),
+      );
+    }).pipe(NodeSqliteClient.readOnly);
 
   const getReplayStats: OrchestrationEventStore["Service"]["getReplayStats"] = (input) =>
     sql<{ readonly eventCount: number; readonly rawPayloadBytes: number }>`
@@ -720,6 +763,27 @@ const makeEventStore = Effect.gen(function* () {
       Effect.map((rows) => rows[0]?.sequence ?? 0),
       Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.latestAgentSequence:query")),
     );
+
+  const latestRunEventAfter: OrchestrationEventStore["Service"]["latestRunEventAfter"] = (input) =>
+    input.runIds.length === 0
+      ? Effect.succeed(0)
+      : sql<{ readonly sequence: number | null }>`
+          SELECT MAX(sequence) AS sequence
+          FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
+          WHERE application_event_version = 2
+            AND aggregate_kind = 'thread'
+            AND stream_id = ${input.threadId}
+            AND sequence > ${input.afterSequence}
+            AND json_extract(metadata_json, '$.runId') IN (
+              SELECT value FROM json_each(${JSON.stringify(input.runIds)})
+            )
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.map((rows) => rows[0]?.sequence ?? 0),
+          Effect.mapError(
+            toPersistenceSqlError("OrchestrationEventStore.latestRunEventAfter:query"),
+          ),
+        );
 
   // The OR planner otherwise scans every V2 event instead of seeking the final sequence.
   const latestApplicationSequence = sql<{ readonly sequence: number | null }>`
@@ -763,7 +827,7 @@ const makeEventStore = Effect.gen(function* () {
         }),
       ),
     ).pipe(
-      Stream.filterEffect((row) => keepReplayRow(row, input.skipUnknownEventTypes)),
+      input.skipUnknownEventTypes === true ? Stream.filterEffect(keepReplayRow) : identity,
       Stream.mapEffect((row) =>
         rowToApplicationStoredEvent(row).pipe(
           Effect.mapError(
@@ -771,6 +835,7 @@ const makeEventStore = Effect.gen(function* () {
           ),
         ),
       ),
+      Stream.withSpan("OrchestrationEventStore.readApplicationEvents"),
     );
 
   const readShellChanges: OrchestrationEventStore["Service"]["readShellChanges"] = (input) =>
@@ -844,6 +909,7 @@ const makeEventStore = Effect.gen(function* () {
     getAgentReplayStats,
     getReplayStats,
     latestAgentSequence,
+    latestRunEventAfter,
     latestApplicationSequence,
     readApplicationEvents: catchUpApplicationEvents,
     readShellChanges,

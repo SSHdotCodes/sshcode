@@ -211,10 +211,19 @@ const mascotDefinitions = Object.entries<HarnessMascotDefinition>(HARNESS_MASCOT
   ([id, definition]) => ({ id: id as HarnessMascotId, ...definition }),
 );
 
+/**
+ * Whether a local ACP command is still its registry agent: SSHCode's copy of the Mac's agent on
+ * another computer says so. A command typed by hand (even one that kept an old agent id) is not.
+ */
+export function localAcpKeepsRegistryAgent(config: object) {
+  return "copyOfRegistryAgent" in config && config.copyOfRegistryAgent === true;
+}
+
 /** Registry identities come from config, never user-editable instance names. */
 export function harnessMascotAgentId(driver: string | null | undefined, config: unknown) {
   if (driver !== "acpRegistry" || config === null || typeof config !== "object") return null;
-  if ("source" in config && config.source === "local") return null;
+  if ("source" in config && config.source === "local" && !localAcpKeepsRegistryAgent(config))
+    return null;
   return "agentId" in config && typeof config.agentId === "string"
     ? config.agentId.trim() || null
     : null;

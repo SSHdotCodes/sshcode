@@ -61,6 +61,8 @@ const layerRealGit = GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer));
 interface HarnessOptions {
   /** The processes repository detection runs, such as a machine with no Git. */
   readonly vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>;
+  /** An empty `.git` beside the data dir: not a checkout, but detection has to ask git. */
+  readonly emptyGitDir?: boolean;
   /** A git driver for failures real git cannot produce on demand. */
   readonly git?: Layer.Layer<GitVcsDriver.GitVcsDriver>;
   /** Wraps the real ProjectService, for failures it cannot produce on demand. */
@@ -111,6 +113,7 @@ const withScratch = <A, E>(
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-managed-folders-" });
+    if (options?.emptyGitDir) yield* fileSystem.makeDirectory(`${baseDir}/.git`);
     return yield* body({ baseDir }).pipe(Effect.provide(layer(baseDir, options)));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
@@ -189,6 +192,7 @@ it.effect("offers the Scratch folder once a Git check that timed out is asked ag
         assert.equal(yield* requireRoot, path.resolve(baseDir, "scratch"));
       }),
     {
+      emptyGitDir: true,
       vcsProcess: Layer.effect(
         VcsProcess.VcsProcess,
         Effect.map(VcsProcess.make, (real) => {

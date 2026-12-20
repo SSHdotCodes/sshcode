@@ -188,6 +188,32 @@ describe("OpenCode2Server passwords", () => {
     );
     assert.deepStrictEqual(environment, { PATH: "/bin", OPENCODE_PASSWORD: "t3-generated" });
   });
+  it("respects OpenCode opt-outs and preserves other server configuration", () => {
+    const password = Redacted.make("test");
+    const env = {
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        theme: "test",
+        compaction: { auto: true, background: true },
+      }),
+    };
+    const disabled = OpenCode2Server.serverEnvironment(env, password, true);
+    assert.deepEqual(JSON.parse(disabled.OPENCODE_CONFIG_CONTENT!), {
+      theme: "test",
+      compaction: { auto: true, background: false },
+    });
+    assert.equal(
+      OpenCode2Server.serverEnvironment(disabled, password, false).OPENCODE_CONFIG_CONTENT,
+      disabled.OPENCODE_CONFIG_CONTENT,
+    );
+    assert.equal(
+      OpenCode2Server.serverEnvironment(
+        { OPENCODE_CONFIG_CONTENT: "// owner config" },
+        password,
+        true,
+      ).OPENCODE_CONFIG_CONTENT,
+      "// owner config",
+    );
+  });
 });
 
 // Serves /api/info only with the password from OPENCODE_PASSWORD, like 2.x, and

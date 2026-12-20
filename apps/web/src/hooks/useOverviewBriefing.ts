@@ -8,8 +8,11 @@ import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
 import { getLocalStorageItem, setLocalStorageItem } from "./useLocalStorage";
 
-export function useOverviewLook(): number | null {
-  const [since, setSince] = useState<number | null>(null);
+export function useOverviewLook() {
+  const [visit, setVisit] = useState<{ since: number | null; opened: number }>({
+    since: null,
+    opened: 0,
+  });
   const mount = useRef(0);
   useEffect(() => {
     const generation = ++mount.current;
@@ -17,11 +20,15 @@ export function useOverviewLook(): number | null {
     const open = () => {
       if (looking) return;
       looking = true;
-      const fallback = Date.now() - OVERVIEW_INITIAL_LOOKBACK_MS;
+      const opened = Date.now();
+      const fallback = opened - OVERVIEW_INITIAL_LOOKBACK_MS;
       try {
-        setSince(getLocalStorageItem(OVERVIEW_LAST_LOOKED_STORAGE_KEY, Schema.Number) ?? fallback);
+        setVisit({
+          opened,
+          since: getLocalStorageItem(OVERVIEW_LAST_LOOKED_STORAGE_KEY, Schema.Number) ?? fallback,
+        });
       } catch {
-        setSince(fallback);
+        setVisit({ opened, since: fallback });
       }
     };
     const close = () => {
@@ -50,14 +57,10 @@ export function useOverviewLook(): number | null {
       document.removeEventListener("visibilitychange", visibility);
     };
   }, []);
-  return since;
+  return visit;
 }
 
-export function useOverviewBriefing(
-  environmentId: EnvironmentId | null,
-  since: number | null,
-  permitted: boolean,
-) {
+export function useOverviewBriefing(environmentId: EnvironmentId | null, permitted: boolean) {
   const request = useAtomCommand(serverEnvironment.overviewSummary, {
     reportFailure: false,
   });
@@ -69,46 +72,26 @@ export function useOverviewBriefing(
   const [reading, setReading] = useState(false);
   const [requestFailed, setRequestFailed] = useState(false);
   const requestId = useRef(0);
-  const load = useCallback(
-    async (force: boolean) => {
-      if (environmentId === null || !permitted) return;
-      const id = ++requestId.current;
-      let result = await request({ environmentId, input: { force } });
-      if (requestId.current !== id) return;
-      if (result._tag === "Success" && result.value.generating) {
-        setSummary({ environmentId, value: result.value });
-        result = await request({ environmentId, input: { wait: true } });
-      }
-      if (requestId.current !== id) return;
-      if (result._tag === "Success") setSummary({ environmentId, value: result.value });
-      setRequestFailed(result._tag === "Failure");
-      setReading(false);
-    },
-    [environmentId, permitted, request],
-  );
-
-  useEffect(() => {
-    if (since === null) return;
-    const id = ++requestId.current;
-    queueMicrotask(() => {
-      if (requestId.current === id) void load(false);
-    });
-    return () => {
-      requestId.current++;
-    };
-  }, [load, since]);
-  const refresh = useCallback(() => {
+  const refresh = useCallback(async () => {
+    if (environmentId === null || !permitted) return;
     setReading(true);
     setRequestFailed(false);
-    void load(true);
-  }, [load]);
+    const id = ++requestId.current;
+    let result = await request({ environmentId, input: { force: true } });
+    if (requestId.current !== id) return;
+    if (result._tag === "Success" && result.value.generating) {
+      setSummary({ environmentId, value: result.value });
+      result = await request({ environmentId, input: { wait: true } });
+    }
+    if (requestId.current !== id) return;
+    if (result._tag === "Success") setSummary({ environmentId, value: result.value });
+    setRequestFailed(result._tag === "Failure");
+    setReading(false);
+  }, [environmentId, permitted, request]);
 
   return {
     refresh,
-    reading:
-      reading ||
-      summary?.generating === true ||
-      (since !== null && permitted && !requestFailed && summary === null),
+    reading,
     failed: requestFailed || summary?.failed === true,
     text: summary?.text ?? null,
     generatedAt: summary?.generatedAt ?? null,

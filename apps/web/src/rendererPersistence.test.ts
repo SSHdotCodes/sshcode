@@ -10,10 +10,10 @@ afterEach(() => {
 
 describe("renderer quit persistence", () => {
   it("flushes a draft before its debounce expires so it can be rehydrated", async () => {
-    vi.useFakeTimers();
     const window = new EventTarget();
     vi.stubGlobal("window", window);
     const { useComposerDraftStore } = await import("./composerDraftStore");
+    vi.useFakeTimers();
     const target = scopeThreadRef(EnvironmentId.make("quit-env"), ThreadId.make("quit-thread"));
     useComposerDraftStore.getState().setPrompt(target, "last unsent edit");
     window.dispatchEvent(new Event("t3code:flush-pending-storage"));

@@ -2,6 +2,8 @@ import { createContext, type ReactNode } from "react";
 
 // The router is shared with the other platforms; only iOS uses native columns.
 export const NativeWorkspaceModeContext = createContext(false);
+/** A custom usage strip shares the folded phone's edge with UIKit. */
+export const NativeWorkspaceStripContext = createContext(false);
 /** Retained tabs must not update another tab's navigation options. */
 export const NativeWorkspaceTabActivityContext = createContext<{
   readonly active: boolean;

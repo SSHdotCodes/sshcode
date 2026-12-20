@@ -19,7 +19,7 @@ import type * as AcpCompat from "effect-acp/compat";
 
 import { QA_MODELS, qaConfigOptions } from "./qaFixture.ts";
 
-import { beginAcpMockPrompt } from "./acpMockCancellationState.ts";
+import { beginAcpMockPrompt, makeQaDelays } from "./acpMockCancellationState.ts";
 
 const omitInitializeModelState = process.env.T3_ACP_OMIT_INITIALIZE_MODEL_STATE === "1";
 const hangCloseSession = process.env.T3_ACP_HANG_CLOSE_SESSION === "1";
@@ -41,6 +41,10 @@ const decodeQaEdit = Schema.decodeUnknownEffect(
   ),
 );
 const qaFixture = Boolean(process.env.T3CODE_QA_SANDBOX) && process.env.T3CODE_QA_FIXTURE === "1";
+const qaSteering =
+  qaFixture && process.argv.includes("--qa-steering")
+    ? process.argv[process.argv.indexOf("--qa-steering") + 1]
+    : undefined;
 const requestLogPath = process.env.T3_ACP_REQUEST_LOG_PATH;
 if (process.env.T3_ACP_ENV_LOG_PATH) {
   NodeFS.writeFileSync(
@@ -660,6 +664,8 @@ const program = Effect.gen(function* () {
   const nativeCancelRelease = yield* Deferred.make<void>();
   const wakeReplyEnded = yield* Deferred.make<void>();
   const steerResponseReleased = yield* Deferred.make<void>();
+  const heldQaSessions = new Set<string>();
+  const qaDelays = makeQaDelays(cancelledSessions);
   const sayAntigravity = (targetSessionId: string, text: string) =>
     agent.client.sessionUpdate({
       sessionId: targetSessionId,
@@ -713,7 +719,14 @@ const program = Effect.gen(function* () {
       return {
         protocolVersion: 2,
         info: { name: "t3-acp-mock-agent", version: agentVersion },
-        ...(omitInitializeModelState ? {} : { _meta: { modelState: modelState() } }),
+        ...(omitInitializeModelState
+          ? {}
+          : {
+              _meta: {
+                modelState: modelState(),
+                ...(qaSteering ? { steering: { supported: true } } : {}),
+              },
+            }),
         capabilities: {
           session: {
             ...(supportsSessionLifecycle ? { fork: {}, additionalDirectories: {} } : {}),
@@ -1090,6 +1103,7 @@ const program = Effect.gen(function* () {
     Effect.gen(function* () {
       const cancelledSessionId = String(sessionId ?? "mock-session-1");
       cancelledSessions.add(cancelledSessionId);
+      if (qaFixture) yield* qaDelays.cancel(cancelledSessionId);
       if (exitOnCancel) {
         return yield* Effect.sync(() => process.exit(0));
       }
@@ -1939,15 +1953,18 @@ const program = Effect.gen(function* () {
       if (qaFixture && promptMentions(request.prompt, "qa:hold")) {
         const gatePath = promptArgument(request.prompt, "qa:hold").split(/\s+/u, 1)[0] ?? "";
         if (gatePath.length > 0) {
+          if (qaSteering) heldQaSessions.add(requestedSessionId);
           const deadline = (yield* Clock.currentTimeMillis) + 300_000;
           while ((yield* Clock.currentTimeMillis) < deadline) {
             if (cancelledSessions.has(requestedSessionId)) {
               cancelledSessions.delete(requestedSessionId);
+              heldQaSessions.delete(requestedSessionId);
               return yield* finishPrompt(requestedSessionId, "cancelled");
             }
             if (NodeFS.existsSync(gatePath)) break;
             yield* Effect.sleep("100 millis");
           }
+          heldQaSessions.delete(requestedSessionId);
         }
       }
 
@@ -2401,7 +2418,9 @@ const program = Effect.gen(function* () {
               },
             });
             const wait = waits[index];
-            if (wait !== undefined) yield* Effect.sleep(wait);
+            if (wait !== undefined && (yield* qaDelays.cancelledDuring(requestedSessionId, wait))) {
+              return yield* finishPrompt(requestedSessionId, "cancelled");
+            }
           }
           return yield* finishPrompt(requestedSessionId, "end_turn");
         }
@@ -2449,7 +2468,10 @@ const program = Effect.gen(function* () {
             },
           });
           const wait = waits[index];
-          if (wait !== undefined) yield* Effect.sleep(wait);
+          if (wait !== undefined && (yield* qaDelays.cancelledDuring(requestedSessionId, wait))) {
+            yield* agent.client.disconnectMcp({ connectionId });
+            return yield* finishPrompt(requestedSessionId, "cancelled");
+          }
         }
         yield* agent.client.disconnectMcp({ connectionId });
         yield* agent.client.sessionUpdate({
@@ -2549,7 +2571,9 @@ const program = Effect.gen(function* () {
       // QA: "qa:wait" keeps the turn working for two minutes, so a UI check can see
       // running-chat states (working rows, timers, Stop).
       if (qaFixture && promptMentions(request.prompt, "qa:wait")) {
-        yield* Effect.sleep("120 seconds");
+        if (yield* qaDelays.cancelledDuring(requestedSessionId, "120 seconds")) {
+          return yield* finishPrompt(requestedSessionId, "cancelled");
+        }
       }
 
       // QA: "qa:images" reads the workspace's sheets/*.jpg one at a time, about a second
@@ -4139,10 +4163,18 @@ const program = Effect.gen(function* () {
                 firstBlock.text,
               )?.[1]
             : undefined;
-        if (sentInstructions === undefined || sentInstructions.length < 420) {
-          throw new Error("The recitation fixture requires a full ACP instruction block.");
+        // AntigravityInstructionEcho requires a 320-character multi-line verbatim match.
+        const minRecitationChars = 320;
+        const start =
+          sentInstructions === undefined
+            ? 0
+            : Math.min(71, Math.max(0, sentInstructions.length - minRecitationChars));
+        const echo = sentInstructions?.slice(start, start + 439);
+        if (echo === undefined || echo.length < minRecitationChars || !echo.includes("\n")) {
+          throw new Error(
+            `The recitation fixture requires at least ${minRecitationChars} multi-line ACP instruction chars (got ${sentInstructions?.length ?? 0}).`,
+          );
         }
-        const echo = sentInstructions.slice(71, 510);
         for (const [messageId, text] of [
           ["reply", reply],
           ["recitation", echo.slice(0, 180)],
@@ -4178,6 +4210,23 @@ const program = Effect.gen(function* () {
   );
 
   yield* agent.handleUnknownExtRequest((method, params) => {
+    if (qaSteering && method === "_session/steering") {
+      if (
+        !params ||
+        typeof params !== "object" ||
+        !("sessionId" in params) ||
+        typeof params.sessionId !== "string" ||
+        !heldQaSessions.has(params.sessionId) ||
+        !("prompt" in params) ||
+        !Array.isArray(params.prompt) ||
+        typeof params.prompt[0]?.text !== "string"
+      )
+        return Effect.succeed({ outcome: "promptRequired" });
+      // Record delivery to a live fixture, independently of the app's optimistic row.
+      const receipt = /qa:receipt=([a-f0-9-]{36})/u.exec(params.prompt[0].text);
+      if (receipt) NodeFS.appendFileSync(qaSteering, receipt[1] + "\n", { mode: 0o600 });
+      return Effect.succeed({ outcome: "injected" });
+    }
     if (antigravityWakeSteer && method === "_test/complete-antigravity-command") {
       return Effect.gen(function* () {
         yield* agent.client.sessionUpdate({

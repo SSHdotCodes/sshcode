@@ -12,7 +12,11 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) =>
-    atom === "keybindings" ? DEFAULT_RESOLVED_KEYBINDINGS : state.presentations,
+    atom === "keybindings"
+      ? DEFAULT_RESOLVED_KEYBINDINGS
+      : atom === "activity"
+        ? { since: null, readings: [] }
+        : state.presentations,
 }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => vi.fn(),
@@ -27,8 +31,14 @@ vi.mock("../../state/server", () => ({
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => state.refreshProviders }));
 vi.mock("../../env", () => ({ isElectron: false }));
-vi.mock("../../hooks/useSettings", () => ({ usePrimarySettings: () => "24h" }));
+vi.mock("../../hooks/useSettings", () => ({
+  usePrimarySettings: () => "24h",
+  useClientSettings: () => false,
+  useClientSettingsHydrated: () => true,
+}));
+vi.mock("../../state/entities", () => ({ useThreadShells: () => [] }));
 vi.mock("../../state/usage", () => ({
+  planActivityAtom: () => "activity",
   useUsage: () => ({
     merged: mergeUsage([], USAGE_CONTRACT_VERSION),
     environments: [
@@ -154,6 +164,20 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("keeps the plan readable while activity is unavailable and leaves technical details folded", async () => {
+  await act(() => {
+    renderer = create(<UsagePage />);
+  });
+  const text = JSON.stringify(renderer.toJSON(), (key, value) =>
+    key === "props" ? undefined : value,
+  );
+  expect(text).toContain("Using it now");
+  expect(text).toContain("Live activity unavailable");
+  expect(text).not.toContain("Nothing running on this account.");
+  expect(text).toContain("in 2h 0m");
+  expect(renderer.root.findByType("details").props.open).toBeFalsy();
+});
+
 it("replaces a reassuring weekly average with the recent run-out forecast", async () => {
   const [id, presentation] = [...state.presentations][0]!;
   const provider = presentation.serverConfig.providers[0];
@@ -193,11 +217,11 @@ it("replaces a reassuring weekly average with the recent run-out forecast", asyn
   await act(() => {
     renderer = create(<UsagePage />);
   });
-  expect(text()).toContain("On pace to make it to");
+  expect(text()).toContain("On pace to last until the reset");
   setPace(12);
   await act(() => renderer.update(<UsagePage />));
-  expect(text()).toContain("At the last hour's pace you'll run out");
-  expect(text()).not.toContain("On pace to make it to");
+  expect(text()).toContain("At the last hour’s pace, this plan runs out around");
+  expect(text()).not.toContain("On pace to last until the reset");
 });
 
 it("changes the rounded-full Limits page from almost out to reached only on rejection", async () => {
@@ -231,13 +255,13 @@ it("changes the rounded-full Limits page from almost out to reached only on reje
     renderer = create(<UsagePage />);
   });
   expect(text()).toContain("<1%");
-  expect(text()).toContain("Almost out: under 1% left");
-  expect(text()).not.toContain("Limit reached");
+  expect(text()).toContain("This plan has under 1% left");
+  expect(text()).not.toContain("Session limit reached");
 
   setVerdict(true);
   await act(() => renderer.update(<UsagePage />));
-  expect(text()).toContain("Limit reached until");
-  expect(text()).not.toContain("Almost out");
+  expect(text()).toContain("Session limit reached until");
+  expect(text()).not.toContain("This plan has under 1% left");
   expect(text()).not.toContain("<1%");
 });
 

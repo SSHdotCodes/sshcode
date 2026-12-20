@@ -218,7 +218,7 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
       operation: "generateChatTabs",
       cwd: input.cwd,
       modelSelection: input.modelSelection,
-      ...buildChatTabsPrompt({ tabs: input.tabs, chats: input.chats }),
+      ...buildChatTabsPrompt(input),
     });
   });
 

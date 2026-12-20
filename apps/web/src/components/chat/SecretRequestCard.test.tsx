@@ -2,12 +2,22 @@ import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import type { ConnectionOwnerAccess } from "@t3tools/client-runtime/connection";
 import type { SecretRequestItem } from "@t3tools/client-runtime/secret-request";
 
-const test = vi.hoisted(() => ({ answer: vi.fn(), allowed: true }));
-vi.mock("@effect/atom-react", () => ({ useAtomValue: () => test.allowed }));
+const test = vi.hoisted(() => ({
+  answer: vi.fn(),
+  allowed: true,
+  access: "unknown" as ConnectionOwnerAccess,
+}));
+vi.mock("@effect/atom-react", () => ({
+  useAtomValue: (atom: unknown) => (atom === "owner-access" ? test.access : test.allowed),
+}));
 vi.mock("../../state/server", () => ({
   serverEnvironment: { answerSecretRequest: { permissionAtom: () => null } },
+}));
+vi.mock("../../state/session", () => ({
+  environmentSession: { ownerAccessAtom: () => "owner-access" },
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => test.answer }));
 vi.mock("../ui/button", () => ({
@@ -28,6 +38,85 @@ const item = {
   reason: "Call the platform",
   apiKey: { name: "FAKE_API_KEY" },
 } as SecretRequestItem;
+
+it("starts each approval in this chat, names the repo on explicit opt-in, and never asks for a saved value", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  test.answer.mockClear().mockResolvedValue({ _tag: "Success" });
+  test.allowed = true;
+  let view: ReactTestRenderer | undefined;
+  const render = (id: string, insideRepo: boolean) => {
+    const row: SecretRequestItem = {
+      ...item,
+      id: TurnItemId.make(id),
+      apiKey: {
+        name: "OPENAI_API_KEY",
+        access: {
+          chat: { device: "Mac", id: item.threadId, title: "Tests" },
+          ...(insideRepo
+            ? { repo: { root: "/code/project", otherRoot: "/work/project", name: "project" } }
+            : {}),
+          keys: [
+            {
+              id: "fixture",
+              name: "OPENAI_API_KEY",
+              variable: "OPENAI_API_KEY",
+              savedAs: "MY_KEY",
+              title: "OpenAI",
+              endpoint: "https://api.openai.com",
+              once: false,
+            },
+          ],
+        },
+      },
+    };
+    return (
+      <SecretRequestCard
+        item={row}
+        visibility="local"
+        environmentId={EnvironmentId.make("device")}
+      />
+    );
+  };
+  const radios = () => view!.root.findAllByType("input");
+  const confirm = () =>
+    view!.root.findAllByType("button").find((b) => b.children.includes("Allow access"))!;
+  try {
+    await act(async () => {
+      view = create(render("one", true));
+    });
+    expect(radios().map((r) => [r.props.type, r.props.checked])).toEqual([
+      ["radio", true],
+      ["radio", false],
+    ]);
+    await act(async () => radios()[1]!.props.onChange());
+    expect(JSON.stringify(view!.toJSON())).toContain("/work/project");
+    await act(async () => confirm().props.onClick());
+    expect(test.answer).toHaveBeenCalledWith({
+      environmentId: "device",
+      input: {
+        threadId: item.threadId,
+        turnItemId: "one",
+        answer: { type: "approve-project", scope: "repo" },
+      },
+    });
+    await act(async () => view!.update(render("two", true)));
+    expect(radios().map((r) => r.props.checked)).toEqual([true, false]);
+    await act(async () => view!.update(render("scratch", false)));
+    expect(radios()).toHaveLength(0);
+    await act(async () => confirm().props.onClick());
+    expect(test.answer).toHaveBeenLastCalledWith({
+      environmentId: "device",
+      input: {
+        threadId: item.threadId,
+        turnItemId: "scratch",
+        answer: { type: "approve-project", scope: "chat" },
+      },
+    });
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it("keeps entry private, reveals on demand, sends selected scope/expiry only through the private RPC, then clears", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -59,7 +148,7 @@ it("keeps entry private, reveals on demand, sends selected scope/expiry only thr
     );
     await act(async () => button("Show").props.onClick());
     expect(input().props.type).toBe("text");
-    await act(async () => button("All sessions").props.onClick());
+    await act(async () => button("This chat only").props.onClick());
     await act(async () => button("Never").props.onClick());
     await act(async () =>
       root()
@@ -71,7 +160,7 @@ it("keeps entry private, reveals on demand, sends selected scope/expiry only thr
       input: {
         threadId: "fake-thread",
         turnItemId: "fake-request",
-        answer: { type: "save", secret: "obviously-fake-ui-key", scope: "all", expiresAt: null },
+        answer: { type: "save", secret: "obviously-fake-ui-key", scope: "chat", expiresAt: null },
       },
     });
     expect(input().props.value).toBe("");
@@ -82,12 +171,11 @@ it("keeps entry private, reveals on demand, sends selected scope/expiry only thr
   }
 });
 
-it("uses chat and 30 days by default and refuses to answer after permission is revoked", async () => {
+it("uses all chats and no expiry by default and refuses to answer after permission is revoked", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   test.answer.mockClear();
   test.allowed = true;
   let renderer: ReactTestRenderer | undefined;
-  const before = Date.now();
   try {
     await act(async () => {
       renderer = create(
@@ -106,12 +194,9 @@ it("uses chat and 30 days by default and refuses to answer after permission is r
       renderer!.root.findByType("form").props.onSubmit({ preventDefault() {} }),
     );
     expect(test.answer.mock.lastCall?.[0].input.answer).toMatchObject({
-      scope: "chat",
-      expiresAt: expect.any(Number),
+      scope: "all",
+      expiresAt: null,
     });
-    expect(test.answer.mock.lastCall?.[0].input.answer.expiresAt).toBeGreaterThanOrEqual(
-      before + 30 * 86_400_000,
-    );
     test.allowed = false;
     await act(async () =>
       renderer!.update(
@@ -202,3 +287,80 @@ it("asks for a credential in parts on one card and saves only once every part is
     vi.unstubAllGlobals();
   }
 });
+
+it("over T3 Connect says where to approve instead of offering buttons the Mac refuses", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  test.answer.mockClear();
+  test.allowed = true;
+  test.access = "t3-connect";
+  let view: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      view = create(
+        <SecretRequestCard
+          item={{
+            ...item,
+            apiKey: {
+              name: "OPENAI_API_KEY",
+              access: {
+                chat: { device: "Mac", id: item.threadId, title: "Tests" },
+                keys: [
+                  {
+                    id: "fixture",
+                    name: "OPENAI_API_KEY",
+                    variable: "OPENAI_API_KEY",
+                    savedAs: "OPENAI_API_KEY",
+                    title: "OpenAI",
+                    endpoint: "https://api.openai.com",
+                    once: false,
+                  },
+                ],
+              },
+            },
+          }}
+          visibility="local"
+          environmentId={EnvironmentId.make("device")}
+        />,
+      );
+    });
+    const buttons = view!.root.findAllByType("button").map((b) => b.children.join(""));
+    expect(buttons).not.toContain("Allow access");
+    expect(buttons).not.toContain("Decline");
+    expect(JSON.stringify(view!.toJSON())).toContain(
+      "Approve this on the computer running SSHCode",
+    );
+    expect(test.answer).not.toHaveBeenCalled();
+  } finally {
+    test.access = "unknown";
+    act(() => view?.unmount());
+  }
+});
+
+it.each(["t3-connect", "not-owner"] as const)(
+  "a new key over a connection without owner rights (%s) says where to save instead of a dead form",
+  async (access) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    test.answer.mockClear();
+    test.allowed = true;
+    test.access = access;
+    let view: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        view = create(
+          <SecretRequestCard
+            item={item}
+            visibility="local"
+            environmentId={EnvironmentId.make("device")}
+          />,
+        );
+      });
+      expect(view!.root.findAllByType("input")).toEqual([]);
+      expect(view!.root.findAllByType("button")).toEqual([]);
+      expect(JSON.stringify(view!.toJSON())).toContain("Save this on the computer running SSHCode");
+      expect(test.answer).not.toHaveBeenCalled();
+    } finally {
+      test.access = "unknown";
+      act(() => view?.unmount());
+    }
+  },
+);

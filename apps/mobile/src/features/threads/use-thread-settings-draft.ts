@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import type { ModelPickerChoice } from "@t3tools/contracts";
+import { effortPicked, draftPickerChoice } from "@t3tools/shared/harnessDefaults";
+import { useMemo, useState, useCallback, type SetStateAction } from "react";
 import type {
   ModelSelection,
   ProviderOptionDescriptor,
@@ -20,8 +22,15 @@ export function useThreadSettingsDraft(props: {
   readonly optionDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
   readonly runtimeMode: RuntimeMode;
   /** `accountPinned`: the account was picked by name, so a new chat stays on it. */
-  readonly onSelectModel: (option: ModelOption, accountPinned: boolean) => void;
-  readonly onUpdateOptionSelections: (options: ReadonlyArray<ProviderOptionSelection>) => void;
+  readonly onSelectModel: (
+    option: ModelOption,
+    accountPinned: boolean,
+    modelPick?: ModelPickerChoice,
+  ) => void;
+  readonly onUpdateOptionSelections: (
+    options: ReadonlyArray<ProviderOptionSelection>,
+    modelPick?: ModelPickerChoice,
+  ) => void;
   readonly onUpdateRuntimeMode: (
     mode: RuntimeMode,
     options?: { readonly remember?: boolean },
@@ -29,7 +38,15 @@ export function useThreadSettingsDraft(props: {
   readonly prompt?: string | undefined;
   readonly onPromptChange?: ((prompt: string) => void) | undefined;
 }) {
-  const [pendingModel, setPendingModel] = useState<ModelOption | null>(null);
+  const [pendingModel, setModel] = useState<ModelOption | null>(null);
+  const [pendingPick, setPick] = useState<ModelPickerChoice>();
+  const setPendingModel = useCallback(
+    (next: SetStateAction<ModelOption | null>, pick?: ModelPickerChoice) => {
+      setModel(next);
+      setPick(pick);
+    },
+    [],
+  );
   const [pendingOptions, setPendingOptions] =
     useState<ReadonlyArray<ProviderOptionSelection> | null>(null);
   // Only an explicit pick overrides the thread's mode; otherwise follow it, so a
@@ -107,15 +124,27 @@ export function useThreadSettingsDraft(props: {
     }
     const next = applyProviderOptionSelection(descriptors, { id, value }, selection?.options);
     if (!next) return;
-    if (props.applyImmediately) props.onUpdateOptionSelections(next);
-    else if (pendingModel)
-      setPendingModel({ ...pendingModel, selection: { ...pendingModel.selection, options: next } });
+    const effort = effortPicked(descriptors, { id, value }, Date.now());
+    const pick = effort && selection ? { model: selection.model, effort } : undefined;
+    if (props.applyImmediately) {
+      if (pick) props.onUpdateOptionSelections(next, pick);
+      else props.onUpdateOptionSelections(next);
+      return;
+    }
+    if (pick) setPick((current) => draftPickerChoice(current, pick));
+    if (pendingModel)
+      setModel({ ...pendingModel, selection: { ...pendingModel.selection, options: next } });
     else setPendingOptions(next);
   };
   const save = (compatibleRuntimeMode: RuntimeMode, accountPinned = false) => {
     if (props.applyImmediately) return;
-    if (pendingModel) props.onSelectModel(pendingModel, accountPinned);
-    else if (pendingOptions) props.onUpdateOptionSelections(pendingOptions);
+    if (pendingModel) {
+      if (pendingPick) props.onSelectModel(pendingModel, accountPinned, pendingPick);
+      else props.onSelectModel(pendingModel, accountPinned);
+    } else if (pendingOptions) {
+      if (pendingPick?.effort) props.onUpdateOptionSelections(pendingOptions, pendingPick);
+      else props.onUpdateOptionSelections(pendingOptions);
+    }
     if (compatibleRuntimeMode !== props.runtimeMode) {
       props.onUpdateRuntimeMode(compatibleRuntimeMode, {
         remember: compatibleRuntimeMode === pendingRuntimeMode,

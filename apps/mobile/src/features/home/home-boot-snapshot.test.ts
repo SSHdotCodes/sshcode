@@ -20,6 +20,8 @@ import {
   captureHomeFirstScreenSnapshot,
   homeFirstScreenFilterKey,
   homeFirstScreenSignature,
+  restorePendingHomeRows,
+  restorePendingHomeCapabilities,
   readHomeBootFirstScreenSync,
   resetHomeBootFirstScreenCacheForTests,
 } from "./home-boot-snapshot";
@@ -114,4 +116,27 @@ describe("home-boot-snapshot", () => {
     expect(hydrated?.settlementEnvironmentIds.has(envId)).toBe(true);
     expect(readHomeBootFirstScreenSync(homeFirstScreenFilterKey("other", ""))).toBeNull();
   });
+});
+
+it("keeps a second computer's pins and projects until that computer is ready", () => {
+  const mac = "mac" as EnvironmentId,
+    workstation = "workstation" as EnvironmentId,
+    removed = "disabled" as EnvironmentId;
+  const row = (environmentId: EnvironmentId, id: string) => ({ id, environmentId });
+  const saved = [
+    row(mac, "archived"),
+    row(workstation, "pinned"),
+    row(workstation, "live"),
+    row(removed, "private"),
+  ];
+  const current = [row(mac, "pinned"), row(workstation, "live")];
+  const waiting = new Set([workstation]);
+  const first = restorePendingHomeRows(current, saved, waiting);
+  expect(first).toEqual([...current, saved[1]]);
+  expect(first[1]).toBe(current[1]);
+  expect(restorePendingHomeCapabilities(new Set([mac]), new Set([workstation, removed]), waiting)).toEqual(
+    new Set([mac, workstation]),
+  );
+  expect(restorePendingHomeRows(current, saved, new Set())).toBe(current);
+  expect(restorePendingHomeRows([saved[1]!], saved, new Set([mac]))).toEqual([saved[1], saved[0]]);
 });

@@ -517,7 +517,17 @@ export function isModelGoneFailure(
     isProviderBusyMessage(failure.message)
   )
     return false;
-  return MODEL_GONE.test(`${failure.code ?? ""} ${failure.message}`);
+  if (MODEL_GONE.test(`${failure.code ?? ""} ${failure.message}`)) return true;
+  // Some ACP agents pass through a generic RPC code and the upstream JSON body.
+  // Match the exact error discriminator. "Invalid model options" is a request
+  // error, and a gateway outage must never retire an otherwise working ID.
+  if (
+    failure.code !== "invalid_model" &&
+    !/"(?:type|code)"\s*:\s*"invalid_model"/u.test(failure.message)
+  )
+    return false;
+  const status = providerHttpStatus(failure.message, failure.code);
+  return status === undefined || status === 400 || status === 404 || status === 422;
 }
 
 function providerFailureSummary(

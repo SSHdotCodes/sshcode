@@ -1,5 +1,4 @@
-import { ClerkProvider, useAuth } from "@clerk/expo";
-import { tokenCache } from "@clerk/expo/token-cache";
+import { ClerkProvider, useAuth, type TokenCache } from "@clerk/expo";
 import { ManagedRelay, setManagedRelaySession } from "@t3tools/client-runtime/relay";
 import {
   reportAtomCommandResult,
@@ -7,9 +6,12 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { pendingRemoteLinkInviteStore } from "@t3tools/client-runtime/thread-links";
 import * as Effect from "effect/Effect";
+import * as SecureStore from "expo-secure-store";
 import { type ReactNode, useEffect, useRef } from "react";
 
+import { clearEncryptedFileCache } from "../../lib/environmentFileCache";
 import { runtime } from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -25,6 +27,52 @@ import {
 import { clearConnectOnboardingRequest, requestConnectOnboarding } from "./connectOnboarding";
 import { resolveCloudPublicConfig, resolveRelayClerkTokenOptions } from "./publicConfig";
 import { removeCloudEnvironments } from "./cloud-drafts";
+
+type ClerkSecureStoreApi = Pick<
+  typeof SecureStore,
+  "getItemAsync" | "setItemAsync" | "deleteItemAsync"
+> & {
+  readonly AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY?: number;
+};
+
+/**
+ * Device-only Clerk token cache. Unlike `@clerk/expo/token-cache` (which uses migratable
+ * `AFTER_FIRST_UNLOCK` and deletes on any read error), this pins tokens to
+ * `AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY` so they stay off iCloud/device backups and never wipe on
+ * transient locked-device reads.
+ */
+export function createDeviceOnlyClerkTokenCache(
+  secureStore: ClerkSecureStoreApi = SecureStore,
+): TokenCache {
+  let options: SecureStore.SecureStoreOptions | undefined;
+  try {
+    options =
+      typeof secureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY === "number"
+        ? { keychainAccessible: secureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY }
+        : undefined;
+  } catch {
+    options = undefined;
+  }
+  return {
+    getToken: async (key) => {
+      try {
+        return await (options
+          ? secureStore.getItemAsync(key, options)
+          : secureStore.getItemAsync(key));
+      } catch {
+        return null;
+      }
+    },
+    saveToken: (key, token) =>
+      options
+        ? secureStore.setItemAsync(key, token, options)
+        : secureStore.setItemAsync(key, token),
+    clearToken: (key) =>
+      options ? secureStore.deleteItemAsync(key, options) : secureStore.deleteItemAsync(key),
+  };
+}
+
+const deviceOnlyClerkTokenCache = createDeviceOnlyClerkTokenCache();
 
 function resetManagedRelayTokenCache() {
   return settleAsyncResult(() =>
@@ -82,6 +130,12 @@ function CloudAuthBridge(props: { readonly children: ReactNode }) {
     // environments; sign-out drops any not-yet-presented request instead.
     const isAccountTransition =
       previousObservedAccount !== undefined && previousObservedAccount !== nextAccount;
+    // Clear pending Link invites only when leaving an active cloud account (sign-out or
+    // account switch), never on cold start or signed-out mounts where direct/Tailscale
+    // users open cold-launch invites without T3 Connect.
+    if (isAccountTransition && previousObservedAccount !== null) {
+      pendingRemoteLinkInviteStore.clear();
+    }
     if (isAccountTransition && nextAccount === null) {
       clearConnectOnboardingRequest();
     }
@@ -93,10 +147,20 @@ function CloudAuthBridge(props: { readonly children: ReactNode }) {
       } | null,
       accountId: string | null,
     ) => {
-      const removal = await removeRelayEnvironments(accountId);
-      if (removal._tag !== "Success") throw squashAtomCommandFailure(removal);
+      let removalFailure: unknown = null;
+      try {
+        const removal = await removeRelayEnvironments(accountId);
+        if (removal._tag !== "Success") {
+          removalFailure = squashAtomCommandFailure(removal);
+        }
+      } catch (cause) {
+        removalFailure = cause;
+      }
+      // Always revoke cached relay access tokens, unregister push delivery, and clear decrypted
+      // E2E file caches even when draft archival or environment registry removal fails.
       const cleanup = [
         resetManagedRelayTokenCache(),
+        settlePromise(() => clearEncryptedFileCache()),
         ...(previous
           ? [
               settleAsyncResult(() =>
@@ -111,6 +175,7 @@ function CloudAuthBridge(props: { readonly children: ReactNode }) {
       for (const result of results) {
         reportAtomCommandResult(result, { label: "cloud account cleanup" });
       }
+      if (removalFailure !== null) throw removalFailure;
     };
     const queueAccountCleanup = (previous: typeof previousTokenProviderRef.current) => {
       const previousTransition = accountTransitionRef.current ?? Promise.resolve();
@@ -213,7 +278,7 @@ export function CloudAuthProvider(props: { readonly children: ReactNode }) {
   }
 
   return (
-    <ClerkProvider publishableKey={publishableKey} tokenCache={tokenCache}>
+    <ClerkProvider publishableKey={publishableKey} tokenCache={deviceOnlyClerkTokenCache}>
       <CloudAuthBridge>{props.children}</CloudAuthBridge>
     </ClerkProvider>
   );

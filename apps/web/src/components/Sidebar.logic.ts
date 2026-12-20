@@ -7,6 +7,7 @@ import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
 import { failureNeedsYou } from "@t3tools/client-runtime/state/thread-inbox";
 import * as DateTime from "effect/DateTime";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { turnWait } from "@t3tools/shared/chatControls";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import * as React from "react";
 import {
@@ -806,6 +807,15 @@ type ThreadStatusInput = Pick<
 > & {
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
+  /** The raw shell, for a turn that only waits; rows built without it keep Working. */
+  source?: SidebarThreadSummary["source"] | undefined;
+};
+
+const WAITING_PILL: ThreadStatusPill = {
+  label: "Waiting",
+  colorClass: "text-sidebar-muted-foreground",
+  dotClass: "bg-sidebar-muted-foreground",
+  pulse: false,
 };
 
 export interface ThreadJumpHintVisibilityController {
@@ -1575,6 +1585,8 @@ export function resolveThreadStatusPill(input: {
   }
 
   if (thread.runtime?.status === "running" || thread.runtime?.status === "waiting") {
+    // A turn that only waits (a sleep, or other chats) is calm, as after its turn.
+    if (thread.source !== undefined && turnWait(thread.source) !== null) return WAITING_PILL;
     return {
       label: "Working",
       colorClass: "text-info-foreground/80",
@@ -1597,12 +1609,7 @@ export function resolveThreadStatusPill(input: {
   }
 
   if (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) {
-    return {
-      label: "Waiting",
-      colorClass: "text-sidebar-muted-foreground",
-      dotClass: "bg-sidebar-muted-foreground",
-      pulse: false,
-    };
+    return WAITING_PILL;
   }
 
   const hasPlanReadyPrompt =

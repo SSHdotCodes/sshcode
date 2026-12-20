@@ -12,6 +12,7 @@ import {
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
   readCustomModelEntries,
+  reportedContextWindow,
 } from "@t3tools/shared/model";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 
@@ -133,6 +134,7 @@ export interface ClaudeReportedModel {
   readonly slug: string;
   readonly name: string;
   readonly effortLevels: ReadonlyArray<string>;
+  readonly contextWindow?: number;
 }
 
 /** The effort levels Claude Code takes as they are, with the names the manifest uses. */
@@ -167,13 +169,15 @@ export function parseClaudeReportedModels(models: unknown): ReadonlyArray<Claude
     const displayName = text("displayName");
     if (!slug || !displayName || reported.has(slug.toLowerCase())) continue;
     const levels: unknown = Reflect.get(entry, "supportedEffortLevels");
+    const contextWindow = reportedContextWindow(entry);
     reported.set(slug.toLowerCase(), {
       slug,
       name: /^claude\b/i.test(displayName) ? displayName : `Claude ${displayName}`,
+      ...(contextWindow ? { contextWindow } : {}),
       effortLevels: Array.isArray(levels)
         ? levels.filter(
             (level): level is string =>
-              typeof level === "string" && level in REPORTED_EFFORT_LABELS,
+              typeof level === "string" && Object.hasOwn(REPORTED_EFFORT_LABELS, level),
           )
         : [],
     });
@@ -221,6 +225,7 @@ export function withClaudeReportedModels(
       badge: "new",
       isCustom: false,
       capabilities: {
+        ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
         optionDescriptors:
           model.effortLevels.length === 0
             ? []

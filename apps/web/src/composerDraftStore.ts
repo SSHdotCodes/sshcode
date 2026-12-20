@@ -1,3 +1,4 @@
+import { draftPickerChoice } from "@t3tools/shared/harnessDefaults";
 import { AutoModelDraftSchema, isAutoModelDraft } from "./autoModel/draftSchema";
 import { composerImageDedupKey, rememberComposerImageBytes } from "./lib/composerImageFingerprint";
 import {
@@ -14,6 +15,7 @@ import {
   defaultInstanceIdForDriver,
   EnvironmentId,
   ModelSelection,
+  ModelPickerChoice,
   ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
@@ -432,6 +434,7 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   // selections (project default / sticky) leave it unset so later seeds can
   // replace them; legacy entries predate the flag and read as seeded too.
   modelSelectionExplicit: Schema.optionalKey(Schema.Boolean),
+  modelPick: Schema.optionalKey(ModelPickerChoice),
   // True only when a human picked the selection's account by name (Runs in, the Usage
   // card): the draft then stays on it instead of following the account with room.
   modelAccountPinned: Schema.optionalKey(Schema.Boolean),
@@ -597,6 +600,7 @@ export interface ComposerThreadDraftState {
    * may replace it. Legacy entries predate the flag and read as seeded.
    */
   modelSelectionExplicit?: boolean;
+  modelPick?: ModelPickerChoice;
   /**
    * True only when a human picked the active selection's account by name.
    * A new chat then stays on that account; without it the chat follows the
@@ -790,6 +794,7 @@ interface ComposerDraftStoreState {
     modelSelection: ModelSelection | null | undefined,
     opts?: {
       explicit?: boolean;
+      modelPick?: ModelPickerChoice;
       /** With `explicit`: the user picked this account by name, so the draft stays on it. */
       accountPinned?: boolean;
       /**
@@ -818,6 +823,7 @@ interface ComposerDraftStoreState {
       instanceId?: ProviderInstanceId | null | undefined;
       model?: string | null | undefined;
       persistSticky?: boolean;
+      modelPick?: ModelPickerChoice;
     },
   ) => void;
   setRuntimeMode: (
@@ -2396,6 +2402,8 @@ function normalizePersistedDraftsByThreadId(
             modelSelectionByProvider: compactModelSelectionByProvider(modelSelectionByProvider),
             activeProvider,
             ...(modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
+            ...(modelSelectionExplicit &&
+              draftCandidate.modelPick && { modelPick: draftCandidate.modelPick }),
             ...(modelAccountPinned ? { modelAccountPinned: true } : {}),
           }
         : {}),
@@ -2437,6 +2445,7 @@ function stripLegacyModelSeedsFromEmptyDraftSessions(
         activeProvider: _activeProvider,
         modelSelectionByProvider: _modelSelectionByProvider,
         modelSelectionExplicit: _modelSelectionExplicit,
+        modelPick: _modelPick,
         modelAccountPinned: _modelAccountPinned,
         ...retained
       } = draft;
@@ -2572,6 +2581,7 @@ export function partializeComposerDraftStoreState(
             ),
             activeProvider: draft.activeProvider,
             ...(draft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
+            ...(draft.modelPick && { modelPick: draft.modelPick }),
             ...(draft.modelAccountPinned ? { modelAccountPinned: true } : {}),
           }
         : {}),
@@ -2855,6 +2865,7 @@ function toHydratedThreadDraft(
     modelSelectionByProvider,
     activeProvider,
     ...(persistedDraft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
+    ...(persistedDraft.modelPick && { modelPick: persistedDraft.modelPick }),
     ...(persistedDraft.modelAccountPinned ? { modelAccountPinned: true } : {}),
     ...(persistedDraft.autoModel
       ? { autoModel: reviveAutoModelDraft(persistedDraft.autoModel) }
@@ -3377,6 +3388,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             const {
               modelSelectionExplicit: _modelSelectionExplicit,
+              modelPick: _modelPick,
               modelAccountPinned: _modelAccountPinned,
               ...retained
             } = base;
@@ -3490,10 +3502,15 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const nextActiveProvider = normalized?.instanceId ?? base.activeProvider;
             // Only a selection the user made can carry an account they picked.
             const accountPinned = opts?.explicit === true && opts.accountPinned === true;
+            const modelPick =
+              opts?.explicit && opts.modelPick && opts.modelPick.model === normalized?.model
+                ? draftPickerChoice(base.modelPick, opts.modelPick)
+                : undefined;
             if (
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               base.activeProvider === nextActiveProvider &&
               (base.modelSelectionExplicit ?? false) === (opts?.explicit === true) &&
+              Equal.equals(base.modelPick, modelPick) &&
               (base.modelAccountPinned ?? false) === accountPinned
             ) {
               return state;
@@ -3503,6 +3520,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             // replace it. The account pin goes the same way.
             const {
               modelSelectionExplicit: _previousExplicit,
+              modelPick: _previousPick,
               modelAccountPinned: _previousPinned,
               ...restBase
             } = base;
@@ -3511,6 +3529,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               modelSelectionByProvider: nextMap,
               activeProvider: nextActiveProvider,
               ...(opts?.explicit === true ? { modelSelectionExplicit: true as const } : {}),
+              ...(modelPick && { modelPick }),
               ...(accountPinned ? { modelAccountPinned: true as const } : {}),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
@@ -3656,6 +3675,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
 
             if (
+              !options?.modelPick &&
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               Equal.equals(state.stickyModelSelectionByProvider, nextStickyMap) &&
               Equal.equals(state.stickyOptionsByModelByProvider, nextOptionsByModel) &&
@@ -3672,6 +3692,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...(options?.instanceId ? { activeProvider: instanceKey } : {}),
               modelSelectionByProvider: nextMap,
               modelSelectionExplicit: true,
+              ...(options?.modelPick && {
+                modelPick: draftPickerChoice(base.modelPick, options.modelPick),
+              }),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {

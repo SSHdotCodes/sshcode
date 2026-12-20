@@ -4,8 +4,9 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Namespaces Keychain accounts by isolated server state directory.
-import * as NodeCrypto from "node:crypto";
+import { vaultServiceName } from "@t3tools/shared/browserPeer";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Keep credential bytes on private pipes outside ProcessRunner logging.
+import * as NodeChildProcess from "node:child_process";
 
 import * as ServerConfig from "../config.ts";
 
@@ -19,14 +20,19 @@ export class ApiKeyVault extends Context.Service<
       value: Redacted.Redacted<string>,
     ) => Effect.Effect<void, ApiKeyError>;
     readonly remove: (id: string) => Effect.Effect<void, ApiKeyError>;
+    readonly openEnrollment: (
+      envelope: string,
+    ) => Effect.Effect<Redacted.Redacted<string>, ApiKeyError>;
   }
 >()("t3/secrets/ApiKeyVault") {}
+
+export { vaultServiceName };
 
 export const layer = Layer.effect(
   ApiKeyVault,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    const service = `codes.ssh.api-keys.${NodeCrypto.createHash("sha256").update(config.stateDir).digest("hex")}`;
+    const service = vaultServiceName(config.stateDir);
     // Native failures can contain library inputs. Keep causes out of logs and traces.
     const access = <A>(operation: () => Promise<A>) =>
       Effect.tryPromise({
@@ -34,6 +40,23 @@ export const layer = Layer.effect(
         catch: () => new ApiKeyError({ reason: "storage" }),
       });
     return ApiKeyVault.of({
+      openEnrollment: (envelope) =>
+        access(
+          () =>
+            new Promise<Redacted.Redacted<string>>((resolve, reject) => {
+              const child = NodeChildProcess.execFile(
+                "/usr/bin/systemd-creds",
+                ["--user", "decrypt", "--name=sshcode-enrollment", "-", "-"],
+                { encoding: "utf8", timeout: 10000, maxBuffer: 4096 },
+                (error, plain) => {
+                  if (error || !/^[A-Za-z0-9_-]{43}$/.test(plain)) reject(new Error());
+                  else resolve(Redacted.make(plain));
+                },
+              );
+              child.stdin!.on("error", () => reject(new Error()));
+              child.stdin!.end(envelope);
+            }),
+        ),
       get: (id) =>
         access(async () => {
           const value = await new AsyncEntry(service, id).getPassword();
@@ -53,6 +76,10 @@ export const layer = Layer.effect(
 export const layerMemory = Layer.sync(ApiKeyVault, () => {
   const values = new Map<string, Redacted.Redacted<string>>();
   return ApiKeyVault.of({
+    openEnrollment: (blob) =>
+      blob.startsWith("fixture:")
+        ? Effect.succeed(Redacted.make(blob.slice(8)))
+        : Effect.fail(new ApiKeyError({ reason: "storage" })),
     get: (id) => Effect.sync(() => values.get(id)),
     set: (id, value) =>
       Effect.sync(() => {

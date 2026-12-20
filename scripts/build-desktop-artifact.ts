@@ -165,6 +165,63 @@ export function resourceMonitorExecutableName(platform: typeof BuildPlatform.Typ
   return platform === "win" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
 }
 
+/**
+ * A directory the resource monitor build compiles sources from, and the fixed
+ * prefix rustc writes in its place. Release binaries otherwise keep absolute
+ * source paths in panic locations: dependency sources under the Cargo home,
+ * std sources under the toolchain's rust-src, and build-script output under
+ * the checkout's target directory.
+ */
+export interface ResourceMonitorBuildRoot {
+  readonly label: string;
+  readonly path: string;
+  readonly virtualPath: string;
+}
+
+const CARGO_ENCODED_RUSTFLAGS_SEPARATOR = "\x1f";
+
+/**
+ * CARGO_ENCODED_RUSTFLAGS for one resource monitor target: the flags Cargo
+ * would otherwise take from the environment, then one remap per build root.
+ * The encoded form keeps paths with spaces whole, rustc applies the last
+ * matching remap so nested roots go last, and fixed virtual prefixes keep
+ * Cargo's fingerprint, and with it incremental rebuilds, stable across runs.
+ */
+export function resourceMonitorEncodedRustFlags(
+  env: Readonly<Record<string, string | undefined>>,
+  rustTarget: string,
+  roots: ReadonlyArray<ResourceMonitorBuildRoot>,
+): string {
+  const encoded = env.CARGO_ENCODED_RUSTFLAGS;
+  const targetRustFlags = `CARGO_TARGET_${rustTarget.toUpperCase().replaceAll("-", "_")}_RUSTFLAGS`;
+  const inherited =
+    encoded !== undefined
+      ? encoded === ""
+        ? []
+        : encoded.split(CARGO_ENCODED_RUSTFLAGS_SEPARATOR)
+      : (env.RUSTFLAGS ?? env[targetRustFlags] ?? env.CARGO_BUILD_RUSTFLAGS ?? "")
+          .split(/\s+/u)
+          .filter((flag) => flag !== "");
+  const remaps = [...roots]
+    .sort((left, right) => left.path.length - right.path.length)
+    .map((root) => `--remap-path-prefix=${root.path}=${root.virtualPath}`);
+  // Apple's linker can retain absolute N_OSO paths to object files even
+  // when rustc remaps the source locations and Cargo strips symbols.
+  const linkFlags = rustTarget.endsWith("-apple-darwin") ? ["-C", "link-arg=-Wl,-S"] : [];
+  return [...inherited, ...remaps, ...linkFlags].join(CARGO_ENCODED_RUSTFLAGS_SEPARATOR);
+}
+
+/** Labels of the build roots that still appear as path prefixes in a binary. */
+function findEmbeddedResourceMonitorBuildRoots(
+  binary: Uint8Array,
+  roots: ReadonlyArray<ResourceMonitorBuildRoot>,
+): ReadonlyArray<string> {
+  const bytes = Buffer.from(binary.buffer, binary.byteOffset, binary.byteLength);
+  return roots
+    .filter((root) => bytes.includes(`${root.path}/`) || bytes.includes(`${root.path}\\`))
+    .map((root) => root.label);
+}
+
 const PLATFORM_CONFIG: Record<typeof BuildPlatform.Type, PlatformConfig> = {
   mac: {
     cliFlag: "--mac",
@@ -480,6 +537,25 @@ export class ResourceMonitorBuildOutputMissingError extends Schema.TaggedError<R
 ) {
   override get message(): string {
     return `Resource monitor build for ${this.rustTarget} did not produce ${this.binaryPath}.`;
+  }
+}
+
+// Names roots by label and the binary relative to the checkout, so the build
+// log does not repeat the paths it refuses to ship.
+export class ResourceMonitorEmbedsBuildRootsError extends Schema.TaggedError<ResourceMonitorEmbedsBuildRootsError>()(
+  "ResourceMonitorEmbedsBuildRootsError",
+  {
+    binaryPath: Schema.String,
+    rustTarget: Schema.String,
+    roots: Schema.Array(Schema.String),
+    reused: Schema.Boolean,
+  },
+) {
+  override get message(): string {
+    const remedy = this.reused
+      ? "Unset T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR so the build recompiles it with remapped paths."
+      : "Its --remap-path-prefix flags did not cover them, so the build refuses to ship it.";
+    return `The ${this.rustTarget} resource monitor at ${this.binaryPath} embeds absolute paths under the ${this.roots.join(", ")}. ${remedy}`;
   }
 }
 
@@ -2469,6 +2545,40 @@ export const stageLinuxCaptureHelper = Effect.fn("stageLinuxCaptureHelper")(func
   }
 });
 
+// Same toolchain Cargo picks: RUSTC wins, and rustup resolves overrides from the cwd.
+const queryRustSysroot = Effect.fn("queryRustSysroot")(function* (repoRoot: string) {
+  const env = yield* HostProcess.Environment;
+  const result = yield* spawnAndCollectOutput(
+    ChildProcess.make(env.RUSTC || "rustc", ["--print", "sysroot"], { cwd: repoRoot }),
+  ).pipe(Effect.orElseSucceed(() => null));
+  return result?.exitCode === 0 ? result.stdout.trim() : "";
+});
+
+const resolveResourceMonitorBuildRoots = Effect.fn("resolveResourceMonitorBuildRoots")(function* (
+  repoRoot: string,
+  rustSysroot: string,
+) {
+  const path = yield* Path.Path;
+  const env = yield* HostProcess.Environment;
+  const home = yield* HostProcess.HomeDirectory;
+  // Cargo resolves a relative CARGO_HOME against its cwd, which is the checkout here.
+  const cargoHome = env.CARGO_HOME
+    ? path.resolve(repoRoot, env.CARGO_HOME)
+    : home && path.join(home, ".cargo");
+  const roots: ReadonlyArray<ResourceMonitorBuildRoot> = [
+    { label: "home directory", path: home, virtualPath: "~" },
+    { label: "Cargo home", path: cargoHome, virtualPath: "/cargo-home" },
+    { label: "Rust toolchain", path: rustSysroot, virtualPath: "/rust-toolchain" },
+    { label: "checkout", path: repoRoot, virtualPath: "/t3code" },
+  ];
+  return roots.flatMap((root) => {
+    if (root.path === "") return [];
+    const resolved = path.resolve(root.path);
+    // A filesystem root would remap, and match, every absolute path.
+    return path.parse(resolved).root === resolved ? [] : [{ ...root, path: resolved }];
+  });
+});
+
 export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* (input: {
   readonly repoRoot: string;
   readonly stageResourcesDir: string;
@@ -2478,11 +2588,17 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const env = yield* HostProcess.Environment;
   const manifestPath = path.join(input.repoRoot, "native/resource-monitor/Cargo.toml");
   const executableName = resourceMonitorExecutableName(input.platform);
   const rustTargets = resolveResourceMonitorRustTargets(input.platform, input.arch);
   const reuseResourceMonitor = yield* Config.Boolean("T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR").pipe(
     Config.withDefault(false),
+  );
+  // Reuse must work without a Rust toolchain; the home root still covers rustup's default.
+  const buildRoots = yield* resolveResourceMonitorBuildRoots(
+    input.repoRoot,
+    reuseResourceMonitor ? "" : yield* queryRustSysroot(input.repoRoot),
   );
   const builtBinaries: string[] = [];
 
@@ -2501,6 +2617,10 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
         ChildProcess.make(spawnCommand.command, spawnCommand.args, {
           cwd: input.repoRoot,
           shell: spawnCommand.shell,
+          env: {
+            CARGO_ENCODED_RUSTFLAGS: resourceMonitorEncodedRustFlags(env, rustTarget, buildRoots),
+          },
+          extendEnv: true,
         }),
         {
           label: `cargo build resource monitor (${rustTarget})`,
@@ -2522,6 +2642,18 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
         rustTarget,
         platform: input.platform,
         arch: input.arch,
+      });
+    }
+    const embeddedRoots = findEmbeddedResourceMonitorBuildRoots(
+      yield* fs.readFile(binaryPath),
+      buildRoots,
+    );
+    if (embeddedRoots.length > 0) {
+      return yield* new ResourceMonitorEmbedsBuildRootsError({
+        binaryPath: path.relative(input.repoRoot, binaryPath),
+        rustTarget,
+        roots: embeddedRoots,
+        reused: reuseResourceMonitor,
       });
     }
     if (reuseResourceMonitor) {

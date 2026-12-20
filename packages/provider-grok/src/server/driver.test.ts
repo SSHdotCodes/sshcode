@@ -316,6 +316,171 @@ it.layer(layerTest)("GrokDriver", (it) => {
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
+  it.effect.skipIf(windowsHost)(
+    "refreshes Grok usage limits without re-running status or whoami probes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const percentFile = path.join(dir, "percent.txt");
+        yield* fs.writeFileString(percentFile, "15");
+        yield* fs.writeFileString(path.join(dir, "auth.json"), '{"session":1}');
+        const binaryPath = writeFakeCli({
+          directory: dir,
+          name: "grok",
+          source: `
+            import * as nodeFs from "node:fs";
+            import { createInterface } from "node:readline";
+            switch (process.argv[2]) {
+              case "--version": console.log("grok 1.0.97"); break;
+              case "models": console.log("You are logged in with grok.com.\\n  * grok-4.7 (default)"); break;
+              case "inspect": console.log(JSON.stringify({ skills: [] })); break;
+              case "whoami":
+                console.log(JSON.stringify({ isAuthenticated: true, userInfo: { email: "grok@example.test" } }));
+                break;
+              case "usage": {
+                const usedPercent = Number(nodeFs.readFileSync(${JSON.stringify(percentFile)}, "utf8").trim());
+                console.log(JSON.stringify({ status: "ok", period: "weekly", usedPercent }));
+                break;
+              }
+              case "agent": {
+                for await (const line of createInterface({ input: process.stdin })) {
+                  const { id } = JSON.parse(line);
+                  const result = {
+                    protocolVersion: 1,
+                    agentCapabilities: {},
+                    authMethods: [{ id: "cached_token", name: "Cached" }],
+                    _meta: { modelState: {
+                      currentModelId: "grok-4.7",
+                      availableModels: [{ modelId: "grok-4.7", name: "Grok 4.7" }],
+                    } },
+                  };
+                  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+                }
+                break;
+              }
+            }
+          `,
+        });
+        const spawnedSubcommands: Array<string> = [];
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const counting = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            spawnedSubcommands.push(command.args[0] ?? "");
+          }
+          return spawner.spawn(command);
+        });
+        const host = yield* ProviderHost.ProviderHost;
+        const instance = yield* GrokDriver.create({
+          instanceId: ProviderInstanceId.make("grok-usage-only"),
+          displayName: undefined,
+          enabled: true,
+          environment: [],
+          config: { ...GrokDriver.defaultConfig(), binaryPath, homePath: dir },
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, counting),
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            initialProbeReady: Effect.never,
+            shouldRunBackgroundWork: () => Effect.succeed(false),
+          }),
+        );
+
+        const initial = yield* instance.snapshot.refresh;
+        expect(initial.status).toBe("ready");
+        expect(initial.auth.email).toBe("grok@example.test");
+        expect(instance.snapshot.refreshUsageLimits).toBeDefined();
+
+        // Wait for the initial enrichment usage probe to settle, then clear counts.
+        yield* instance.snapshot.refreshUsageLimits!;
+        spawnedSubcommands.length = 0;
+
+        yield* fs.writeFileString(percentFile, "42");
+        const updated = yield* instance.snapshot.refreshUsageLimits!;
+        expect(updated.usageLimits?.windows[0]?.usedPercent).toBe(42);
+        // Only `usage --json` ran: no --version, models, agent/acp, or whoami.
+        expect(spawnedSubcommands).toEqual(["usage"]);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "re-reads the account email after invalidateCaches while auth.json is unchanged",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        yield* fs.writeFileString(path.join(dir, "auth.json"), '{"session":1}');
+        const binaryPath = writeFakeCli({
+          directory: dir,
+          name: "grok",
+          source: `
+            import { createInterface } from "node:readline";
+            switch (process.argv[2]) {
+              case "--version": console.log("grok 1.0.97"); break;
+              case "models": console.log("You are logged in with grok.com.\\n  * grok-4.7 (default)"); break;
+              case "inspect": console.log(JSON.stringify({ skills: [] })); break;
+              case "whoami":
+                console.log(JSON.stringify({ isAuthenticated: true, userInfo: { email: "grok@example.test" } }));
+                break;
+              case "usage": console.log(JSON.stringify({ status: "ok", period: "weekly", usedPercent: 1 })); break;
+              case "agent": {
+                for await (const line of createInterface({ input: process.stdin })) {
+                  const { id } = JSON.parse(line);
+                  const result = {
+                    protocolVersion: 1,
+                    agentCapabilities: {},
+                    authMethods: [{ id: "cached_token", name: "Cached" }],
+                    _meta: { modelState: {
+                      currentModelId: "grok-4.7",
+                      availableModels: [{ modelId: "grok-4.7", name: "Grok 4.7" }],
+                    } },
+                  };
+                  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+                }
+                break;
+              }
+            }
+          `,
+        });
+        let whoamiRuns = 0;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const counting = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command) && command.args[0] === "whoami") {
+            whoamiRuns += 1;
+          }
+          return spawner.spawn(command);
+        });
+        const host = yield* ProviderHost.ProviderHost;
+        const instance = yield* GrokDriver.create({
+          instanceId: ProviderInstanceId.make("grok-invalidate"),
+          displayName: undefined,
+          enabled: true,
+          environment: [],
+          config: { ...GrokDriver.defaultConfig(), binaryPath, homePath: dir },
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, counting),
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            initialProbeReady: Effect.never,
+            shouldRunBackgroundWork: () => Effect.succeed(false),
+          }),
+        );
+
+        expect((yield* instance.snapshot.refresh).auth.email).toBe("grok@example.test");
+        expect(whoamiRuns).toBe(1);
+        yield* instance.snapshot.refresh;
+        expect(whoamiRuns).toBe(1);
+
+        // A forced refresh (model picker, sign-in failure) asks who is signed in again.
+        expect(instance.invalidateCaches).toBeDefined();
+        yield* instance.invalidateCaches!;
+        yield* instance.snapshot.refresh;
+        expect(whoamiRuns).toBe(2);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
   it.effect("links before choosing continuation identity and applies homePath to maintenance", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

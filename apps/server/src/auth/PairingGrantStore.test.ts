@@ -330,4 +330,54 @@ it.layer(NodeServices.layer)("PairingGrantStore.layer", (it) => {
       ),
     );
   });
+
+  it.effect("refuses blank proof key thumbprints and unbound cloud-connect grants", () =>
+    Effect.gen(function* () {
+      const grants = yield* PairingGrantStore.PairingGrantStore;
+
+      const blankIssue = yield* Effect.flip(
+        grants.issueOneTimeToken({
+          subject: "cloud-connect",
+          proofKeyThumbprint: "   ",
+        }),
+      );
+      expect(blankIssue._tag).toBe("PairingCredentialIssueError");
+
+      const unbound = yield* grants.issueOneTimeToken({
+        subject: "cloud-connect",
+      });
+      const withoutProof = yield* Effect.flip(grants.consume(unbound.credential));
+      expect(withoutProof._tag).toBe("BootstrapCredentialProofKeyMismatchError");
+      const attackerKey = yield* Effect.flip(
+        grants.consume(unbound.credential, { proofKeyThumbprint: "attacker-jkt" }),
+      );
+      expect(attackerKey._tag).toBe("BootstrapCredentialProofKeyMismatchError");
+
+      const bound = yield* grants.issueOneTimeToken({
+        subject: "cloud-connect",
+        proofKeyThumbprint: "owner-phone-jkt",
+      });
+      const wrongKey = yield* Effect.flip(
+        grants.consume(bound.credential, { proofKeyThumbprint: "wrong-jkt" }),
+      );
+      expect(wrongKey._tag).toBe("BootstrapCredentialProofKeyMismatchError");
+      const consumed = yield* grants.consume(bound.credential, {
+        proofKeyThumbprint: "owner-phone-jkt",
+      });
+      expect(consumed.subject).toBe("cloud-connect");
+      expect(consumed.proofKeyThumbprint).toBe("owner-phone-jkt");
+    }).pipe(Effect.provide(layerPairingGrantStore())),
+  );
+
+  it.effect("expires one-time pairing links at their deadline", () =>
+    Effect.gen(function* () {
+      const grants = yield* PairingGrantStore.PairingGrantStore;
+      const issued = yield* grants.issueOneTimeToken({ ttl: Duration.seconds(30) });
+
+      yield* TestClock.adjust(Duration.seconds(30));
+      const expired = yield* Effect.flip(grants.consume(issued.credential));
+      expect(expired._tag).toBe("ExpiredBootstrapCredentialError");
+      expect(yield* grants.listActive()).toEqual([]);
+    }).pipe(Effect.provide(Layer.merge(layerPairingGrantStore(), TestClock.layer()))),
+  );
 });

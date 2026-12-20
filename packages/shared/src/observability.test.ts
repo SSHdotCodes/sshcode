@@ -2,6 +2,7 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
+import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -14,7 +15,9 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
+import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
 import { redactHttpTelemetry } from "./httpObservability.ts";
 import { vi } from "vite-plus/test";
@@ -388,6 +391,85 @@ describe("observability", () => {
           );
         }
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("writes tool argument names but never their values to the trace file", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // A unique synthetic canary, passed the way an agent passes typed text.
+        const canary = `canary-${yield* (yield* Crypto.Crypto).randomUUIDv4()}`;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-trace-tools-" });
+        const tracePath = path.join(tempDir, "server.trace.ndjson");
+        const sink = yield* makeTraceSink({
+          filePath: tracePath,
+          maxBytes: 1_000_000,
+          maxFiles: 1,
+          batchWindowMs: 10_000,
+        });
+        const exported: Array<Tracer.NativeSpan> = [];
+        const tracer = yield* makeLocalFileTracer({
+          filePath: tracePath,
+          maxBytes: 1_000_000,
+          maxFiles: 1,
+          batchWindowMs: 10_000,
+          sink,
+          delegate: Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              exported.push(span);
+              return span;
+            },
+          }),
+        });
+        const traced = <A, E, R>(name: string, effect: Effect.Effect<A, E, R>) =>
+          effect.pipe(Effect.withSpan(name), Effect.provideService(Tracer.Tracer, tracer));
+        const toolkit = Toolkit.make(
+          Tool.make("preview_act", {
+            parameters: Schema.Struct({ action: Schema.String, text: Schema.String }),
+            success: Schema.String,
+          }),
+        );
+        const built = yield* toolkit.pipe(
+          Effect.provide(toolkit.toLayer({ preview_act: () => Effect.succeed("typed") })),
+        );
+        yield* traced(
+          "McpServer.tools/call",
+          built
+            .handle("preview_act", { action: "type", text: canary })
+            .pipe(Effect.flatMap(Stream.runDrain)),
+        );
+        // Arguments that are not a plain object, or whose names could carry text.
+        for (const parameters of [canary, [canary], { [`${canary} key`]: 1 }]) {
+          yield* traced("tool", Effect.annotateCurrentSpan({ tool: "preview_act", parameters }));
+        }
+        yield* sink.flush;
+
+        const written = yield* fileSystem.readFileString(tracePath);
+        const shared = JSON.stringify(exported.map((span) => [...span.attributes]));
+        for (let at = 0; at + 12 <= canary.length; at++) {
+          expect(written).not.toContain(canary.slice(at, at + 12));
+          expect(shared).not.toContain(canary.slice(at, at + 12));
+        }
+        const records = (yield* readTraceRecords(tracePath)).filter(
+          (record): record is EffectTraceRecord => record.type === "effect-span",
+        );
+        assert.deepStrictEqual(
+          records.map((record) => [
+            record.name,
+            record.attributes.tool,
+            record.attributes.parameters,
+          ]),
+          [
+            ["McpServer.tools/call", "preview_act", { action: "[redacted]", text: "[redacted]" }],
+            ["tool", "preview_act", "[redacted]"],
+            ["tool", "preview_act", "[redacted]"],
+            ["tool", "preview_act", "[redacted]"],
+          ],
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.live("writes routine spans only when they fail or run slow", () =>

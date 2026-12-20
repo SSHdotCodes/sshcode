@@ -1,0 +1,278 @@
+import type { OverviewScopedRow } from "./overviewDigest.ts";
+import { formatElapsedLabel } from "@t3tools/shared/chatControls";
+import { privacyLabel } from "./privacy.ts";
+import type {
+  OrchestrationV2ThreadShell,
+  ThreadCatchUp,
+  ThreadCatchUpInput,
+} from "@t3tools/contracts";
+import { messagePreviewExcerpt } from "@t3tools/shared/messagePreview";
+import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
+import * as DateTime from "effect/DateTime";
+import type { NeedsYouRow } from "./needsYou.ts";
+import { reportedStepText } from "./state/sessionBoxes.ts";
+import { activeSubagentProgress, monitorReport } from "./state/threadExecution.ts";
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+
+/** Keep old requests reachable without treating them as this morning's decisions. */
+export function overviewAttention<T extends Pick<NeedsYouRow, "kind" | "since">>(
+  rows: readonly T[],
+  now: number,
+) {
+  const current: T[] = [];
+  const earlier: T[] = [];
+  for (const row of rows) {
+    const request =
+      row.kind === "approval" ||
+      row.kind === "question" ||
+      row.kind === "plan" ||
+      row.kind === "secret" ||
+      row.kind === "outside-agent" ||
+      row.kind === "remote-link-request" ||
+      row.kind === "remote-held";
+    (request && row.since > now - DAY ? current : earlier).push(row);
+  }
+  const newest = (a: T, b: T) => b.since - a.since;
+  return { current: current.sort(newest), earlier: earlier.sort(newest) };
+}
+
+/** Read once at open and once if the job finishes on screen. A fresh
+ * request must never inherit the previous turn's results. */
+export function overviewWorkInput(
+  shell: OrchestrationV2ThreadShell,
+  opened: number,
+): ThreadCatchUpInput | null {
+  if (!opened) return null;
+  const last = shell.latestUserAuthoredMessageAt ?? shell.latestUserMessageAt;
+  const completed = shell.latestRunCompletedAt;
+  const through = completed ? Math.max(opened, DateTime.toEpochMillis(completed)) : opened;
+  const since = Math.max(last ? DateTime.toEpochMillis(last) : 0, through - 2 * DAY);
+  if (since >= through) return null;
+  return {
+    threadId: shell.id,
+    ...(shell.activeRunId && shell.replyPreview ? { currentRunId: shell.activeRunId } : {}),
+    since: DateTime.formatIso(DateTime.makeUnsafe(since)),
+    through: DateTime.formatIso(DateTime.makeUnsafe(through)),
+  };
+}
+
+export interface OverviewUpdate {
+  readonly text: string;
+  readonly at: number | null;
+}
+
+function sameUpdate(a: string, b: string) {
+  return (
+    a === b ||
+    (a.endsWith("…") && b.startsWith(a.slice(0, -1))) ||
+    (b.endsWith("…") && a.startsWith(b.slice(0, -1)))
+  );
+}
+
+// A provider can echo the tool delivery envelope after its reply. Keep the
+// actual sentence, leaving the metadata in the chat where it can be inspected.
+function overviewQuote(text: string) {
+  const line = messagePreviewExcerpt(text, 300);
+  if (!line) return null;
+  const envelope =
+    /(?:^|\s)(?:[\w.-]+ returned:\s*)?\{\s*"(?:content|structuredContent|isError)"\s*:/u.exec(line);
+  return envelope ? line.slice(0, envelope.index).trim() || null : line;
+}
+
+/** Keep the age clock on the latest signal even with the original visit's frozen history. */
+export function overviewReportAt(row: OverviewScopedRow, history?: ThreadCatchUp) {
+  const { shell } = row;
+  let at = Math.max(
+    Date.parse(history?.current?.at ?? "") || 0,
+    Date.parse(history?.updates[0]?.at ?? "") || 0,
+    shell.liveProgress?.updates[0]?.at ?? 0,
+    shell.latestVisibleMessage?.role === "assistant"
+      ? DateTime.toEpochMillis(shell.latestVisibleMessage.updatedAt)
+      : 0,
+  );
+  for (const task of shell.pendingBackgroundTasks ?? []) {
+    if (task.kind === "monitor" && task.lastEventAt && task.lastEventSummary) {
+      at = Math.max(at, Date.parse(task.lastEventAt) || 0);
+    }
+  }
+  return at || row.at;
+}
+
+/** Quotes are the agent's actual updates. Never infer an outcome from a command,
+ * its filename, how long it has run, or an earlier user request. */
+export function overviewWork(
+  shell: OrchestrationV2ThreadShell,
+  working: boolean,
+  now: number,
+  history?: ThreadCatchUp,
+) {
+  const progress = working ? shell.liveProgress : undefined;
+  const requestAt = shell.latestUserAuthoredMessageAt ?? shell.latestUserMessageAt;
+  const start = requestAt ? DateTime.toEpochMillis(requestAt) : 0;
+  const replies = (history?.updates ?? []).map(({ text, at }) => ({ text, at: Date.parse(at) }));
+  const preview = shell.replyPreview ? overviewQuote(shell.replyPreview) : null;
+  const currentQuote = working && history?.current;
+  // Only lengthen the same update still shown in the shell. An old partial
+  // reply must never displace a newer update or appear in the history.
+  if (currentQuote && preview && sameUpdate(preview, overviewQuote(currentQuote.text) ?? "")) {
+    replies.push({ text: currentQuote.text, at: Date.parse(currentQuote.at) });
+  }
+  const latest = shell.latestVisibleMessage;
+  if (latest?.role === "assistant") {
+    replies.push({ text: latest.text, at: DateTime.toEpochMillis(latest.updatedAt) });
+  }
+  const background = working ? (shell.pendingBackgroundTasks ?? []) : [];
+  const watchers = background.filter((task) => task.kind === "monitor");
+  const monitors = shell.longRunningWork?.monitorCount ?? watchers.length;
+  for (const task of watchers) {
+    if (!task.lastEventAt || !task.lastEventSummary) continue;
+    const { subject, summary } = monitorReport(task);
+    // Some jobs emit machine-readable lines. Do not turn a raw payload
+    // or the generic "output" event into a headline.
+    if (!summary || summary === "output" || /^(?:\{|(?:\[\s*)\{)/u.test(summary)) continue;
+    replies.push({
+      text: monitors > 1 ? subject + " · " + summary : summary,
+      at: Date.parse(task.lastEventAt),
+    });
+  }
+  const updates: OverviewUpdate[] = [];
+  const candidates = [...replies, ...(progress?.updates ?? [])]
+    .filter((e) => e.at >= start)
+    .sort((a, b) => b.at - a.at);
+  for (const entry of candidates) {
+    const text = overviewQuote(entry.text);
+    if (!text || text === shell.title || updates.some((item) => sameUpdate(text, item.text)))
+      continue;
+    updates.push({ text, at: entry.at });
+  }
+  // New streaming updates arrive on the shell. The visit's history stays fixed.
+  if (
+    preview &&
+    preview !== shell.title &&
+    !updates.some((entry) => sameUpdate(preview, entry.text))
+  ) {
+    // A waiting lead's final preview can predate a newer monitor event.
+    // Use the finish time only if the full, dated reply wasn't available.
+    if (!shell.activeRunId && shell.latestRunCompletedAt) {
+      const at = DateTime.toEpochMillis(shell.latestRunCompletedAt);
+      if (at >= start) {
+        const next = updates.findIndex((entry) => (entry.at ?? 0) < at);
+        updates.splice(next < 0 ? updates.length : next, 0, { text: preview, at });
+      }
+    } else {
+      updates.unshift({ text: preview, at: null });
+    }
+  }
+  const stage = progress?.stages.find((s) => s.status === "active");
+  const lastDone = progress?.stages.findLast((s) => s.status === "done");
+  const status: string[] = [];
+  if (working) {
+    const counts = shell.longRunningWork;
+    const agents = activeSubagentProgress(background);
+    const children = counts?.runningSubagentCount ?? agents.running;
+    if (stage) status.push(stage.title);
+    if (typeof progress?.percent === "number") status.push(Math.round(progress.percent) + "%");
+    if (progress?.etaAt && progress.etaAt > now)
+      status.push("ETA " + formatLocalClockTime(progress.etaAt));
+    if (children) {
+      if (agents.done && !agents.issues && agents.running === children) {
+        status.push(agents.done + "/" + (agents.done + children) + " agents finished");
+      } else {
+        status.push(children === 1 ? "1 agent working" : children + " agents working");
+        if (agents.issues) status.push(agents.outcomes);
+      }
+    }
+    if (monitors) {
+      const only = monitors === 1 && watchers.length === 1 ? watchers[0] : undefined;
+      status.push(
+        only?.description
+          ? "Watching " + monitorReport(only).subject
+          : monitors === 1
+            ? "1 monitor"
+            : monitors + " monitors",
+      );
+    }
+    if (!status.length && !updates.length && shell.currentStep?.running)
+      status.push(reportedStepText(shell.currentStep));
+    if (!status.length && shell.blockedOnThreadWait) status.push("Waiting on another chat");
+    if (
+      !status.length &&
+      (shell.activityRunStatus === "starting" || shell.activityRunStatus === "preparing")
+    )
+      status.push("Starting work");
+  }
+  const fallback = working && lastDone ? "Completed " + lastDone.title : null;
+  if (!updates.length && !fallback && working && !status.length) {
+    status.push("Waiting for the first update");
+  }
+  const current = status.join(" · ");
+  return {
+    current: sameUpdate(current, updates[0]?.text ?? "") ? "" : current,
+    latest: updates[0] ?? (fallback ? { text: fallback, at: null } : null),
+    earlier: updates.slice(1, 4),
+  };
+}
+
+// A row changes at the job's own minute boundary. Rounding wall time to
+// the hour's minute can leave a 1m job reading <1m beside the sidebar.
+export function overviewMinute(now: number, started: number, updated: number) {
+  const lastTick = (origin: number) => origin + Math.floor((now - origin) / 60_000) * 60_000;
+  return Math.max(lastTick(started), lastTick(updated));
+}
+
+function updateAge(at: number, now: number) {
+  if (now - at < 60_000) return "just now";
+  return formatElapsedLabel(now - at) + " ago";
+}
+
+export function overviewJob(
+  row: OverviewScopedRow,
+  working: boolean,
+  now: number,
+  since: number | null,
+  hidden: boolean,
+  machine: string | null,
+  history?: ThreadCatchUp,
+) {
+  const work = hidden ? null : overviewWork(row.shell, working, now, history);
+  const latest = work?.latest ?? null;
+  const age = latest?.at ? updateAge(latest.at, now) : null;
+  const changed = since !== null && (working ? (latest?.at ?? 0) : row.at) > since;
+  const source = [
+    machine && privacyLabel(hidden, "Computer", row.environmentId, machine),
+    working && age ? (changed ? "New update " : "Updated ") + age : changed && "New",
+    hidden && "Preview hidden",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const earlier =
+    work?.earlier.map((update) => ({
+      ...update,
+      when: update.at
+        ? now - update.at < HOUR
+          ? updateAge(update.at, now)
+          : formatLocalClockTime(update.at) + " · " + updateAge(update.at, now)
+        : "",
+    })) ?? [];
+  // Only offer a disclosure when it can reveal more text. Short previews
+  // from older servers are already clipped, even with the row fully open.
+  const excerpt =
+    latest && latest.text.length > 198
+      ? latest.text.slice(0, 194).replace(/\s+\S*$/u, "") + "…"
+      : latest?.text;
+  return {
+    source,
+    earlier,
+    latest,
+    excerpt,
+    current: work?.current,
+    time: working
+      ? now - row.at < 60_000
+        ? "<1m"
+        : formatElapsedLabel(now - row.at)
+      : updateAge(row.at, now),
+    expandable: earlier.length > 0 || excerpt !== latest?.text,
+  };
+}

@@ -34,6 +34,7 @@ import {
   isProviderWorkspaceSnapshotCurrent,
   ProviderDriverKind,
   type ProviderInstanceId,
+  type ModelSelection,
   type ServerProvider,
   type ServerProviderIncident,
   type ServerProviderRecentFailure,
@@ -43,6 +44,7 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import { lastUpdate } from "./HarnessRollout.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -59,7 +61,8 @@ import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 
 import * as HarnessDefaultsService from "../harnessDefaults/HarnessDefaultsService.ts";
-import { applyHarnessDefaults } from "./harnessDefaults.ts";
+import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
+import { applyHarnessDefaults, resolveTurnModelSelection } from "./harnessDefaults.ts";
 import { parseSemver } from "@t3tools/shared/semver";
 import { markSupersededModelsLegacy } from "@t3tools/shared/modelRankings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -74,8 +77,20 @@ import {
   type UnavailableModel,
 } from "./unavailableModels.ts";
 import * as ModelManifest from "./ModelManifest.ts";
+import { makeModelDiscovery } from "./ModelDiscovery.ts";
+import { readCatalog } from "./PublisherModels.ts";
 import { applyProviderCompatibility } from "./providerCompatibility.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { HttpClient } from "effect/http";
+import { ProviderLatestVersions } from "@t3tools/provider-core/server/ProviderLatestVersions";
+import {
+  configuredHarness,
+  installedVersion,
+  maintenanceForInstalled,
+  releaseUrl,
+  publisherVersion,
+} from "./InstalledHarness.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import {
   hydrateCachedProvider,
@@ -90,6 +105,7 @@ import type {
   ProviderWorkspaceSnapshot,
 } from "@t3tools/provider-core/server/driver";
 import {
+  createProviderVersionAdvisory,
   makeManualOnlyProviderMaintenanceCapabilities,
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
@@ -117,6 +133,20 @@ export class ProviderRegistry extends Context.Service<
      * instances of the same driver) and disambiguate via `instanceId`.
      */
     readonly getProviders: Effect.Effect<ReadonlyArray<ServerProvider>>;
+    /** Fail closed when activity can't be determined. */
+    /** Invalidate a single account's model discovery without touching a live chat. */
+    readonly refreshModelMetadata?: Effect.Effect<void>;
+    readonly refreshHarnessModels?: (id: ProviderInstanceId) => Effect.Effect<void>;
+    readonly activeHarnesses?: Effect.Effect<readonly ProviderInstanceId[] | null>;
+    readonly noteRelease?: (
+      id: ProviderInstanceId,
+      source: ProviderMaintenanceCapabilities,
+      latest: string | null,
+    ) => Effect.Effect<void>;
+    /** Delivery only. Read the cached catalog without projecting every provider on each turn. */
+    readonly resolveTurnModelSelection: (
+      selection: ModelSelection,
+    ) => Effect.Effect<ModelSelection>;
 
     /** Refresh stale quota readings in parallel, waiting at most three seconds for the batch. */
     readonly getProvidersForUsageLimits: (
@@ -258,6 +288,15 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
 const CACHED_READINESS_GRACE_MS = 2 * 60_000;
+const USAGE_LIMIT_RETRY_BASE_MS = 60_000;
+const USAGE_LIMIT_RETRY_MAX_MS = 15 * 60_000;
+
+function usageLimitRetryDelayMs(consecutiveStale: number): number {
+  return Math.min(
+    USAGE_LIMIT_RETRY_BASE_MS * 2 ** Math.max(0, consecutiveStale - 1),
+    USAGE_LIMIT_RETRY_MAX_MS,
+  );
+}
 
 function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): ServerProvider {
   return provider.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd)
@@ -688,6 +727,7 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const projectionStore = yield* Effect.serviceOption(ProjectionStoreV2.ProjectionStoreV2);
 
     // Aggregator PubSub — consumers (WS gateway, etc.) subscribe here for
     // coalesced updates across every instance.
@@ -822,7 +862,13 @@ export const layer = Layer.effect(
         .map((provider) => [provider.instanceId, bootedAt] as const),
     );
     const usageLimitHistory = makeUsageLimitHistory();
-    const usageLimitProbedAt = new Map<ProviderInstanceId, number>();
+    type UsageLimitRetryState = {
+      readonly instance: ProviderInstance;
+      readonly consecutiveStale: number;
+      readonly nextRetryAt: number;
+      readonly inFlight: boolean;
+    };
+    const usageLimitRetryByInstance = new Map<ProviderInstanceId, UsageLimitRetryState>();
     const getUsageLimitRecorder = yield* Effect.cached(
       makeUsageLimitRecorder({
         filePath: path.join(config.providerStatusCacheDir, "usage-limit-readings.ndjson"),
@@ -1201,6 +1247,14 @@ export const layer = Layer.effect(
                   : usageLimitHistory.record(key, limits, previousReading ?? savedReading),
               }
             : provider;
+          if (
+            limits &&
+            !limits.refreshing &&
+            limits.unavailable === undefined &&
+            !isUsageLimitReadingStale(provider.driver, limits, now)
+          ) {
+            usageLimitRetryByInstance.delete(key);
+          }
           updatedKeys.add(key);
           mergedProviders.set(
             key,
@@ -1319,7 +1373,11 @@ export const layer = Layer.effect(
      */
     const checkSignIn = (instanceId: ProviderInstanceId): Effect.Effect<void> =>
       instanceRegistry.getInstance(instanceId).pipe(
-        Effect.flatMap((instance) => instance?.invalidateCaches ?? Effect.void),
+        Effect.flatMap((instance) =>
+          (instance?.invalidateCaches ?? Effect.void).pipe(
+            Effect.andThen(instance?.snapshot.invalidate ?? Effect.void),
+          ),
+        ),
         Effect.andThen(refreshInstance(instanceId)),
         Effect.catchCause(recoverRefreshFailure),
         Effect.forkIn(serviceScope),
@@ -1478,16 +1536,157 @@ export const layer = Layer.effect(
       if (changed) yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
     });
 
+    type SourceRefreshKind = "explicit" | "background";
+    type InFlightSourceRefresh = {
+      readonly instance: ProviderInstance;
+      readonly kind: SourceRefreshKind;
+      readonly completion: Deferred.Deferred<ReadonlyArray<ServerProvider>>;
+    };
+    const refreshInstanceInFlightRef = yield* Ref.make<
+      ReadonlyMap<ProviderInstanceId, InFlightSourceRefresh>
+    >(new Map());
+    const refreshUsageLimitsInFlightRef = yield* Ref.make<
+      ReadonlyMap<
+        ProviderInstanceId,
+        {
+          readonly instance: ProviderInstance;
+          readonly completion: Deferred.Deferred<ReadonlyArray<ServerProvider>>;
+        }
+      >
+    >(new Map());
+
     const refreshOneSource = Effect.fn("refreshOneSource")(function* (
       providerSource: LiveProviderSnapshotSource,
+      options?: { readonly kind?: SourceRefreshKind },
     ) {
-      return yield* providerSource.refresh.pipe(
-        Effect.flatMap((nextProvider) =>
-          correlateSnapshotWithSource(providerSource, nextProvider).pipe(
-            Effect.flatMap((provider) => syncProvider(providerSource, provider)),
+      const kind: SourceRefreshKind = options?.kind ?? "explicit";
+      while (true) {
+        type RefreshSourceDecision = {
+          readonly action: "join" | "wait-and-retry" | "run";
+          readonly completion: Deferred.Deferred<ReadonlyArray<ServerProvider>>;
+        };
+        const decision = yield* Ref.modify(
+          refreshInstanceInFlightRef,
+          (
+            inFlight,
+          ): readonly [
+            RefreshSourceDecision,
+            ReadonlyMap<ProviderInstanceId, InFlightSourceRefresh>,
+          ] => {
+            const existing = inFlight.get(providerSource.instanceId);
+            if (existing && existing.instance === providerSource.instance) {
+              if (kind === "background" || existing.kind === "explicit") {
+                return [{ action: "join", completion: existing.completion }, inFlight];
+              }
+              return [{ action: "wait-and-retry", completion: existing.completion }, inFlight];
+            }
+            const completion = Deferred.makeUnsafe<ReadonlyArray<ServerProvider>>();
+            const next = new Map(inFlight);
+            next.set(providerSource.instanceId, {
+              instance: providerSource.instance,
+              kind,
+              completion,
+            });
+            return [{ action: "run", completion }, next];
+          },
+        );
+        if (decision.action === "join") {
+          return yield* Deferred.await(decision.completion);
+        }
+        if (decision.action === "wait-and-retry") {
+          yield* Deferred.await(decision.completion).pipe(Effect.ignore);
+          continue;
+        }
+        const refreshEffect =
+          kind === "background"
+            ? (providerSource.instance.snapshot.refreshBackground ?? providerSource.refresh)
+            : providerSource.refresh;
+        const clearInFlight = Ref.update(refreshInstanceInFlightRef, (current) => {
+          if (current.get(providerSource.instanceId)?.completion !== decision.completion) {
+            return current;
+          }
+          const next = new Map(current);
+          next.delete(providerSource.instanceId);
+          return next;
+        });
+        // Fork into the registry scope so an interrupted caller cannot cancel
+        // a shared pass that other callers are awaiting. Clear the in-flight
+        // slot as soon as the probe finishes so callers reacting to the
+        // published snapshot start a fresh probe instead of joining a stale one.
+        yield* refreshEffect.pipe(
+          Effect.ensuring(clearInFlight),
+          Effect.flatMap((nextProvider) =>
+            correlateSnapshotWithSource(providerSource, nextProvider).pipe(
+              Effect.flatMap((provider) => syncProvider(providerSource, provider)),
+            ),
           ),
-        ),
+          Effect.onExit((exit) =>
+            clearInFlight.pipe(Effect.andThen(Deferred.done(decision.completion, exit))),
+          ),
+          Effect.forkIn(serviceScope, { startImmediately: true }),
+        );
+        return yield* Deferred.await(decision.completion);
+      }
+    });
+
+    const refreshOneSourceUsageLimits = Effect.fn("refreshOneSourceUsageLimits")(function* (
+      providerSource: LiveProviderSnapshotSource,
+    ) {
+      const usageRefresh = providerSource.instance.snapshot.refreshUsageLimits;
+      if (!usageRefresh) {
+        return yield* refreshOneSource(providerSource, { kind: "background" });
+      }
+      type UsageClaim = {
+        readonly owner: boolean;
+        readonly completion: Deferred.Deferred<ReadonlyArray<ServerProvider>>;
+      };
+      const claimed = yield* Ref.modify(
+        refreshUsageLimitsInFlightRef,
+        (
+          inFlight,
+        ): readonly [
+          UsageClaim,
+          ReadonlyMap<
+            ProviderInstanceId,
+            {
+              readonly instance: ProviderInstance;
+              readonly completion: Deferred.Deferred<ReadonlyArray<ServerProvider>>;
+            }
+          >,
+        ] => {
+          const existing = inFlight.get(providerSource.instanceId);
+          if (existing && existing.instance === providerSource.instance) {
+            return [{ owner: false, completion: existing.completion }, inFlight];
+          }
+          const completion = Deferred.makeUnsafe<ReadonlyArray<ServerProvider>>();
+          const next = new Map(inFlight);
+          next.set(providerSource.instanceId, { instance: providerSource.instance, completion });
+          return [{ owner: true, completion }, next];
+        },
       );
+      if (claimed.owner) {
+        const clearUsageInFlight = Ref.update(refreshUsageLimitsInFlightRef, (current) => {
+          if (current.get(providerSource.instanceId)?.completion !== claimed.completion) {
+            return current;
+          }
+          const next = new Map(current);
+          next.delete(providerSource.instanceId);
+          return next;
+        });
+        yield* usageRefresh.pipe(
+          Effect.ensuring(clearUsageInFlight),
+          Effect.flatMap((nextProvider) =>
+            correlateSnapshotWithSource(providerSource, nextProvider).pipe(
+              Effect.flatMap((provider) => syncProvider(providerSource, provider)),
+            ),
+          ),
+          Effect.onExit((exit) =>
+            clearUsageInFlight.pipe(Effect.andThen(Deferred.done(claimed.completion, exit))),
+          ),
+          Effect.forkIn(serviceScope, { startImmediately: true }),
+        );
+      }
+      return yield* Deferred.await(claimed.completion);
     });
 
     type RefreshAllCompletion = Deferred.Deferred<ReadonlyArray<ServerProvider>>;
@@ -1517,20 +1716,34 @@ export const layer = Layer.effect(
       if (claimed.owner) {
         // Detached so an interrupted first caller cannot cancel the pass that
         // other callers are already awaiting.
-        yield* getLiveSources.pipe(
-          Effect.flatMap((sources) =>
-            Effect.forEach(sources, (source) => refreshOneSource(source), {
-              concurrency: "unbounded",
-              discard: true,
-            }),
-          ),
+        yield* Effect.all([getLiveSources, Ref.get(providersRef)]).pipe(
+          Effect.flatMap(([sources, currentProviders]) => {
+            const byId = new Map(currentProviders.map((p) => [p.instanceId, p] as const));
+            const activeSources = sources.filter((source) => {
+              if (source.instance.enabled) return true;
+              const published = byId.get(source.instanceId);
+              return !(
+                published !== undefined &&
+                !published.enabled &&
+                published.status === "disabled"
+              );
+            });
+            return Effect.forEach(
+              activeSources,
+              (source) => refreshOneSource(source, { kind: "explicit" }),
+              {
+                concurrency: "unbounded",
+                discard: true,
+              },
+            );
+          }),
           Effect.andThen(Ref.get(providersRef)),
           Effect.onExit((exit) =>
             Ref.set(refreshAllInFlightRef, Option.none()).pipe(
               Effect.andThen(Deferred.done(claimed.completion, exit)),
             ),
           ),
-          Effect.forkDetach,
+          Effect.forkIn(serviceScope, { startImmediately: true }),
         );
       }
       return yield* Deferred.await(claimed.completion);
@@ -1541,6 +1754,7 @@ export const layer = Layer.effect(
       options?: { readonly freshUsage?: boolean },
     ) {
       if (provider === undefined) {
+        usageLimitRetryByInstance.clear();
         // A background pass may reuse the previous reading. Refresh the opted-in
         // sources before the normal pass publishes their snapshots.
         if (options?.freshUsage) {
@@ -1554,6 +1768,7 @@ export const layer = Layer.effect(
       }
       // Kind-scoped refreshes target the default instance for that driver.
       const defaultInstanceId = defaultInstanceIdForDriver(provider);
+      usageLimitRetryByInstance.delete(defaultInstanceId);
       const sources = yield* getLiveSources;
       const providerSource = sources.find(
         (candidate) => candidate.instanceId === defaultInstanceId,
@@ -1561,13 +1776,14 @@ export const layer = Layer.effect(
       if (!providerSource) {
         return yield* Ref.get(providersRef);
       }
-      return yield* refreshOneSource(providerSource);
+      return yield* refreshOneSource(providerSource, { kind: "explicit" });
     });
 
     const refreshInstance = Effect.fn("refreshInstance")(function* (
       instanceId: ProviderInstanceId,
       options?: { readonly clearOutOfCredit?: boolean },
     ) {
+      usageLimitRetryByInstance.delete(instanceId);
       const stored = (yield* Ref.get(recentFailuresRef)).get(instanceId);
       if (
         options?.clearOutOfCredit &&
@@ -1580,9 +1796,60 @@ export const layer = Layer.effect(
       if (!providerSource) {
         return yield* Ref.get(providersRef);
       }
-      return yield* refreshOneSource(providerSource);
+      return yield* refreshOneSource(providerSource, { kind: "explicit" });
     });
 
+    const releases = new Map<
+      ProviderInstanceId,
+      { installed: string | null; advisory: NonNullable<ServerProvider["versionAdvisory"]> }
+    >();
+    const noteRelease = (
+      id: ProviderInstanceId,
+      source: ProviderMaintenanceCapabilities,
+      latest: string | null,
+    ) =>
+      Effect.gen(function* () {
+        const providers = yield* Ref.get(providersRef);
+        const provider = providers.find((p) => p.instanceId === id);
+        if (
+          !provider ||
+          !provider.enabled ||
+          !provider.installed ||
+          provider.driver !== source.provider
+        )
+          return;
+        const installed = source.installedVersion ?? null;
+        const advisory = createProviderVersionAdvisory({
+          driver: provider.driver,
+          currentVersion: installed ?? provider.version,
+          latestVersion: latest,
+          checkedAt: DateTime.formatIso(yield* DateTime.now),
+          maintenanceCapabilities: source,
+        });
+        releases.set(id, { installed, advisory });
+        yield* PubSub.publish(changesPubSub, providers);
+      });
+    const presentReleases = (providers: ReadonlyArray<ServerProvider>) =>
+      releases.size === 0
+        ? providers
+        : providers.map((p) => {
+            const release = releases.get(p.instanceId);
+            if (!release || !p.enabled || !p.installed) return p;
+            // A newer native reading supersedes a generic check. A local wrapper
+            // instead gets its version from the install record for that exact file.
+            if (
+              !release.installed &&
+              (((p.versionAdvisory?.checkedAt ?? "") > (release.advisory.checkedAt ?? "") &&
+                p.versionAdvisory?.latestVersion) ||
+                release.advisory.currentVersion !== p.version)
+            )
+              return p;
+            return {
+              ...p,
+              version: release.installed ?? p.version,
+              versionAdvisory: release.advisory,
+            };
+          });
     const getProviderMaintenanceCapabilitiesForInstance = Effect.fn(
       "getProviderMaintenanceCapabilitiesForInstance",
     )(function* (
@@ -1632,6 +1899,8 @@ export const layer = Layer.effect(
           knownInstanceIds.add(snapshotInstanceKey(provider));
         }
         const previousSubs = liveInstances;
+        for (const id of releases.keys())
+          if (previousSubs.get(id) !== nextByInstance.get(id)) releases.delete(id);
         const changedCredentials = new Map<
           ProviderInstanceId,
           ProviderInstanceRegistry.ConfiguredProviderInstance
@@ -1642,6 +1911,7 @@ export const layer = Layer.effect(
             usageLimitHistory.clear(instanceId);
             savedUsageLimits.delete(instanceId);
             refreshingSince.delete(instanceId);
+            usageLimitRetryByInstance.delete(instanceId);
           }
           if (
             nextInstance &&
@@ -1888,6 +2158,7 @@ export const layer = Layer.effect(
       // Fresh scans also re-read the machine snapshot after invalidating caches.
       const refreshMachineSnapshot = input.fresh
         ? (instance.invalidateCaches ?? Effect.void).pipe(
+            Effect.andThen(instance.snapshot.invalidate ?? Effect.void),
             Effect.andThen(refreshInstance(input.instanceId)),
           )
         : Effect.void;
@@ -1939,47 +2210,133 @@ export const layer = Layer.effect(
       Effect.gen(function* () {
         const unavailable = yield* Ref.get(unavailableModelsRef);
         const now = yield* Clock.currentTimeMillis;
-        return markSupersededModelsLegacy(
+        const presented = markSupersededModelsLegacy(
           markUnavailableModels(applyHarnessDefaults(providers, defaults), unavailable, now),
         );
+        return presentReleases(presented);
       });
     const projectDefaults = (providers: ReadonlyArray<ServerProvider>) =>
       harnessDefaults.get.pipe(Effect.flatMap((defaults) => present(providers, defaults)));
+    const getPresentedProviders = Ref.get(providersRef).pipe(Effect.flatMap(projectDefaults));
     yield* startProviderIncidentPolling({
       getProviders: Ref.get(providersRef),
       setProviderIncidents,
     });
 
     return {
-      getProviders: Ref.get(providersRef).pipe(Effect.flatMap(projectDefaults)),
+      getProviders: getPresentedProviders,
+      refreshModelMetadata: Effect.void,
+      noteRelease,
+      refreshHarnessModels: (id: ProviderInstanceId) =>
+        Effect.gen(function* () {
+          const instance = yield* instanceRegistry.getInstance(id);
+          if (!instance?.enabled) return;
+          // Claude has a separate control-channel cache. ACP has cached session
+          // capabilities. OpenCode retains a lease on every active server borrower.
+          yield* instance.invalidateCaches ?? Effect.void;
+          yield* instance.snapshot.invalidate ?? Effect.void;
+          if ((yield* instanceRegistry.getInstance(id)) !== instance) return;
+          const providers = yield* refreshInstance(id);
+          if (
+            !instance.refreshModels ||
+            !providers.some((p) => p.instanceId === id && p.enabled && p.installed) ||
+            (yield* instanceRegistry.getInstance(id)) !== instance
+          )
+            return;
+          // Antigravity publishes its models from a no-prompt discovery session.
+          yield* instance.refreshModels();
+          if ((yield* instanceRegistry.getInstance(id)) === instance) yield* refreshInstance(id);
+        }).pipe(
+          Effect.timeout("90 seconds"),
+          Effect.catchCause(() => Effect.logDebug("Could not refresh a harness model list.")),
+        ),
+      activeHarnesses: Option.isSome(projectionStore)
+        ? Effect.suspend(() => projectionStore.value.getLiveThreadModels()).pipe(
+            Effect.map((rows) => rows.map((row) => row.modelSelection.instanceId)),
+            Effect.orElseSucceed(() => null),
+          )
+        : Effect.succeed(null),
+      resolveTurnModelSelection: (selection) =>
+        Effect.gen(function* () {
+          const defaults = yield* harnessDefaults.get;
+          const providers = yield* Ref.get(providersRef);
+          return resolveTurnModelSelection(selection, providers, defaults);
+        }),
       getProvidersForUsageLimits: (instances) =>
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           const providers = yield* Ref.get(providersRef);
-          const stale = providers.filter(
-            (provider) =>
-              provider.enabled &&
-              (instances === undefined ||
-                (typeof instances === "string"
-                  ? instances === provider.instanceId
-                  : instances.includes(provider.instanceId))) &&
-              provider.usageLimits !== undefined &&
-              !provider.refreshing &&
-              isUsageLimitReadingStale(provider.driver, provider.usageLimits, now) &&
-              // A probe that keeps failing leaves the reading stale: do not start one per call.
-              now - (usageLimitProbedAt.get(provider.instanceId) ?? Number.NEGATIVE_INFINITY) >=
-                60_000,
+          const liveSourcesById = new Map(
+            (yield* getLiveSources).map((source) => [source.instanceId, source] as const),
           );
-          for (const provider of stale) usageLimitProbedAt.set(provider.instanceId, now);
+          const stale = providers.flatMap((provider) => {
+            if (
+              !provider.enabled ||
+              (instances !== undefined &&
+                (typeof instances === "string"
+                  ? instances !== provider.instanceId
+                  : !instances.includes(provider.instanceId))) ||
+              provider.usageLimits === undefined ||
+              provider.refreshing ||
+              !isUsageLimitReadingStale(provider.driver, provider.usageLimits, now)
+            ) {
+              return [];
+            }
+            const source = liveSourcesById.get(provider.instanceId);
+            if (!source) return [];
+            const retry = usageLimitRetryByInstance.get(provider.instanceId);
+            const activeRetry = retry?.instance === source.instance ? retry : undefined;
+            if (activeRetry?.inFlight) return [];
+            // Back off repeat stale/failed quota probes (1m -> 2m -> 4m -> 8m -> 15m cap)
+            // so background callers do not re-probe failing sources every minute.
+            if (activeRetry !== undefined && now < activeRetry.nextRetryAt) return [];
+            return [{ provider, source, previousConsecutive: activeRetry?.consecutiveStale ?? 0 }];
+          });
           // Probes belong to the registry's scope. Timing out the caller's wait must not
           // wait for an uninterruptible driver or discard a result that arrives just after it.
           const probes = yield* Effect.forEach(
             stale,
-            (provider) =>
-              refreshInstance(provider.instanceId).pipe(
+            ({ provider, source, previousConsecutive }) => {
+              const nextConsecutive = previousConsecutive + 1;
+              const entry: UsageLimitRetryState = {
+                instance: source.instance,
+                consecutiveStale: nextConsecutive,
+                nextRetryAt: now + usageLimitRetryDelayMs(nextConsecutive),
+                inFlight: true,
+              };
+              usageLimitRetryByInstance.set(provider.instanceId, entry);
+              const finalizeRetry = Effect.gen(function* () {
+                if (usageLimitRetryByInstance.get(provider.instanceId) !== entry) {
+                  return;
+                }
+                const completedAt = yield* Clock.currentTimeMillis;
+                const latest = (yield* Ref.get(providersRef)).find(
+                  (candidate) => candidate.instanceId === provider.instanceId,
+                );
+                const latestLimits = latest?.usageLimits;
+                if (
+                  latest &&
+                  latestLimits &&
+                  !latestLimits.refreshing &&
+                  latestLimits.unavailable === undefined &&
+                  !isUsageLimitReadingStale(latest.driver, latestLimits, completedAt)
+                ) {
+                  usageLimitRetryByInstance.delete(provider.instanceId);
+                  return;
+                }
+                usageLimitRetryByInstance.set(provider.instanceId, {
+                  instance: source.instance,
+                  consecutiveStale: nextConsecutive,
+                  nextRetryAt: completedAt + usageLimitRetryDelayMs(nextConsecutive),
+                  inFlight: false,
+                });
+              });
+              return refreshOneSourceUsageLimits(source).pipe(
                 Effect.catchCause(recoverRefreshFailure),
+                Effect.ensuring(finalizeRetry),
                 Effect.forkIn(serviceScope),
-              ),
+              );
+            },
             { concurrency: "unbounded" },
           );
           if (probes.length > 0)

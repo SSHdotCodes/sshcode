@@ -26,6 +26,7 @@ import {
 import { usageLimitModelIds } from "@t3tools/shared/accountBalance";
 
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { modelFailureMessage } from "../provider/modelFailures.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 
@@ -97,6 +98,9 @@ export function providerHealthUpdate(
   const kind =
     reportedKind === "provider_error" && classified === "usage_limit" ? classified : reportedKind;
   if (kind === "transport_error" || kind === "validation_error" || kind === "unknown") return null;
+  // The model availability tracker handles this exact selection. A retired
+  // model says nothing about other models on the same account.
+  if (kind === "provider_error" && isModelGoneFailure(item.failure)) return null;
   // A known reset keeps a quota error temporary. Bare 429/rate-limit failures
   // never imply exhausted credit. Reuse the adapters' account classifier.
   const outOfCredit =
@@ -212,7 +216,7 @@ export function makeModelAvailabilityTracker() {
     const runId = event.payload.runId ?? event.runId;
     const target = runId ? runs.get(runId) : undefined;
     if (!target || !isModelGoneFailure(event.payload.failure)) return null;
-    return { ...target, reason: event.payload.failure.message };
+    return { ...target, reason: modelFailureMessage(event.payload.failure.message) };
   };
   return Object.assign(track, {
     /** The model of a run seen here, without a read: output arrives many times a second. */

@@ -78,8 +78,8 @@ export function deriveLatestContextWindowSnapshot(
       lastReasoningOutputTokens: null,
       toolUses: null,
       durationMs: null,
-      compactsAutomatically: true,
-      autoCompactThreshold: null,
+      compactsAutomatically: liveUsage.compactsAutomatically ?? true,
+      autoCompactThreshold: liveUsage.autoCompactThreshold ?? null,
       cost: null,
       updatedAt: liveUsage.updatedAt,
     };

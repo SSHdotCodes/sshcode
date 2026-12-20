@@ -15,6 +15,7 @@ import {
   ThreadId,
   type OrchestrationV2TurnItem,
   type ProviderThreadId,
+  type ResolvedMcpServer,
   type ProviderTurnId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -68,8 +69,12 @@ import {
   missingMcpReferenceWarnings,
 } from "../mcp/mcpEnvironmentReferences.ts";
 import { loginShellEnvironmentCache, LOGIN_SHELL_CACHE_PERIOD_MS } from "../os-jank.ts";
+import * as Path from "effect/Path";
+import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { privateToolChat } from "../bots/botsRuntime.ts";
+import { connectedMcpServers } from "../secrets/ConnectedTools.ts";
 import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
-import * as Redacted from "effect/Redacted";
+
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import { ProviderStorageRetry } from "../persistence/retrySqliteFull.ts";
@@ -78,6 +83,7 @@ import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import {
   endOrphanedNativeSubagent,
@@ -298,6 +304,18 @@ export interface ProviderSessionManagerV2Shape {
      */
     readonly revokeMcpCredential?: boolean;
   }) => Effect.Effect<void, ProviderSessionManagerV2Error>;
+  /**
+   * Lets the thread's next open start a fresh process, which resumes the conversation or
+   * falls back to a handoff, as changed tools do: true once no process of this session
+   * serves the thread. False, changing nothing, while the session can't be replaced
+   * without cutting off work (a busy turn or background work) or other threads (a runtime
+   * that serves several).
+   */
+  readonly refreshIfIdle?: (input: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly threadId: ThreadId;
+    readonly detail: string;
+  }) => Effect.Effect<boolean, ProviderSessionManagerV2Error>;
 }
 
 export class ProviderSessionManagerV2 extends Context.Service<
@@ -364,7 +382,11 @@ type ProviderSessionEventQueue = Queue.Queue<
   ProviderAdapter.ProviderAdapterV2Event,
   ProviderAdapter.ProviderAdapterV2Error | Cause.Done
 >;
-type ProviderSessionEventSubscribers = Ref.Ref<ReadonlyMap<number, ProviderSessionEventQueue>>;
+type SessionSubscriber = {
+  readonly queue: ProviderSessionEventQueue;
+  readonly accept: ((event: ProviderAdapter.ProviderAdapterV2Event) => boolean) | undefined;
+};
+type ProviderSessionEventSubscribers = Ref.Ref<ReadonlyMap<number, SessionSubscriber>>;
 
 export interface ProviderSessionManagerV2LayerOptions {
   readonly idleTimeoutMs?: number;
@@ -488,6 +510,12 @@ export const layerWithOptions = (
        * reverse costs an agent one toolset and is visible immediately (#7083).
        */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+      const backgroundCompactionEnabled = Option.isNone(serverSettings)
+        ? Effect.succeed(false)
+        : serverSettings.value.getSettings.pipe(
+            Effect.map((settings) => settings.backgroundCompactionEnabled),
+            Effect.orElseSucceed(() => false),
+          );
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
       const apiKeys = yield* Effect.serviceOption(ApiKeyStore.ApiKeyStore);
       const readLoginShellVariables = yield* loginShellEnvironmentCache;
@@ -495,8 +523,22 @@ export const layerWithOptions = (
       const withEnvironmentReferences = Effect.fn(
         "ProviderSessionManagerV2.withEnvironmentReferences",
       )(function* (threadId: ThreadId, tools: McpProviderSessionTools) {
-        const names = environmentReferenceNames(tools.servers);
-        if (names.length === 0) return tools;
+        const servers = tools.servers;
+        const store = Option.getOrUndefined(apiKeys);
+        const owner = privateToolChat(threadId);
+        const protect = (resolved: readonly ResolvedMcpServer[]) =>
+          Effect.gen(function* () {
+            if (!resolved.length || !owner || !store?.peer) return resolved;
+            const invocation = yield* resolveSelfInvocation().pipe(Effect.provide(Path.layer));
+            return yield* connectedMcpServers(resolved, store, threadId, invocation).pipe(
+              Effect.orElseSucceed(() => resolved),
+            );
+          });
+        const names = environmentReferenceNames(servers);
+        if (names.length === 0) {
+          const resolved = yield* protect(servers);
+          return resolved === tools.servers ? tools : agentTools(resolved, tools.disabledSkills);
+        }
         const environment = yield* HostProcess.Environment;
         const unset = names.filter(
           (name) => !name.startsWith("key:") && environment[name] === undefined,
@@ -507,17 +549,25 @@ export const layerWithOptions = (
                 Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
               )
             : {};
-        const saved = new Map<string, string>();
-        for (const name of names) {
-          if (!name.startsWith("key:") || Option.isNone(apiKeys)) continue;
-          const key = yield* apiKeys.value
-            .shared(name.slice(4))
-            .pipe(Effect.orElseSucceed(() => undefined));
-          if (key !== undefined) saved.set(name, Redacted.value(key));
-        }
-        const expanded = expandEnvironmentReferences(tools.servers, (name) =>
-          name.startsWith("key:") ? saved.get(name) : (environment[name] ?? shell[name]),
+        // Keep stored keys out of provider config files. Only an owner-approved
+        // binding can consume a reference at launch, never a settings string.
+        const existing = expandEnvironmentReferences(servers, (name) =>
+          name.startsWith("key:")
+            ? "{{" + name.slice(4) + "}}"
+            : (environment[name] ?? shell[name]),
         );
+        const secured = yield* protect(existing.servers);
+        const final = {
+          servers: secured.filter(
+            (server) =>
+              !environmentReferenceNames([server]).some((name) => name.startsWith("key:")),
+          ),
+          missing: environmentReferenceNames(secured).filter((name) => name.startsWith("key:")),
+        };
+        const expanded = {
+          servers: final.servers,
+          missing: [...existing.missing, ...final.missing],
+        };
         if (expanded.missing.length > 0) {
           const now = yield* Clock.currentTimeMillis;
           const missing = newlyMissing(expanded.missing, now);
@@ -942,7 +992,8 @@ export const layerWithOptions = (
         Ref.get(entry.eventSubscribers).pipe(
           Effect.flatMap((subscribers) =>
             Effect.sync(() => {
-              for (const queue of subscribers.values()) {
+              for (const { queue, accept } of subscribers.values()) {
+                if (accept && !accept(event)) continue;
                 if (queue.state._tag !== "Open" || Queue.offerUnsafe(queue, event)) continue;
                 // Preserve the FIFO prefix, then fail this subscriber explicitly.
                 Queue.failCauseUnsafe(
@@ -973,13 +1024,15 @@ export const layerWithOptions = (
         cause?: Cause.Cause<ProviderAdapter.ProviderAdapterV2Error>,
       ) =>
         Ref.modify(entry.eventSubscribers, (subscribers) => {
-          for (const queue of subscribers.values()) subscriberReleaseCleanup.set(queue, afterDrain);
+          for (const { queue } of subscribers.values())
+            subscriberReleaseCleanup.set(queue, afterDrain);
           return [subscribers, new Map()] as const;
         }).pipe(
           Effect.flatMap((subscribers) =>
             Effect.forEach(
               subscribers.values(),
-              (queue) => (cause === undefined ? Queue.end(queue) : Queue.failCause(queue, cause)),
+              ({ queue }) =>
+                cause === undefined ? Queue.end(queue) : Queue.failCause(queue, cause),
               {
                 discard: true,
               },
@@ -995,7 +1048,7 @@ export const layerWithOptions = (
           const subscribers = yield* Ref.getAndSet(entry.eventSubscribers, new Map());
           yield* Effect.forEach(
             subscribers.values(),
-            (queue) =>
+            ({ queue }) =>
               Queue.clear(queue).pipe(Effect.ignore, Effect.andThen(Queue.interrupt(queue))),
             { discard: true },
           );
@@ -2890,6 +2943,7 @@ export const layerWithOptions = (
 
       const makeEventSubscription = (
         subscribers: ProviderSessionEventSubscribers,
+        accept?: SessionSubscriber["accept"],
       ): Effect.Effect<ProviderAdapter.ProviderAdapterV2EventSubscription> =>
         Effect.gen(function* () {
           const queue = yield* Queue.dropping<
@@ -2899,7 +2953,7 @@ export const layerWithOptions = (
           const subscriberId = yield* Ref.getAndUpdate(nextSubscriberId, (value) => value + 1);
           yield* Ref.update(subscribers, (current) => {
             const updated = new Map(current);
-            updated.set(subscriberId, queue);
+            updated.set(subscriberId, { queue, accept });
             return updated;
           });
           const close = Ref.modify(subscribers, (current) => {
@@ -2955,6 +3009,7 @@ export const layerWithOptions = (
         return {
           ...runtime,
           subscribeEvents,
+          subscribeFilteredEvents: (accept) => makeEventSubscription(eventSubscribers, accept),
           events: Stream.unwrap(
             subscribeEvents.pipe(Effect.map((subscription) => subscription.events)),
           ),
@@ -3475,7 +3530,9 @@ export const layerWithOptions = (
               yield* releaseEntry({
                 providerSessionId: entry.runtime.providerSessionId,
                 reason: "runtime_error",
-                detail: Cause.pretty(cause),
+                // lastError is saved with the session and shown in chat. The typed
+                // cause stays available to subscribers without storing the stack or stderr.
+                detail: makeProviderFailure({ cause }).message,
                 eventStreamCause: cause,
               }).pipe(logReleaseFailure(entry.runtime.providerSessionId));
             }),
@@ -3545,8 +3602,9 @@ export const layerWithOptions = (
                   existing.runtime.driver,
                 );
                 if (
-                  existing.toolsFingerprintByThread.get(input.threadId) !== tools.fingerprint &&
-                  (yield* canRefreshSessionTools(existing, input.threadId))
+                  Option.getOrUndefined(apiKeys)?.gate?.needsRefresh(input.threadId) ||
+                  (existing.toolsFingerprintByThread.get(input.threadId) !== tools.fingerprint &&
+                    (yield* canRefreshSessionTools(existing, input.threadId)))
                 ) {
                   yield* service.detach({
                     threadId: input.threadId,
@@ -3604,6 +3662,11 @@ export const layerWithOptions = (
                 }
               });
               const sessionScope = yield* Scope.fork(sessionScopes);
+              const clearHandles = Option.getOrUndefined(apiKeys)?.gate?.beginSession(
+                input.threadId,
+                input.modelSelection.instanceId,
+              );
+              if (clearHandles) yield* Scope.addFinalizer(sessionScope, Effect.sync(clearHandles));
               // Scoped finalizers run in reverse. Give the adapter a chance to emit shutdown events first.
               const sessionClosed = yield* Deferred.make<void>();
               yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
@@ -3614,6 +3677,7 @@ export const layerWithOptions = (
                 .openSession({
                   threadId: input.threadId,
                   keepWarm,
+                  backgroundCompaction: backgroundCompactionEnabled,
                   ...(input.isSubagent ? { isSubagent: true } : {}),
                   providerSessionId: input.providerSessionId,
                   modelSelection: input.modelSelection,
@@ -3670,9 +3734,9 @@ export const layerWithOptions = (
                     attributes: { provider: adapter.driver, operation: "open" },
                   }),
                 );
-              const eventSubscribers = yield* Ref.make<
-                ReadonlyMap<number, ProviderSessionEventQueue>
-              >(new Map());
+              const eventSubscribers = yield* Ref.make<ReadonlyMap<number, SessionSubscriber>>(
+                new Map(),
+              );
               const exposedRuntime = decorateRuntime(runtime, eventSubscribers);
               const now = yield* Clock.currentTimeMillis;
               const entry: LiveSessionEntry = {
@@ -3837,6 +3901,26 @@ export const layerWithOptions = (
                   cause,
                 }),
             ),
+          ),
+        refreshIfIdle: (input) =>
+          sessionOpen.withLock(
+            input.providerSessionId,
+            Effect.gen(function* () {
+              const entry = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
+              if (entry === undefined || !entry.attachedThreadIds.has(input.threadId)) return true;
+              if (
+                entry.supportsMultipleProviderThreads ||
+                entry.attachedThreadIds.size > 1 ||
+                !(yield* canRefreshSessionTools(entry, input.threadId))
+              )
+                return false;
+              yield* service.detach({
+                providerSessionId: input.providerSessionId,
+                threadId: input.threadId,
+                detail: input.detail,
+              });
+              return !(yield* Ref.get(sessions)).has(sessionKey(input.providerSessionId));
+            }),
           ),
         holdForTurnStart: ({ providerSessionId, providerThreadId, runOrdinal }, start) => {
           // startTurn marks the same run busy until its terminal event. Finishing

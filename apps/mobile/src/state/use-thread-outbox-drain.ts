@@ -35,6 +35,8 @@ import { scopedThreadKey } from "../lib/scopedEntities";
 import { buildProjectThreadStartTurnInput } from "../lib/projectThreadStartTurn";
 import { serializeComposerMessageForServer, uploadedComposerContext } from "../lib/composerContext";
 import { prepareTurnAttachments, type PreparedTurnAttachments } from "../lib/attachmentUpload";
+import { withComposerUploadReference } from "../lib/composerUploadReference";
+import { activeComposerUploads, reportOutboxUpload } from "./active-composer-uploads";
 import {
   describeUnavailableModelSelection,
   isModelSelectionUnavailable,
@@ -246,6 +248,11 @@ export async function prepareQueuedMessageAttachments(
     return { status: "abandoned" };
   }
   const revision = threadOutboxRevision(queuedMessage.messageId);
+  const transfers = activeComposerUploads.current?.running(
+    queuedMessage.environmentId,
+    queuedMessage.attachments,
+  );
+  if (transfers?.length) await Promise.all(transfers);
   if (!isQueuedMessagePayloadCurrent(queuedMessage, revision)) {
     return { status: "abandoned" };
   }
@@ -255,6 +262,10 @@ export async function prepareQueuedMessageAttachments(
     environmentId: queuedMessage.environmentId,
     attachments: queuedMessage.attachments,
     supportsImageUploads,
+    onUploadProgress: (_id, progress) => {
+      if (queuedMessage.attachments.length === 1)
+        reportOutboxUpload(queuedMessage.messageId, progress);
+    },
     persistUploadedReferences: async (draftAttachments) => {
       if (appAtomRegistry.get(editingQueuedMessageIdsAtom)[queuedMessage.messageId]) {
         return "abandon";
@@ -267,6 +278,8 @@ export async function prepareQueuedMessageAttachments(
       deliveryRevision = revision + 1;
       return "persisted";
     },
+  }).finally(() => {
+    if (queuedMessage.attachments.length === 1) reportOutboxUpload(queuedMessage.messageId, null);
   });
   if (
     result.status === "abandoned" ||
@@ -659,18 +672,13 @@ async function preserveUploadedAttachmentsForEditor(
     const uploaded = uploadedById.get(attachment.id);
     if (
       !uploaded?.uploadedAttachmentId ||
-      uploaded.uploadEnvironmentId !== originalMessage.environmentId ||
-      (attachment.uploadedAttachmentId === uploaded.uploadedAttachmentId &&
-        attachment.uploadEnvironmentId === uploaded.uploadEnvironmentId)
+      uploaded.uploadEnvironmentId !== originalMessage.environmentId
     ) {
       return attachment;
     }
-    changed = true;
-    return {
-      ...attachment,
-      uploadedAttachmentId: uploaded.uploadedAttachmentId,
-      uploadEnvironmentId: uploaded.uploadEnvironmentId,
-    };
+    const updated = withComposerUploadReference(attachment, uploaded);
+    if (updated !== attachment) changed = true;
+    return updated;
   });
   if (changed) {
     replaceComposerDraftAttachments(draftKey, nextAttachments);
@@ -1164,6 +1172,7 @@ export function useThreadOutboxDrain(): void {
         deliveryRevision,
         buildProjectThreadStartTurnInput({
           projectId: creation.projectId,
+          ...(creation.modelPick && { modelPick: creation.modelPick }),
           projectCwd,
           threadId: queuedMessage.threadId,
           commandId: queuedMessage.commandId,

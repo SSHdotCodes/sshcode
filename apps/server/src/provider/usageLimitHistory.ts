@@ -157,20 +157,57 @@ export function recordUsageSample(
   };
 }
 
+/** Compare like spans on the same uninterrupted counter. Never interpolate
+ * through a reset or fill a missing half hour from a saved reading. */
+function recentPaceComparison({ samples }: WindowHistory) {
+  const end = samples.at(-1);
+  if (!end) return undefined;
+  const before = (anchor: UsageSample) => {
+    const target = anchor.checkedAt - 30 * MINUTE;
+    let nearest: UsageSample | undefined;
+    let gap = 5 * MINUTE;
+    for (const sample of samples) {
+      const distance = Math.abs(sample.checkedAt - target);
+      if (distance <= gap) {
+        nearest = sample;
+        gap = distance;
+      }
+    }
+    return nearest;
+  };
+  const middle = before(end);
+  if (!middle) return undefined;
+  const start = before(middle);
+  if (!start) return undefined;
+  const speed = (from: UsageSample, to: UsageSample) =>
+    Math.round(
+      ((to.usedPercent - from.usedPercent) * HOUR * 10) / (to.checkedAt - from.checkedAt),
+    ) / 10;
+  return { previous: speed(start, middle), latest: speed(middle, end) };
+}
+
 /** Prefer a span near one hour, bounded to 30–90 minutes so old bursts do not set the pace. */
 function recentPace(history: WindowHistory): number | undefined {
   const newest = history.samples[history.samples.length - 1];
   if (!newest) return undefined;
   let baseline: UsageSample | undefined;
-  for (const sample of history.samples) {
+  // Samples never decrease within a period. Walk back to the most recent 30-minute
+  // plateau so a new tick after a pause cannot resurrect a completed burst.
+  let level = newest;
+  for (let index = history.samples.length - 2; index >= 0; index--) {
+    const sample = history.samples[index]!;
     const age = newest.checkedAt - sample.checkedAt;
-    if (age < 30 * MINUTE || age > 90 * MINUTE) continue;
+    if (age > 90 * MINUTE) break;
+    if (sample.usedPercent !== level.usedPercent) level = sample;
+    if (age < 30 * MINUTE) continue;
+    if (sample.usedPercent === newest.usedPercent) return 0;
     if (
       !baseline ||
       Math.abs(age - HOUR) < Math.abs(newest.checkedAt - baseline.checkedAt - HOUR)
     ) {
       baseline = sample;
     }
+    if (level.checkedAt - sample.checkedAt >= 30 * MINUTE) break;
   }
   if (!baseline) return undefined;
   const elapsed = newest.checkedAt - baseline.checkedAt;
@@ -236,10 +273,22 @@ export function makeUsageLimitHistory(dayOf: (instant: number) => string = local
         );
         instance.windows.set(window.id, history);
         const recentPercentPerHour = recentPace(history);
-        const { recentPercentPerHour: _previousPace, dailyRise: _savedRise, ...reading } = window;
+        const comparison = recentPaceComparison(history);
+        const {
+          recentPercentPerHour: _previousPace,
+          recentUsageFlat: _previousFlat,
+          recentPaceComparison: _previousComparison,
+          dailyRise: _savedRise,
+          ...reading
+        } = window;
         return {
           ...reading,
-          ...(recentPercentPerHour === undefined ? {} : { recentPercentPerHour }),
+          ...(comparison ? { recentPaceComparison: comparison } : {}),
+          ...(recentPercentPerHour === 0
+            ? { recentUsageFlat: true as const }
+            : recentPercentPerHour === undefined
+              ? {}
+              : { recentPercentPerHour }),
           // Always present, so a client can tell this server counts.
           dailyRise: history.rise,
         };

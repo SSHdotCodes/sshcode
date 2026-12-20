@@ -25,6 +25,27 @@ import {
   mapCodexModelCapabilities,
 } from "./CodexProvider.ts";
 
+it("only advertises listening when the native catalog explicitly lists audio", () => {
+  const base = {
+    additionalSpeedTiers: [],
+    defaultReasoningEffort: "medium",
+    description: "",
+    displayName: "Fixture",
+    hidden: false,
+    id: "fixture",
+    model: "fixture",
+    isDefault: false,
+    supportedReasoningEfforts: [],
+  } as const;
+  assert.isTrue(
+    mapCodexModelCapabilities({ ...base, inputModalities: ["text", "audio"] }).audioInput,
+  );
+  assert.isUndefined(
+    mapCodexModelCapabilities({ ...base, inputModalities: ["text", "image"] }).audioInput,
+  );
+  assert.isUndefined(mapCodexModelCapabilities(base).audioInput);
+});
+
 it("maps current Codex model capability fields", () => {
   const capabilities = mapCodexModelCapabilities({
     additionalSpeedTiers: [],
@@ -257,12 +278,23 @@ const account = {
 const startProbe = Effect.fn("startProbe")(function* (
   hang: ReadonlyArray<string>,
   rateLimits: CodexSchema.V2GetAccountRateLimitsResponse = { rateLimits: { planType: "pro" } },
+  sync?: "late" | "missing" | "failed" | "complete",
+  resolvedLimits: { model_context_window?: number; model_auto_compact_token_limit?: number } = {
+    model_auto_compact_token_limit: 450000,
+  },
 ) {
   const fs = yield* FileSystem.FileSystem;
   const homePath = yield* fs.makeTempDirectoryScoped();
   yield* fs.writeFileString(
     `${homePath}/models_cache.json`,
-    JSON.stringify({ fetched_at: DateTime.formatIso(yield* DateTime.now) }),
+    JSON.stringify({
+      fetched_at: DateTime.formatIso(yield* DateTime.now),
+      models: [
+        { missing: "slug" },
+        { slug: "sibling", max_context_window: 100000 },
+        { slug: "gpt-test", context_window: 272000, max_context_window: 872000 },
+      ],
+    }),
   );
   const output = yield* Queue.unbounded<Uint8Array>();
   const requests = new Map(
@@ -276,6 +308,8 @@ const startProbe = Effect.fn("startProbe")(function* (
   const reply = (id: string | number, result: unknown) =>
     Queue.offer(output, new TextEncoder().encode(`${JSON.stringify({ id, result })}\n`));
   let modelRequests = 0;
+  let skillReads = 0;
+  const listing = yield* Deferred.make<void>();
   const spawner = ChildProcessSpawner.make(() =>
     Effect.gen(function* () {
       yield* Effect.addFinalizer(() => Deferred.succeed(stopped, undefined));
@@ -310,6 +344,7 @@ const startProbe = Effect.fn("startProbe")(function* (
                         id: "gpt-test",
                         model: "gpt-test",
                         displayName: "Test",
+                        contextWindow: 654321,
                         description: "",
                         hidden: false,
                         isDefault: true,
@@ -320,11 +355,53 @@ const startProbe = Effect.fn("startProbe")(function* (
                     nextCursor: null,
                   });
                 } else if (method === "skills/list") {
-                  yield* reply(id, { data: [] });
+                  ++skillReads;
+                  const skill = {
+                    name: "local",
+                    enabled: true,
+                    description: "",
+                    scope: "user",
+                    path: homePath + "/skills/local/SKILL.md",
+                  };
+                  const remote = {
+                    ...skill,
+                    name: "openai-templates:design",
+                    path:
+                      homePath +
+                      "/plugins/cache/openai-curated-remote/openai-templates/skills/design/SKILL.md",
+                  };
+                  const skills =
+                    skillReads === 1 && sync !== "complete" ? [skill] : [skill, remote];
+                  const data = sync
+                    ? [
+                        {
+                          cwd: process.cwd(),
+                          skills,
+                          errors:
+                            sync === "failed" && skillReads === 2
+                              ? [{ path: homePath + "/bad", message: "invalid" }]
+                              : [],
+                        },
+                      ]
+                    : [];
+                  yield* reply(id, { data });
+                  yield* Deferred.succeed(listing, undefined);
                 } else if (method === "account/rateLimits/read") {
                   yield* reply(id, rateLimits);
                 } else if (method === "config/read") {
-                  yield* reply(id, { config: {}, origins: {} });
+                  yield* reply(id, {
+                    config: {
+                      ...resolvedLimits,
+                      plugins: {
+                        "messages@openai-bundled": { enabled: true, parameters: ["private"] },
+                        "documents@openai-primary-runtime": { enabled: true },
+                        "visualize@openai-bundled": { enabled: true },
+                        "browser@other": { enabled: true },
+                        "computer-use@openai-bundled": { enabled: false },
+                      },
+                    },
+                    origins: {},
+                  });
                 }
               }),
             { discard: true },
@@ -345,6 +422,12 @@ const startProbe = Effect.fn("startProbe")(function* (
   return {
     fiber,
     requested,
+    listRead: Deferred.await(listing),
+    reads: () => skillReads,
+    syncReady: Queue.offer(
+      output,
+      new TextEncoder().encode('{"method":"skills/changed","params":{}}\n'),
+    ),
     replyRateLimits: requested("account/rateLimits/read").pipe(
       Effect.flatMap((id) => reply(id, rateLimits)),
     ),
@@ -382,10 +465,58 @@ it.layer(NodeServices.layer)("Codex provider probe", (it) => {
       const probe = yield* startProbe([], rateLimits);
       yield* probe.authenticate;
       const provider = yield* Fiber.join(probe.fiber);
+      assert.strictEqual(provider.nativeAutoCompactTokens, 450000);
+      assert.deepStrictEqual(
+        provider.models.find((m) => m.slug === "gpt-test")?.capabilities?.compaction,
+        { kind: "limit", tokens: 450000 },
+      );
+      assert.deepStrictEqual(provider.desktopPlugins, ["messages"]);
+      assert.strictEqual(
+        provider.models.find((m) => m.slug === "gpt-test")?.capabilities?.contextWindow,
+        654321,
+      );
+      assert.isUndefined(
+        provider.models.find((m) => m.slug === "custom-model")?.capabilities?.contextWindow,
+      );
       assert.strictEqual(provider.auth.label, expectedLabel);
     }).pipe(Effect.scoped),
   );
 
+  it.effect("uses the launch override from config/read and the matching native model maximum", () =>
+    Effect.gen(function* () {
+      const probe = yield* startProbe([], undefined, undefined, { model_context_window: 500000 });
+      yield* probe.authenticate;
+      const provider = yield* Fiber.join(probe.fiber);
+      assert.strictEqual(provider.nativeAutoCompactTokens, null);
+      assert.deepStrictEqual(
+        provider.models.find((m) => m.slug === "gpt-test")?.capabilities?.compaction,
+        { kind: "estimate", tokens: 450000 },
+      );
+      assert.isUndefined(
+        provider.models.find((m) => m.slug === "custom-model")?.capabilities?.compaction,
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["late", "complete", "failed", "missing"] as const)(
+    "reads portable skills from Codex after startup, %s event",
+    (sync) =>
+      Effect.gen(function* () {
+        const probe = yield* startProbe([], undefined, sync);
+        yield* probe.authenticate;
+        yield* probe.listRead;
+        if (sync === "missing") yield* TestClock.adjust("4 seconds");
+        else yield* probe.syncReady;
+        const result = yield* Fiber.join(probe.fiber);
+        assert.deepStrictEqual(
+          result.skills.map((s) => s.name),
+          sync === "failed" || sync === "missing"
+            ? ["local"]
+            : ["local", "openai-templates:design"],
+        );
+        assert.strictEqual(probe.reads(), sync === "late" || sync === "failed" ? 2 : 1);
+      }).pipe(Effect.scoped),
+  );
   it.effect("keeps the first complete catalog when its refresh never answers", () =>
     Effect.gen(function* () {
       const probe = yield* startProbe(["model/list/2"]);

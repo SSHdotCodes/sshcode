@@ -53,6 +53,8 @@ export class AcpRegistryRuntimeCoordinator extends Context.Service<
       agentId: string,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<Option.Option<A>, E, R>;
+    /** Waits until no user-started process of this agent is starting, so a probe it turned away can run. */
+    readonly awaitForegroundSettled: (agentId: string) => Effect.Effect<void>;
     /** Serializes native-session imports and deletes across all client connections. */
     readonly withSessionMutation: <A, E, R>(
       effect: Effect.Effect<A, E, R>,
@@ -100,6 +102,7 @@ export class AcpRegistryRuntimeCoordinator extends Context.Service<
 
 const make = Effect.gen(function* () {
   const foregroundStarts = yield* PubSub.unbounded<string>();
+  const foregroundEnds = yield* PubSub.unbounded<string>();
   const activeForegroundCounts = yield* Ref.make(new Map<string, number>());
   const availableCommandsUpdates = yield* PubSub.unbounded<AvailableCommandsUpdate>();
   const availableCommandsByInstance = yield* Ref.make(
@@ -134,7 +137,7 @@ const make = Effect.gen(function* () {
           if (remaining <= 0) next.delete(agentId);
           else next.set(agentId, remaining);
           return next;
-        }),
+        }).pipe(Effect.andThen(PubSub.publish(foregroundEnds, agentId))),
     );
 
   const runBackgroundProbe: AcpRegistryRuntimeCoordinator["Service"]["runBackgroundProbe"] = (
@@ -157,6 +160,18 @@ const make = Effect.gen(function* () {
         return yield* Effect.raceFirst(effect.pipe(Effect.map(Option.some)), foregroundStarted);
       }),
     );
+
+  const awaitForegroundSettled: AcpRegistryRuntimeCoordinator["Service"]["awaitForegroundSettled"] =
+    (agentId) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          // Subscribe before checking state so an end cannot land between the check and the wait.
+          const subscription = yield* PubSub.subscribe(foregroundEnds);
+          while ((yield* Ref.get(activeForegroundCounts)).has(agentId)) {
+            yield* PubSub.take(subscription);
+          }
+        }),
+      );
 
   const withSessionMutation: AcpRegistryRuntimeCoordinator["Service"]["withSessionMutation"] = (
     effect,
@@ -343,6 +358,7 @@ const make = Effect.gen(function* () {
   return AcpRegistryRuntimeCoordinator.of({
     withForegroundStartup,
     runBackgroundProbe,
+    awaitForegroundSettled,
     withSessionMutation,
     clearAvailableCommands,
     publishAvailableCommands,

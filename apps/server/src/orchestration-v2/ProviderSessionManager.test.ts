@@ -5,6 +5,8 @@ import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import * as Redacted from "effect/Redacted";
+import { makeToolGate } from "../secrets/ToolGate.ts";
+import type { Peer } from "../secrets/ApiKeyLedger.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   EnvironmentId,
@@ -512,7 +514,12 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
                 new ProviderAdapter.ProviderAdapterEventStreamError({
                   driver: CODEX_DRIVER,
                   providerSessionId: input.providerSessionId,
-                  cause: "process exited",
+                  cause: {
+                    _tag: "AcpProcessExitedError",
+                    code: 19,
+                    stderr: "PRIVATE_OUTPUT /private/fixture/path",
+                    cause: new Error("hidden process details"),
+                  },
                 }),
               )
             : Stream.fromQueue(events).pipe(
@@ -2229,6 +2236,10 @@ it.effect("ProviderSessionManagerV2 drains subscribers when the provider stops",
         runtimePolicy,
       });
       const subscription = yield* runtime.subscribeEvents!;
+      const filtered = yield* runtime.subscribeFilteredEvents!(
+        (event) => event.type === "turn.terminal",
+      );
+      const terminals = yield* filtered.events.pipe(Stream.runCollect, Effect.forkScoped);
       const collected = yield* subscription.events.pipe(Stream.runCollect, Effect.forkScoped);
       const adapterQueue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
       assert.isDefined(adapterQueue);
@@ -2261,6 +2272,10 @@ it.effect("ProviderSessionManagerV2 drains subscribers when the provider stops",
       });
       yield* Queue.end(adapterQueue!);
 
+      assert.deepEqual(
+        (yield* Fiber.join(terminals)).map((event) => event.type),
+        ["turn.terminal"],
+      );
       const events = Array.from(yield* Fiber.join(collected));
       assert.deepEqual(
         events.map((event) => event.type),
@@ -2817,8 +2832,15 @@ it.effect(
               url: "https://mcp.linear.app/mcp",
               headers: [
                 { name: "Authorization", value: "Bearer ${LINEAR_TOKEN}", sensitive: false },
-                { name: "X-Key", value: "{{FIXTURE_KEY}}", sensitive: false },
               ],
+            },
+          },
+          privatekey: {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: "https://no-binding.invalid",
+              headers: [{ name: "X-Key", value: "{{FIXTURE_KEY}}", sensitive: false }],
             },
           },
           tracker: {
@@ -2834,6 +2856,7 @@ it.effect(
       }).pipe(
         Effect.provide(
           Layer.mock(ApiKeyStore.ApiKeyStore)({
+            gate: undefined,
             shared: (name) =>
               Effect.succeed(
                 name === "FIXTURE_KEY" ? Redacted.make("test-saved-value") : undefined,
@@ -2850,10 +2873,7 @@ it.effect(
           transport: {
             type: "http",
             url: "https://mcp.linear.app/mcp",
-            headers: [
-              { name: "Authorization", value: "Bearer lin-123", sensitive: false },
-              { name: "X-Key", value: "test-saved-value", sensitive: false },
-            ],
+            headers: [{ name: "Authorization", value: "Bearer lin-123", sensitive: false }],
           },
         },
       ]);
@@ -2872,7 +2892,13 @@ it.effect.each([true, false])(
         Effect.provide(ServerSettings.layerTest()),
       );
       const nativeBusy = yield* Ref.make(false);
-      const key = yield* Ref.make("fixture-key-a");
+      const key = yield* Ref.make("fixture-id-a");
+      const gate = makeToolGate();
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          gate.close();
+        }),
+      );
       const server = {
         enabled: true,
         transport: {
@@ -2916,7 +2942,7 @@ it.effect.each([true, false])(
           });
           yield* manager.open({ threadId: peer, providerSessionId, modelSelection, runtimePolicy });
         }
-        yield* Ref.set(key, "fixture-key-b");
+        yield* Ref.set(key, "fixture-id-b");
         yield* Effect.addFinalizer(() => Effect.sync(() => publishAppMonitors([])));
         publishAppMonitors([{ threadId, monitorId: "fixture-monitor", description: "fixture" }]);
         assert.strictEqual(yield* open, first);
@@ -2970,11 +2996,12 @@ it.effect.each([true, false])(
           },
         });
         const edited = yield* open;
+        assert.equal((yield* currentTools)?.servers.length, 0);
         assert.equal(edited === rotated, !exclusive);
         assert.notEqual((yield* currentTools)?.fingerprint, rotatedTools?.fingerprint);
         yield* settings.updateSettings({ mcpServers: { docs: { ...server, enabled: false } } });
         const disabled = yield* open;
-        assert.equal(disabled === edited, !exclusive);
+        assert.strictEqual(disabled, edited);
         assert.equal((yield* currentTools)?.servers.length, 0);
         yield* settings.updateSettings({ mcpServers: { docs: server } });
         yield* open;
@@ -2984,7 +3011,7 @@ it.effect.each([true, false])(
         const configs = yield* Ref.get(mcpConfigs);
         assert.deepEqual(
           configs.map((config) => config?.tools?.servers.length),
-          exclusive ? [1, 1, 1, 0, 1, 0] : [1],
+          exclusive ? [1, 1, 0, 1, 0] : [1],
         );
         assert.isTrue(configs.every((config) => config?.endpoint.endsWith("/mcp")));
       }).pipe(
@@ -2999,7 +3026,33 @@ it.effect.each([true, false])(
           }).pipe(
             Layer.provide(
               Layer.mock(ApiKeyStore.ApiKeyStore)({
-                shared: () => Ref.get(key).pipe(Effect.map(Redacted.make)),
+                gate,
+                peer: { machine: "Mac" } as Peer,
+                resolveTool: () => Effect.succeed(Redacted.make("unused-private-fixture")),
+                list: () =>
+                  Ref.get(key).pipe(
+                    Effect.map((id) => [
+                      {
+                        id,
+                        name: "FIXTURE",
+                        scope: "all" as const,
+                        label: "Demo",
+                        threadId: null,
+                        createdAt: 1,
+                        expiresAt: null,
+                        connections: [
+                          {
+                            device: "Mac" as const,
+                            kind: "mcp" as const,
+                            delivery: "env" as const,
+                            tool: "docs",
+                            variable: "AUTHORIZATION",
+                            target: "https://fixture.invalid/mcp",
+                          },
+                        ],
+                      },
+                    ]),
+                  ),
               }),
             ),
           ),
@@ -5272,7 +5325,14 @@ it.effect("ProviderSessionManagerV2 releases sessions when provider event stream
 
       assert.isTrue(Option.isNone(liveSession));
       assert.equal(runtimeState.closeCount, 1);
-      assert.equal(projection.providerSessions.at(-1)?.status, "error");
+      const released = projection.providerSessions.at(-1);
+      assert.equal(released?.status, "error");
+      assert.include(released?.lastError ?? "", "provider process exited with code 19");
+      assert.include(released?.lastError ?? "", "retry");
+      assert.notInclude(released?.lastError ?? "", "PRIVATE_OUTPUT");
+      assert.notInclude(released?.lastError ?? "", "hidden process details");
+      assert.notInclude(released?.lastError ?? "", String(providerSessionId));
+      assert.notInclude(released?.lastError ?? "", "\n    at ");
     });
 
     yield* effect.pipe(

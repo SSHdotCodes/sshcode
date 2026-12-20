@@ -1,13 +1,18 @@
 import type {
   HarnessDefaultsPatch,
   HarnessDefaultsState,
+  PersonalEffort,
+  OrchestrationV2ThreadShell,
+  ModelPickerChoice,
   ServerProvider,
   ServerProviderModel,
   ProviderInstanceId,
+  ProviderDriverKind,
   ProviderOptionDescriptor,
   ProviderOptionSelection,
 } from "@t3tools/contracts";
-import { isReasoningOptionId } from "./model.ts";
+import { isHelperThreadId } from "@t3tools/contracts";
+import { isReasoningOptionId, isReasoningSelectDescriptor } from "./model.ts";
 
 export function patchHarnessDefaults(
   current: HarnessDefaultsState,
@@ -96,17 +101,157 @@ export function harnessDefaultsControls(provider: ServerProvider, state: Harness
   };
 }
 
-/** Capture what the composer displays so an adapter cannot substitute a different native effort. */
-export function defaultModelOptions(model: ServerProviderModel) {
+/** Different accounts share an exact catalog id. Local quants and harness
+ * keys point at the same release id, even when the available quant changes. */
+export function effortModelKey(model: ServerProviderModel) {
+  return model.aliasFor ?? model.slug;
+}
+
+export function mergeModelEfforts(
+  current: HarnessDefaultsState,
+  incoming: Readonly<Record<string, PersonalEffort>> | undefined,
+  now: number,
+): HarnessDefaultsState {
+  let next: Record<string, PersonalEffort> | undefined;
+  for (const [model, choice] of Object.entries(incoming ?? {})) {
+    const previous = current.modelEfforts?.[model];
+    if (choice.pickedAt > now + 300_000 || (previous && previous.pickedAt >= choice.pickedAt))
+      continue;
+    next ??= { ...current.modelEfforts };
+    next[model] = choice;
+  }
+  return next ? { ...current, modelEfforts: next } : current;
+}
+
+/** Automatic, agent-created and imported chats can have no parent too, and the
+ * app's own Overview and model manager chats are created from the owner's client.
+ * Clients keep these edits out of device memory. The server checks again
+ * against the committed shell before accepting a picker action. */
+export function isPersonalPickerThread(
+  thread:
+    | Pick<
+        OrchestrationV2ThreadShell,
+        "id" | "createdBy" | "creationSource" | "lineage" | "historyOrigin" | "createdChatPreview"
+      >
+    | undefined
+    | null,
+) {
+  return (
+    thread?.createdBy === "user" &&
+    (thread.creationSource === "web" || thread.creationSource === "mobile") &&
+    thread.createdChatPreview === undefined &&
+    !thread.historyOrigin &&
+    thread.lineage.parentThreadId === null &&
+    !thread.lineage.parentEnvironmentId &&
+    thread.lineage.relationshipToParent === null &&
+    thread.id === thread.lineage.rootThreadId &&
+    !isHelperThreadId(thread.id)
+  );
+}
+
+/** Only a tap on the reasoning control can supply this receipt. In
+ * particular, saving speed or switching account can carry effort options. */
+export function effortPicked(
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+  change: ProviderOptionSelection | undefined,
+  pickedAt: number,
+): ModelPickerChoice["effort"] {
+  if (!change || typeof change.value !== "string") return;
+  const descriptor = descriptors?.find((option) => option.id === change.id);
+  if (
+    !descriptor ||
+    !isReasoningSelectDescriptor(descriptor) ||
+    descriptor.promptInjectedValues?.includes(change.value) ||
+    (change.value !== "" && !supportsDefaultChoice(descriptor, change.value))
+  )
+    return;
+  return { id: change.id, value: change.value || null, pickedAt };
+}
+
+export function draftPickerChoice(
+  current: ModelPickerChoice | undefined,
+  picked: ModelPickerChoice,
+): ModelPickerChoice {
+  return current?.model === picked.model ? { ...current, ...picked } : picked;
+}
+
+/** A device cache can predate a pick on another computer. Its speed and
+ * other options are still useful; defer configured effort to the server. */
+export function rememberedOptionsForModel(
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+  saved: ReadonlyArray<ProviderOptionSelection> | undefined,
+) {
+  const effort = descriptors?.find((d) => d.type === "select" && d.effortSource);
+  return effort && saved?.some((option) => option.id === effort.id)
+    ? saved.filter((option) => option.id !== effort.id)
+    : saved;
+}
+
+/** Match the exact select announced by this model. ACP ids can be opaque. */
+export function turnEffortOptionId(driver: ProviderDriverKind, model?: ServerProviderModel) {
+  return (
+    model?.capabilities?.optionDescriptors?.find(isReasoningSelectDescriptor)?.id ??
+    (driver === "codex"
+      ? "reasoningEffort"
+      : driver === "claudeAgent"
+        ? "effort"
+        : driver === "antigravity"
+          ? "thought_level"
+          : undefined)
+  );
+}
+
+export function configuredModelEffort(
+  model: ServerProviderModel,
+  instanceId: ProviderInstanceId,
+  state: HarnessDefaultsState,
+) {
+  const descriptor = model.capabilities?.optionDescriptors?.find(isReasoningSelectDescriptor);
+  if (!descriptor) return;
+  const id = descriptor.id;
+  const pick = state.modelEfforts?.[effortModelKey(model)]?.value;
+  if (supportsDefaultChoice(descriptor, pick))
+    return { id, value: pick, source: "personal" as const };
+  const fallback = state.harnesses[instanceId]?.options?.[id];
+  return supportsDefaultChoice(descriptor, fallback)
+    ? { id, value: fallback, source: "harness" as const }
+    : undefined;
+}
+
+/** A configured default applies only to models that advertise that exact choice. */
+export function supportsDefaultChoice(
+  descriptor: ProviderOptionDescriptor | undefined,
+  value: unknown,
+): value is string {
+  return (
+    descriptor?.type === "select" &&
+    typeof value === "string" &&
+    descriptor.options.some((choice) => choice.id === value)
+  );
+}
+
+/** Settings needs the full catalog defaults. When seeding a chat, keep only explicit effort. */
+export function defaultModelOptions(
+  model: ServerProviderModel,
+  driver?: ProviderDriverKind,
+  saved?: ReadonlyArray<ProviderOptionSelection>,
+) {
+  const deferred =
+    driver === "codex" || driver === "claudeAgent" ? turnEffortOptionId(driver) : undefined;
   return (model.capabilities?.optionDescriptors ?? []).flatMap((descriptor) => {
     if (descriptor.type !== "select") return [];
+    if (driver && descriptor.effortSource) return [];
+    if (descriptor.id === deferred) {
+      const value = saved?.find((option) => option.id === descriptor.id)?.value;
+      return supportsDefaultChoice(descriptor, value) ? [{ id: descriptor.id, value }] : [];
+    }
     const value =
       descriptor.currentValue ?? descriptor.options.find((choice) => choice.isDefault)?.id;
     return value === undefined ? [] : [{ id: descriptor.id, value }];
   });
 }
 
-/** An omitted effort belongs to the provider. Freeze the other displayed selects for delivery. */
+/** Leave omitted effort for turn start. Freeze the other displayed selects for delivery. */
 export function withDefaultSelectOptions(
   descriptors: ReadonlyArray<ProviderOptionDescriptor>,
   selections: ReadonlyArray<ProviderOptionSelection> | null | undefined,
@@ -145,4 +290,43 @@ export function harnessDefaultsSummary(
     parts.push(option.options.find((choice) => choice.id === value)?.label ?? String(value));
   }
   return parts.length > 0 ? parts.join(" · ") : "Last used";
+}
+
+export const desktopPluginReasons = {
+  browser: {
+    label: "Browser",
+    reason: "Uses the Mac app’s embedded tabs. SSHCode’s own browser works on Linux.",
+  },
+  "codex-app-tools": {
+    label: "Codex App Tools",
+    reason: "Needs a private connection to the running Mac desktop app.",
+  },
+  "computer-use": { label: "Computer Use", reason: "Controls apps through macOS Accessibility." },
+  messages: {
+    label: "Messages",
+    reason: "Reads and sends through Apple’s Messages app on the Mac.",
+  },
+  "unified-computer-use": {
+    label: "Unified Computer Use",
+    reason: "Uses the automation runtime and local connection inside ChatGPT.app.",
+  },
+} as const satisfies Record<
+  NonNullable<ServerProvider["desktopPlugins"]>[number],
+  { label: string; reason: string }
+>;
+
+/** Desktop plugins with the matching entry enabled, never a cache folder guess. */
+export function enabledDesktopPlugins(plugins: unknown) {
+  const enabled: NonNullable<ServerProvider["desktopPlugins"]>[number][] = [];
+  if (!plugins || typeof plugins !== "object" || Array.isArray(plugins)) return enabled;
+  for (const name of Object.keys(desktopPluginReasons) as Array<
+    keyof typeof desktopPluginReasons
+  >) {
+    const key = name + "@openai-bundled";
+    if (!Object.hasOwn(plugins, key)) continue;
+    const entry = (plugins as Record<string, unknown>)[key];
+    if (entry && typeof entry === "object" && "enabled" in entry && entry.enabled === true)
+      enabled.push(name);
+  }
+  return enabled;
 }

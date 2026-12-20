@@ -174,6 +174,8 @@ export function ChatCanvas({
             "--chat-timeline-gutter": `${measurements.timelineGutter}px`,
             "--chat-lane-inset-start": `${layout.chat.insetStart}px`,
             "--chat-lane-inset-end": `${layout.chat.insetEnd}px`,
+            // Bounds composer cards, which grow upward from the bottom of the canvas.
+            ...(measurements.height > 0 && { "--chat-canvas-height": `${measurements.height}px` }),
           } as CSSProperties
         }
       >

@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { WorkLogDetails } from "./WorkLog";
+import { WorkLogDetails, WorkLogRow } from "./WorkLog";
 
 // jsdom has no layout, so the scroller's geometry is simulated: a 384px
 // viewport over content whose height the test grows like a streamed trace.
@@ -99,5 +99,30 @@ describe("WorkLogDetails followLive", () => {
     render(false, "a");
     stream(false, "ab");
     expect(scrollTop).toBe(0);
+  });
+});
+
+describe("WorkLogRow disclosure", () => {
+  it("folds from its line, not while the reader works in its open detail", () => {
+    const onToggle = vi.fn();
+    act(() => {
+      root.render(
+        <WorkLogRow role="button" label="pnpm test" onClick={onToggle}>
+          <WorkLogDetails kind="panel">
+            <pre>pnpm test --filter web</pre>
+          </WorkLogDetails>
+        </WorkLogRow>,
+      );
+    });
+    const click = (element: Element | null | undefined) =>
+      act(() => {
+        element?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+
+    click(host.querySelector("pre"));
+    expect(onToggle).not.toHaveBeenCalled();
+
+    click([...host.querySelectorAll("div")].find((node) => node.textContent === "pnpm test"));
+    expect(onToggle).toHaveBeenCalledTimes(1);
   });
 });

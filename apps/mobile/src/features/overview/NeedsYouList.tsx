@@ -1,3 +1,5 @@
+import { usePrivacyMode } from "../../state/use-privacy-mode";
+import { overviewAttention } from "@t3tools/client-runtime/overview-digest";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import {
@@ -8,6 +10,7 @@ import {
   needsYouDetailText,
   needsYouLinkCommand,
   needsYouOpensFromRow,
+  needsYouPictures,
   needsYouPlanThreadIds,
   needsYouRefreshKey,
   needsYouContinuation,
@@ -15,7 +18,7 @@ import {
   withoutResolved,
   type NeedsYouAction,
   type NeedsYouEnvironment,
-  type NeedsYouKind,
+  type NeedsYouPictures,
   type NeedsYouRow,
 } from "@t3tools/client-runtime/needsYou";
 import { supportsRemoteThreadLinks } from "@t3tools/client-runtime/thread-links";
@@ -44,15 +47,20 @@ import { Pressable, useWindowDimensions, View } from "react-native";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { cn } from "../../lib/cn";
 import { uuidv4 } from "../../lib/uuid";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
+import { useEnvironmentDisplayLabel } from "../../state/environment-labels";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceState } from "../../state/workspace";
 import { OutsideAgentSheet } from "../outsideAgents/OutsideAgentPromptHost";
+import { QuestionImageThumbnail, useQuestionImageGallery } from "../threads/QuestionImageTiles";
 import { RequestActionButton } from "../threads/RequestActionButton";
+import { OverviewStateMark } from "./OverviewDigestSections";
+import { needsYouLeadTitle, overviewNamesComputers, withoutRepeatedRequests } from "./overviewRows";
 
 type EnvironmentSources = Pick<
   NeedsYouEnvironment,
@@ -63,16 +71,6 @@ const NO_TASKS: ReadonlyArray<ScheduledTask> = [];
 const NO_SIGN_INS: ReadonlyArray<OutsideAgentSignIn> = [];
 const NO_PROVIDERS: ReadonlyArray<ServerProvider> = [];
 const EMPTY_SHELLS: ReadonlyArray<EnvironmentThreadShell> = [];
-/** Rows about one moment in a chat; an old one means the chat moved on or was left. */
-const CHAT_MOMENT_KINDS: ReadonlySet<NeedsYouKind> = new Set([
-  "approval",
-  "question",
-  "secret",
-  "plan",
-  "failed",
-  "restart-stopped",
-  "monitor-died",
-]);
 const COMMAND_OPTIONS = { reportFailure: false, reportDefect: false } as const;
 
 /** Reads what one environment's server knows and reports it up; renders nothing. */
@@ -153,14 +151,16 @@ function resetLabel(resetsAt: number, now: number): string {
 export function NeedsYouList(props: {
   readonly embedded?: boolean;
   readonly onRowsChange: (rows: ReadonlyArray<NeedsYouRow>, ready: boolean) => void;
+  readonly children?: ReactNode;
+  readonly checks?: ReadonlyArray<ReactNode>;
   readonly stuckRows: ReadonlyArray<ReactNode>;
   /** The home's quick view shows a few rows and leaves the rest to Overview. */
   readonly limit?: number;
   readonly onMore?: () => void;
-  /** Hides chat moments (questions, approvals, stops) that have waited longer than this. */
-  readonly maxAgeMs?: number;
   /** Two-line details, for the home's quick view. */
   readonly compact?: boolean;
+  /** Overview decides once for all its sections; alone, the list decides from its own rows. */
+  readonly namesComputers?: boolean;
 }) {
   const navigation = useNavigation();
   const { environments } = useWorkspaceState();
@@ -204,7 +204,6 @@ export function NeedsYouList(props: {
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [reviewing, setReviewing] = useState<EnvironmentId | null>(null);
 
-  const { maxAgeMs } = props;
   const rows = useMemo(
     () =>
       withoutResolved(
@@ -227,11 +226,8 @@ export function NeedsYouList(props: {
           now,
         ),
         resolved,
-      ).filter(
-        (row) =>
-          maxAgeMs === undefined || !CHAT_MOMENT_KINDS.has(row.kind) || now - row.since <= maxAgeMs,
       ),
-    [environmentIds, configs, now, resolved, shellsByEnvironment, sources, maxAgeMs],
+    [environmentIds, configs, now, resolved, shellsByEnvironment, sources],
   );
   const { onRowsChange } = props;
   const ready = environmentIds.every((id) => sources.get(id)?.ready === true);
@@ -370,6 +366,38 @@ export function NeedsYouList(props: {
     reviewing === null ? NO_SIGN_INS : (sources.get(reviewing)?.outsideAgentSignIns ?? NO_SIGN_INS);
   const outsideCommand = useAtomCommand(serverEnvironment.outsideAgentsCommand, COMMAND_OPTIONS);
 
+  const hidden = usePrivacyMode();
+  const [showEarlier, setShowEarlier] = useState(false);
+  const shown = useMemo(() => withoutRepeatedRequests(rows), [rows]);
+  const { current, earlier } = overviewAttention(shown, now);
+  const olderCount = earlier.length + props.stuckRows.length;
+  const namesComputers = props.namesComputers ?? overviewNamesComputers(environmentIds, rows);
+  // The home's quick view keeps its own card; Overview lists flat hairline rows.
+  const listClassName = props.compact
+    ? "overflow-hidden rounded-[18px] border border-border bg-card-alt"
+    : undefined;
+  const renderRequest = (row: NeedsYouRow, index: number) => (
+    <NeedsYouRowView
+      key={row.key}
+      row={row}
+      now={now}
+      first={index === 0}
+      namesComputers={namesComputers}
+      driver={
+        row.providerInstanceId === null
+          ? null
+          : (configs
+              .get(row.environmentId)
+              ?.providers.find((provider) => provider.instanceId === row.providerInstanceId)
+              ?.driver ?? null)
+      }
+      error={errors.get(row.key) ?? null}
+      busy={busy.has(row.key)}
+      compact={props.compact === true}
+      onAction={act}
+    />
+  );
+
   return (
     <>
       {environmentIds.map((environmentId) => (
@@ -380,55 +408,60 @@ export function NeedsYouList(props: {
           onChange={onSourceChange}
         />
       ))}
-      {rows.length + props.stuckRows.length > 0 ? (
-        <View className="gap-2.5">
-          <View className="flex-row items-baseline justify-between">
-            <Text accessibilityRole="header" className="text-sm font-t3-bold text-foreground">
-              Needs you
-            </Text>
-            <Text className="text-sm tabular-nums text-foreground-muted">
-              {rows.length + props.stuckRows.length}
-            </Text>
-          </View>
-          <View className="overflow-hidden rounded-[20px] border border-border bg-card-alt">
-            {(props.limit === undefined ? rows : rows.slice(0, props.limit)).map((row, index) => (
-              <NeedsYouRowView
-                key={row.key}
-                row={row}
-                now={now}
-                first={index === 0}
-                driver={
-                  row.providerInstanceId === null
-                    ? null
-                    : (configs
-                        .get(row.environmentId)
-                        ?.providers.find(
-                          (provider) => provider.instanceId === row.providerInstanceId,
-                        )?.driver ?? null)
-                }
-                error={errors.get(row.key) ?? null}
-                busy={busy.has(row.key)}
-                compact={props.compact === true}
-                onAction={act}
-              />
-            ))}
-            {props.limit === undefined
-              ? props.stuckRows
-              : props.stuckRows.slice(0, Math.max(0, props.limit - rows.length))}
-            {props.limit !== undefined &&
-            rows.length + props.stuckRows.length > props.limit &&
-            props.onMore ? (
+      {!hidden && (current.length > 0 || props.checks?.length) ? (
+        <View className={props.compact ? "gap-2 px-4 pb-3 pt-1" : "gap-1"}>
+          {/* Full colour, unlike the other headings: this is the list the owner acts on. */}
+          <Text accessibilityRole="header" className="text-sm font-t3-semibold text-foreground">
+            Needs you
+          </Text>
+          <View className={listClassName}>
+            {(props.limit === undefined ? current : current.slice(0, props.limit)).map(
+              renderRequest,
+            )}
+            {props.checks}
+            {props.limit !== undefined && current.length > props.limit && props.onMore ? (
               <Pressable
                 accessibilityRole="button"
                 onPress={props.onMore}
-                className="border-t border-border px-4 py-3 active:opacity-60"
+                className={cn(
+                  "min-h-11 justify-center border-t border-border active:opacity-60",
+                  props.compact && "px-4",
+                )}
               >
                 <Text className="text-sm text-foreground-muted">
-                  {rows.length + props.stuckRows.length - props.limit} more
+                  {current.length - props.limit} more
                 </Text>
               </Pressable>
             ) : null}
           </View>
+        </View>
+      ) : null}
+      {props.children}
+      {!hidden && olderCount > 0 && !props.compact ? (
+        <View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: showEarlier }}
+            onPress={() => setShowEarlier(!showEarlier)}
+            className="min-h-11 flex-row items-center gap-2 active:opacity-60"
+          >
+            <SymbolView
+              name={showEarlier ? "chevron.down" : "chevron.right"}
+              size={11}
+              tintColorClassName="accent-chevron"
+              type="monochrome"
+            />
+            <Text className="flex-1 text-sm font-t3-medium text-foreground-muted">
+              Earlier requests and stops
+            </Text>
+            <Text className="text-sm tabular-nums text-foreground-muted">{olderCount}</Text>
+          </Pressable>
+          {showEarlier ? (
+            <View className={listClassName}>
+              {earlier.map(renderRequest)}
+              {props.stuckRows}
+            </View>
+          ) : null}
         </View>
       ) : null}
       {reviewing !== null && reviewingSignIns.length > 0 ? (
@@ -449,6 +482,7 @@ function NeedsYouRowView(props: {
   readonly row: NeedsYouRow;
   readonly now: number;
   readonly first: boolean;
+  readonly namesComputers: boolean;
   readonly driver: string | null;
   readonly error: string | null;
   readonly busy: boolean;
@@ -461,13 +495,23 @@ function NeedsYouRowView(props: {
   const waited = waitedLabel(row.since, now);
   const opens = needsYouOpensFromRow(row);
   const buttons = needsYouButtons(row);
+  const pictures = needsYouPictures(row);
+  const lead = needsYouLeadTitle(row);
+  const label = useEnvironmentDisplayLabel(row.environmentId);
+  const machine = props.namesComputers ? label : null;
   const canChangeLink = useAtomValue(
     serverEnvironment.threadLinksCommand.permissionAtom(
       row.kind === "link-paused" ? row.environmentId : null,
     ),
   );
   return (
-    <View className={props.first ? "gap-2.5 p-4" : "gap-2.5 border-t border-border-subtle p-4"}>
+    <View
+      className={cn(
+        "gap-2.5",
+        props.compact ? "p-4" : "py-4",
+        !props.first && "border-t border-border-subtle",
+      )}
+    >
       {/* The text opens the chat; the answer buttons stay separate so VoiceOver reaches each one. */}
       <Pressable
         disabled={!opens}
@@ -477,18 +521,22 @@ function NeedsYouRowView(props: {
         className="flex-row items-center gap-2 active:opacity-70"
       >
         <View className="min-w-0 flex-1 gap-1">
-          {/* Titles wrap instead of truncating, so large text never hides them. */}
-          <View className="flex-row items-start gap-2">
-            {driver ? (
-              <View className="pt-0.5">
-                <ProviderIcon provider={driver} size={14} />
-              </View>
-            ) : null}
+          {/* Titles wrap instead of truncating, so large text never hides them. The wait sits
+              on the title's baseline. */}
+          <View className="flex-row items-baseline gap-2">
+            <OverviewStateMark tone="act" lineClassName="text-sm">
+              {driver ? (
+                <ProviderIcon model={row.shell?.modelSelection.model} provider={driver} size={14} />
+              ) : undefined}
+            </OverviewStateMark>
             <View className="min-w-0 flex-1">
               <Text className="text-sm font-t3-bold text-foreground">
                 {row.title}
-                {row.leadTitle ? (
-                  <Text className="font-sans text-foreground-muted">{`  ${row.leadTitle}`}</Text>
+                {lead ? (
+                  <Text className="font-sans text-foreground-muted">{`  ${lead}`}</Text>
+                ) : null}
+                {machine ? (
+                  <Text className="font-sans text-xs text-foreground-muted">{`  ${machine}`}</Text>
                 ) : null}
                 {largeText ? (
                   <Text className="font-sans text-xs text-foreground-muted">{`  ${waited}`}</Text>
@@ -501,7 +549,7 @@ function NeedsYouRowView(props: {
           </View>
           <Text
             numberOfLines={props.compact ? 2 : 6}
-            className="text-sm leading-normal text-foreground-secondary"
+            className="pl-5.5 text-sm leading-normal text-foreground-secondary"
           >
             {needsYouDetailText(row)}
             {row.resetsAt !== null ? ` · ${resetLabel(row.resetsAt, now)}` : ""}
@@ -509,7 +557,7 @@ function NeedsYouRowView(props: {
           {error ? (
             <Text
               accessibilityRole="alert"
-              className="text-xs leading-normal text-danger-foreground"
+              className="pl-5.5 text-xs leading-normal text-danger-foreground"
             >
               {error}
             </Text>
@@ -524,23 +572,128 @@ function NeedsYouRowView(props: {
           />
         ) : null}
       </Pressable>
-      {buttons.length > 0 ? (
-        <View className="flex-row flex-wrap gap-2">
+      {pictures !== null ? (
+        <NeedsYouRowPictures
+          row={row}
+          pictures={pictures}
+          buttons={buttons}
+          busy={busy}
+          onAction={onAction}
+        />
+      ) : buttons.length > 0 ? (
+        <View className="flex-row flex-wrap gap-2 pl-5.5">
           {buttons.map((action, index) => (
             <View key={`${action.type}:${action.label}`} className="min-w-[30%] flex-grow">
-              <RequestActionButton
-                label={action.label}
-                tone={index === 0 ? "primary" : "secondary"}
+              <NeedsYouRowButton
+                row={row}
+                action={action}
+                primary={index === 0}
                 disabled={busy || (row.kind === "link-paused" && !canChangeLink)}
-                accessibilityHint={
-                  action.type === "answer" && action.recommended ? "Recommended" : undefined
-                }
-                onPress={() => void onAction(row, action)}
+                onAction={onAction}
               />
             </View>
           ))}
         </View>
       ) : null}
+    </View>
+  );
+}
+
+function NeedsYouRowButton(props: {
+  readonly row: NeedsYouRow;
+  readonly action: NeedsYouAction;
+  readonly primary: boolean;
+  readonly disabled: boolean;
+  readonly onAction: (row: NeedsYouRow, action: NeedsYouAction) => Promise<void> | void;
+}) {
+  const { row, action } = props;
+  return (
+    <RequestActionButton
+      label={action.label}
+      tone={props.primary ? "primary" : "secondary"}
+      disabled={props.disabled}
+      accessibilityHint={action.type === "answer" && action.recommended ? "Recommended" : undefined}
+      onPress={() => void props.onAction(row, action)}
+    />
+  );
+}
+
+/**
+ * A question row's pictures, small: the question's own above the options, each option's
+ * above its answer button, or the first few on their own with "+N" when the row cannot
+ * answer in place. Any picture opens the chat card's full-screen viewer.
+ */
+function NeedsYouRowPictures(props: {
+  readonly row: NeedsYouRow;
+  readonly pictures: NeedsYouPictures;
+  readonly buttons: ReadonlyArray<NeedsYouAction>;
+  readonly busy: boolean;
+  readonly onAction: (row: NeedsYouRow, action: NeedsYouAction) => Promise<void> | void;
+}) {
+  const { row, pictures, buttons } = props;
+  const viewer = useQuestionImageGallery(row.environmentId, pictures.gallery);
+  return (
+    <View className="gap-2 pl-5.5">
+      {pictures.reference ? (
+        <QuestionImageThumbnail
+          environmentId={row.environmentId}
+          image={pictures.reference}
+          onPress={() => viewer.open(pictures.reference!)}
+        />
+      ) : null}
+      {buttons.length > 0 ? (
+        <View className="flex-row flex-wrap items-end gap-2">
+          {buttons.map((action, index) => {
+            const image = action.type === "answer" ? action.image : undefined;
+            return (
+              <View
+                key={`${action.type}:${action.label}`}
+                className="min-w-[30%] flex-grow gap-1.5"
+              >
+                {image ? (
+                  <QuestionImageThumbnail
+                    environmentId={row.environmentId}
+                    image={image}
+                    wide
+                    onPress={() => viewer.open(image)}
+                  />
+                ) : null}
+                <NeedsYouRowButton
+                  row={row}
+                  action={action}
+                  primary={index === 0}
+                  disabled={props.busy}
+                  onAction={props.onAction}
+                />
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+      {pictures.options.length > 0 ? (
+        <View className="flex-row flex-wrap gap-2">
+          {pictures.options.map((image) => (
+            <QuestionImageThumbnail
+              key={image.attachmentId}
+              environmentId={row.environmentId}
+              image={image}
+              onPress={() => viewer.open(image)}
+            />
+          ))}
+          {pictures.more > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${pictures.more} more pictures`}
+              accessibilityHint="Opens the chat"
+              onPress={() => void props.onAction(row, OPEN_ACTION)}
+              className="h-12 w-[76px] items-center justify-center rounded-lg border-continuous border border-border bg-subtle active:opacity-80"
+            >
+              <Text className="font-t3-medium text-sm text-foreground-muted">{`+${pictures.more}`}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+      {viewer.modal}
     </View>
   );
 }

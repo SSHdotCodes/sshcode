@@ -164,15 +164,32 @@ type WakeEntry =
       readonly minimalBytes: number;
     };
 
+function wakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status" | "result">): string {
+  const result = task.result === null ? "no result text" : "result available";
+  if (task.status === "waiting") return `NEEDS AN ANSWER — ${result}`;
+  const status = task.status === "failed" ? "FAILED" : task.status;
+  return `${status} — ${result}`;
+}
+
+function minimalWakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status">): string {
+  if (task.status === "waiting") return "NEEDS ANSWER";
+  return task.status === "failed" ? "FAILED" : task.status;
+}
+
 /** What a lead reads when delegated tasks finish: per task, a header, the app's facts, the report. */
 export function delegatedCompletionWakeDetail(
   taskIds: ReadonlyArray<string>,
   tasks: ReadonlyArray<OrchestrationV2Subagent>,
   boardNote?: (leadId: ThreadId, taskId: NodeId) => string,
 ): string {
-  if (taskIds.length === 0) return "";
-  const entries: ReadonlyArray<WakeEntry> = taskIds.map((id) => {
-    const task = tasks.find((candidate) => candidate.id === id);
+  const uniqueTaskIds = [...new Set(taskIds)];
+  if (uniqueTaskIds.length === 0) return "";
+  const tasksById = new Map<string, OrchestrationV2Subagent>();
+  for (const task of tasks) {
+    if (!tasksById.has(task.id)) tasksById.set(task.id, task);
+  }
+  const entries: ReadonlyArray<WakeEntry> = uniqueTaskIds.map((id) => {
+    const task = tasksById.get(id);
     const reference = taskReference(id);
     // A chat can have subagents off, and task_status with them, while the user starts one
     // there: its own chat is readable either way.
@@ -182,7 +199,7 @@ export function delegatedCompletionWakeDetail(
     const read =
       childChat == null ? taskRead() : `t3_thread_read({threadId:${JSON.stringify(childChat)}})`;
     if (task === undefined) {
-      const fullText = `Subagent ${reference}: finished. Read ${read}.`;
+      const fullText = `Subagent task ${reference}: finished. Read ${read}.`;
       const fullBytes = Buffer.byteLength(fullText);
       const minimalCandidate = `${reference}: ${read}`;
       const minimalText =
@@ -202,7 +219,7 @@ export function delegatedCompletionWakeDetail(
       };
     }
     const board = boardNote?.(task.threadId, task.id) ?? "";
-    const header = `Subagent ${reference}${startedByUserNote(task)}: ${task.status} (${task.providerInstanceId}/${task.model ?? "default"})${task.seen === undefined ? "" : `\n${seenLineForLead(task.seen)}`}${board === "" ? "" : `\n${board}`}\n`;
+    const header = `Subagent task ${reference}: ${wakeReasonForTask(task)} (${task.providerInstanceId}/${task.model ?? "default"})${startedByUserNote(task)}${task.seen === undefined ? "" : `\n${seenLineForLead(task.seen)}`}${board === "" ? "" : `\n${board}`}\n`;
     const report = task.result ?? `No result text. Read ${read}.`;
     const continuation = (offset: number) =>
       childChat == null && task.result != null ? taskRead(offset) : read;
@@ -215,11 +232,11 @@ export function delegatedCompletionWakeDetail(
     const minBytes = Buffer.byteLength(minText);
     const compactCandidate =
       task.result != null && reportBytes > 0
-        ? `Subagent ${reference}: ${task.status} (${reportBytes} B omitted). Continue with ${continuation(0)}.`
-        : `Subagent ${reference}: ${task.status}. Read ${read}.`;
+        ? `Subagent task ${reference}: ${wakeReasonForTask(task)} (${reportBytes} B omitted). Continue with ${continuation(0)}.`
+        : `Subagent task ${reference}: ${wakeReasonForTask(task)}. Read ${read}.`;
     const compactText = Buffer.byteLength(compactCandidate) < minBytes ? compactCandidate : minText;
     const compactBytes = Buffer.byteLength(compactText);
-    const minimalCandidate = `${reference}: ${continuation(0)}`;
+    const minimalCandidate = `${reference} ${minimalWakeReasonForTask(task)}: ${continuation(0)}`;
     const minimalText =
       Buffer.byteLength(minimalCandidate) < compactBytes ? minimalCandidate : compactText;
     const minimalBytes = Buffer.byteLength(minimalText);

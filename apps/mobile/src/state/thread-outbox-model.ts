@@ -1,3 +1,4 @@
+import { ModelPickerChoice } from "@t3tools/contracts";
 import { PreparedThreadTurn } from "@t3tools/client-runtime/operations";
 import { isTransportConnectionErrorMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -38,6 +39,7 @@ const THREAD_OUTBOX_MAX_RETRY_DELAY_MS = 16_000;
 
 const QueuedThreadCreationSchema = Schema.Struct({
   projectId: ProjectId,
+  modelPick: Schema.optionalKey(ModelPickerChoice),
   // Snapshot of the project's display metadata so a pending task stays
   // presentable in the thread list even when the project shell is not loaded.
   projectTitle: Schema.optional(Schema.String),
@@ -94,6 +96,7 @@ const decodeStoredQueuedThreadMessage = Schema.decodeUnknownSync(QueuedThreadMes
 const encodeStoredQueuedThreadMessage = Schema.encodeUnknownSync(QueuedThreadMessageSchema);
 
 export interface QueuedThreadCreation {
+  readonly modelPick?: ModelPickerChoice;
   readonly projectId: ProjectIdType;
   readonly projectTitle?: string;
   readonly projectCwd?: string;

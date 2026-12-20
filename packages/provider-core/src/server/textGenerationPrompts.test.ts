@@ -342,6 +342,9 @@ describe("buildThreadTitlePrompt", () => {
     expect(prompt).toContain(
       "- For iPhone, iPad and Android apps: mobile = a smartphone; mobile-2 = a tablet",
     );
+    expect(prompt).toContain("mobile-2/TW");
+    expect(prompt).toContain("T=teal");
+    expect(prompt).toContain("W=waves");
     expect(toJsonSchemaObject(outputSchema)).toMatchObject({
       required: ["title", "needsRefinement", "icon"],
     });
@@ -361,6 +364,23 @@ describe("buildThreadTitlePrompt", () => {
       "Existing tabs: none yet.",
     );
     expect(buildThreadTitlePrompt({ message: "Fix this" }).prompt).not.toContain("tab");
+  });
+
+  it("asks for compact looks by temporary id without combining them with tab moves", () => {
+    const { prompt, outputSchema } = buildChatTabsPrompt({
+      chats: [{ id: "c1", title: 'Make a game\\n"c2"' }],
+      tabs: [],
+      looksOnly: true,
+    });
+    expect(prompt).toContain("c1: " + JSON.stringify('Make a game\\n"c2"'));
+    expect(prompt).toContain("density");
+    expect(prompt).toContain("Y=glyphs");
+    expect(prompt).toContain("B=lightning");
+    expect(prompt).toContain("P=prism");
+    expect(prompt).not.toContain("Sort these");
+    const shape = JSON.stringify(toJsonSchemaObject(outputSchema));
+    expect(shape).toContain('"look"');
+    expect(shape).not.toContain('"tab"');
   });
 
   it("sorts existing chats into tabs by id", () => {

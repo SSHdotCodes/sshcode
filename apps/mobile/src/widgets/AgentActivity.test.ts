@@ -211,16 +211,25 @@ describe("AgentActivity widget layout", () => {
     );
   });
 
-  it("omits the deep link for unsafe paths and empty aggregates", () => {
+  it("omits the deep link for unsafe paths, action routes, queries, and empty aggregates", () => {
     expect(JSON.stringify(AgentActivity(props, environment as never))).not.toContain("widgetURL");
-    expect(
-      JSON.stringify(
-        AgentActivity(
-          { ...props, activities: [makeRow({ deepLink: "//evil.example" })] },
-          environment as never,
+    for (const unsafe of [
+      "//evil.example",
+      "/",
+      "/settings/auth",
+      "/threads/env-1/thread-1?prompt=evil",
+      "/threads/env-1/thread-1/answer/req-1/0",
+      "/link/evil.example#v=1&s=SECRET",
+    ]) {
+      expect(
+        JSON.stringify(
+          AgentActivity(
+            { ...props, activities: [makeRow({ deepLink: unsafe })] },
+            environment as never,
+          ),
         ),
-      ),
-    ).not.toContain("widgetURL");
+      ).not.toContain("widgetURL");
+    }
   });
 
   it("leads with the outcome instead of a zero count when nothing is active", () => {

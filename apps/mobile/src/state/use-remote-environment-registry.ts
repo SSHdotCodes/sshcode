@@ -88,6 +88,23 @@ export function useRemoteEnvironmentRuntime(
   );
 }
 
+/**
+ * One value from an environment's runtime state. The component re-renders only when that value
+ * changes, not on every config push or reconnect step, so list rows read what they show through
+ * this. `select` returns a primitive or a value that stays the same object while unchanged.
+ */
+export function useRemoteEnvironmentRuntimeValue<A>(
+  environmentId: EnvironmentId | null,
+  select: (state: EnvironmentRuntimeState | null) => A,
+): A {
+  return useAtomValue(
+    environmentId === null
+      ? EMPTY_RUNTIME_STATE_ATOM
+      : remoteEnvironmentProjections.runtimeStateAtom(environmentId),
+    select,
+  );
+}
+
 export function useRemoteConnectionStatus() {
   const state = useWorkspaceConnectionState();
   const connectedEnvironments: ReadonlyArray<ConnectedEnvironmentSummary> =

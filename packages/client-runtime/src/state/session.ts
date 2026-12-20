@@ -21,6 +21,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import type { PreparedConnection } from "../connection/model.ts";
+import { connectionOwnerAccess } from "../connection/presentation.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   RemoteEnvironmentAuthFetchError,
@@ -188,6 +189,16 @@ function makeEnvironmentSessionAtoms<R, E>(
     ).pipe(Atom.withLabel(`environment-prepared-connection:${environmentId}`)),
   );
 
+  // What owner-only actions the live connection offers, from its own config and login.
+  const ownerAccessAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) =>
+      connectionOwnerAccess(
+        get(initialConfigValueAtom(environmentId)),
+        Option.getOrNull(get(preparedConnectionValueAtom(environmentId))),
+      ),
+    ).pipe(Atom.withLabel(`environment-owner-access:${environmentId}`)),
+  );
+
   const transportSessionAtom = Atom.family((environmentId: EnvironmentId) =>
     runtime.atom(
       followStreamInEnvironment(
@@ -268,6 +279,7 @@ function makeEnvironmentSessionAtoms<R, E>(
   return {
     initialConfigAtom,
     initialConfigValueAtom,
+    ownerAccessAtom,
     preparedConnectionAtom,
     preparedConnectionValueAtom,
     sessionStateAtom,

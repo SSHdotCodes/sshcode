@@ -34,6 +34,7 @@ vi.mock("../../components/AppText", () => ({
     createElement("span", { "data-lines": props.numberOfLines }, props.children),
 }));
 vi.mock("../../components/AppSymbol", () => ({ SymbolView: () => null }));
+vi.mock("../../components/ProviderIcon", () => ({ ProviderIcon: () => null }));
 
 import { ModelRow } from "./ThreadSettingsRows";
 import type { ModelOption } from "../../lib/modelOptions";
@@ -122,4 +123,44 @@ it("shows remembered credit exhaustion while keeping the phone model selectable"
   expect(row.disabled).toBe(false);
   act(() => row.click());
   expect(row.getAttribute("aria-checked")).toBe("true");
+});
+
+it("tags a preview release beside Legacy, outside its name, and reads the tag to VoiceOver", () => {
+  const preview: ModelOption = {
+    ...option,
+    key: "vibe:mistral-5-0-flash",
+    label: "Mistral 5 Flash",
+    subtitle: "Mistral Vibe",
+    isDefault: false,
+    isPreview: true,
+  };
+  const render = (value: ModelOption) =>
+    act(() =>
+      root.render(
+        <ModelRow
+          option={value}
+          selected={false}
+          onPress={() => {}}
+          isFavorite={false}
+          favoritesLoaded
+          onToggleFavorite={() => {}}
+          isFirst
+          isLast
+        />,
+      ),
+    );
+  const spans = () => [...container.querySelectorAll("span")];
+  const row = () => container.querySelector('[role="radio"]')!;
+
+  render(preview);
+  const title = spans().find((span) => span.textContent === "Mistral 5 Flash")!;
+  const tag = spans().find((span) => span.textContent === "Preview")!;
+  const legacy = spans().find((span) => span.textContent === "Legacy")!;
+  expect(title.parentElement).toBe(tag.parentElement?.parentElement?.parentElement);
+  expect(tag.parentElement?.parentElement).toBe(legacy.parentElement?.parentElement);
+  expect(row().getAttribute("aria-label")).toBe("Mistral 5 Flash, Preview, Mistral Vibe");
+
+  render({ ...preview, label: "Mistral Large 4", isPreview: false, isLegacy: false });
+  expect(spans().some((span) => span.textContent === "Preview")).toBe(false);
+  expect(row().getAttribute("aria-label")).toBe("Mistral Large 4, Mistral Vibe");
 });

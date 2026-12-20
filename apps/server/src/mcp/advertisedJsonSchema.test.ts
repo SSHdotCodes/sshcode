@@ -2,12 +2,16 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
-import { ScheduleTaskTool } from "./toolkits/orchestrator/tools.ts";
+import { OrchestratorToolkit, ScheduleTaskTool } from "./toolkits/orchestrator/tools.ts";
 import { expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
-import { advertisedJsonSchema, advertisedOutputSchema } from "./advertisedJsonSchema.ts";
+import {
+  advertisedJsonSchema,
+  advertisedOutputSchema,
+  advertisedToolOutputSchema,
+} from "./advertisedJsonSchema.ts";
 
 it("leaves literal data under const, enum, default and examples as written", () => {
   const literal = {
@@ -111,7 +115,7 @@ it("drops JSON noise, merges tagged unions, and keeps explicit nulls, including 
     properties: {
       threadId: { type: ["string", "null"] },
       beforeRunId: { type: ["string", "null"] },
-      limit: { type: ["integer", "null"] },
+      limit: { type: "integer" },
       every: { type: "object", properties: { ms: { type: "integer" } }, required: ["ms"] },
       target: {
         type: ["object", "null"],
@@ -321,4 +325,94 @@ it("advertises an object root for a union of object results", () => {
   expect(validate({ count: 0 }).valid).toBe(true);
   expect(validate({ error: "unknown" }).valid).toBe(true);
   expect(validate({}).valid).toBe(false);
+});
+
+const decodeThreadList = Schema.decodeUnknownResult(
+  OrchestratorToolkit.tools.t3_thread_list.parametersSchema,
+);
+
+it("does not advertise null for optional parameters that reject null at decode time", () => {
+  const threadList = OrchestratorToolkit.tools.t3_thread_list;
+  const schema = advertisedJsonSchema(threadList) as JsonSchemaType;
+  const validate = new AjvJsonSchemaValidator().getValidator(schema);
+  const withNullProjectId = {
+    titleContains: "Train Inkling 2 Mini",
+    includeDetails: true,
+    limit: 3,
+    projectId: null,
+  };
+  expect(decodeThreadList(withNullProjectId)._tag).toBe("Failure");
+  expect(validate(withNullProjectId).valid).toBe(false);
+  expect(
+    validate({
+      titleContains: "Train Inkling 2 Mini",
+      includeDetails: true,
+      limit: 3,
+    }).valid,
+  ).toBe(true);
+
+  const createThreads = OrchestratorToolkit.tools.create_threads;
+  const createValidate = new AjvJsonSchemaValidator().getValidator(
+    advertisedJsonSchema(createThreads) as JsonSchemaType,
+  );
+  expect(createValidate({ threads: [{ runtimeMode: null }] }).valid).toBe(false);
+  expect(createValidate({ threads: [{ runtimeMode: "full-access" }] }).valid).toBe(true);
+
+  interface Node {
+    readonly name: string;
+    readonly note?: string | undefined;
+    readonly child?: Node | undefined;
+  }
+  const NodeSchema: Schema.Schema<Node> = Schema.Struct({
+    name: Schema.String,
+    note: Schema.optional(Schema.String),
+    child: Schema.optional(Schema.suspend(() => NodeSchema)),
+  });
+  const recursiveTool = Tool.make("recursive", {
+    parameters: Schema.Struct({
+      root: NodeSchema,
+      tags: Schema.optional(Schema.Record(Schema.String, Schema.optional(Schema.String))),
+      entries: Schema.optional(
+        Schema.Record(Schema.String, Schema.Struct({ label: Schema.optional(Schema.String) })),
+      ),
+    }),
+  });
+  const recursiveValidate = new AjvJsonSchemaValidator().getValidator(
+    advertisedJsonSchema(recursiveTool) as JsonSchemaType,
+  );
+  expect(recursiveValidate({ root: { name: "a", note: "ok" } }).valid).toBe(true);
+  expect(recursiveValidate({ root: { name: "a", note: null } }).valid).toBe(false);
+  expect(recursiveValidate({ root: { name: "a", child: null } }).valid).toBe(false);
+  expect(recursiveValidate({ root: { name: "a" }, tags: null }).valid).toBe(false);
+  expect(recursiveValidate({ root: { name: "a" }, entries: { k: { label: null } } }).valid).toBe(
+    false,
+  );
+  expect(recursiveValidate({ root: { name: "a" }, entries: { k: { label: "ok" } } }).valid).toBe(
+    true,
+  );
+});
+
+it("strips optional nulls and prose annotations from tool output schemas while keeping nullable fields and property names", () => {
+  const tool = Tool.make("output-compact", {
+    parameters: Tool.EmptyParams,
+    success: Schema.Struct({
+      title: Schema.String.annotate({ description: "Human title." }),
+      description: Schema.optional(Schema.String.annotate({ description: "Optional note." })),
+      clearedAt: Schema.NullOr(Schema.String.annotate({ description: "Nullable timestamp." })),
+    }),
+  });
+  const schema = advertisedToolOutputSchema(tool);
+  expect(schema).toEqual({
+    type: "object",
+    properties: {
+      title: { type: "string" },
+      description: { type: "string" },
+      clearedAt: { type: ["string", "null"] },
+    },
+    required: ["title", "clearedAt"],
+  });
+  const validate = new AjvJsonSchemaValidator().getValidator(schema as JsonSchemaType);
+  expect(validate({ title: "ok", clearedAt: null }).valid).toBe(true);
+  expect(validate({ title: "ok", description: "fine", clearedAt: "2026-12-19" }).valid).toBe(true);
+  expect(validate({ title: "ok", description: null, clearedAt: null }).valid).toBe(false);
 });

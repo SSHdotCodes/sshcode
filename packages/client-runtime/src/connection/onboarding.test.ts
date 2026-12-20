@@ -6,7 +6,11 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { encodeEnrollmentCode, type EnrollmentSecret } from "@t3tools/shared/e2e/enrollment";
 import { generateKeyPair } from "@t3tools/shared/e2e/primitives";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
@@ -21,6 +25,8 @@ import { fetchRemoteSessionState } from "../authorization/remote.ts";
 import * as E2eClient from "../e2e/client.ts";
 import {
   FAKE_ENROLLED_AT,
+  FAKE_MAC_DEVICE_ID,
+  fakeMac,
   fakeMacPrimitives,
   memoryTrust,
   realClock,
@@ -168,10 +174,11 @@ function layerPairingOnboarding(
   options?: Parameters<typeof layerPairingHttp>[1],
   /** An E2E client given to the onboarding layer alone, as an app's runtime builds it. */
   layerE2e?: Layer.Layer<E2eClient.E2eClient>,
+  calls: Array<{ readonly url: string; readonly init: RequestInit }> = [],
 ) {
   const dependencies = Layer.mergeAll(
     layerClientPresentation,
-    layerPairingHttp([], options),
+    layerPairingHttp(calls, options),
     Layer.mock(Persistence.ConnectionTargetStore)({
       list: Effect.succeed([]),
       listDisabled: Effect.succeed([]),
@@ -856,6 +863,257 @@ describe("connection onboarding", () => {
         const registration = yield* pair({ pairingUrl: linkFor(serverKey()) }, undefined);
         expect(registration.target.environmentId).toBe(PAIRED_ENVIRONMENT_ID);
       }),
+    );
+  });
+
+  describe("registerE2e (T3E2E1 QR and typed-code enrollment)", () => {
+    const CLOUD_ENV_ID = EnvironmentId.make("cloud-e2e-machine");
+    const CLOUD_URL = "https://cloud.e2e-test.invalid";
+
+    function encodeQrPayload(
+      environmentId: string,
+      serverPublicKey: Uint8Array,
+      tokenBytes: Uint8Array,
+    ): string {
+      const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+      const idBytes = new TextEncoder().encode(environmentId);
+      const raw = Uint8Array.of(
+        1,
+        idBytes.length,
+        ...idBytes,
+        ...serverPublicKey,
+        ...tokenBytes,
+        0,
+      );
+      const bits = Array.from(raw, (byte) => byte.toString(2).padStart(8, "0")).join("");
+      return (
+        "T3E2E1:" +
+        (bits.match(/.{1,5}/g) ?? [])
+          .map((chunk) => alphabet[Number.parseInt(chunk.padEnd(5, "0"), 2)])
+          .join("")
+      );
+    }
+
+    const futureIso = Effect.map(DateTime.now, (now) =>
+      DateTime.formatIso(DateTime.addDuration(now, Duration.minutes(10))),
+    );
+    const pastIso = Effect.map(Clock.currentTimeMillis, (now) =>
+      DateTime.formatIso(DateTime.makeUnsafe(now - 5_000)),
+    );
+
+    const e2eOnboardingLayer = (
+      mac: ReturnType<typeof fakeMac>,
+      trust: ReturnType<typeof memoryTrust>["trust"],
+      httpCalls: Array<{ readonly url: string; readonly init: RequestInit }>,
+    ) =>
+      layerPairingOnboarding(
+        undefined,
+        E2eClient.layer(
+          {
+            trust,
+            primitives: fakeMacPrimitives,
+            enrolledAt: () => FAKE_ENROLLED_AT,
+            openSocket: mac.openSocket,
+            client: { surface: "desktop", appVersion: "1.0.0", codeOrigin: "t3code://app" },
+            clock: realClock,
+          },
+          () => Promise.reject(new Error("no plaintext fetch during E2E enrollment")),
+        ),
+        httpCalls,
+      );
+
+    it.effect(
+      "enrolls over E2E with a T3E2E1 QR payload, commits the pin, and registers without plaintext HTTP",
+      () =>
+        Effect.gen(function* () {
+          const tokenBytes = new Uint8Array(16).fill(9);
+          const secret: EnrollmentSecret = { kind: "token", bytes: tokenBytes };
+          const mac = fakeMac({ environmentId: CLOUD_ENV_ID, enrollmentSecret: secret });
+          const { trust } = memoryTrust();
+          const httpCalls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+          const expiresAt = yield* futureIso;
+          const qrPayload = encodeQrPayload(CLOUD_ENV_ID, mac.publicKey, tokenBytes);
+
+          const result = yield* Effect.gen(function* () {
+            const onboarding = yield* Onboarding.ConnectionOnboarding;
+            const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+            const id = yield* onboarding.registerE2e({
+              url: CLOUD_URL,
+              environmentId: CLOUD_ENV_ID,
+              expiresAt,
+              qrPayload,
+              expectedEnvironmentId: CLOUD_ENV_ID,
+            });
+            const entry = (yield* SubscriptionRef.get(registry.entries)).get(CLOUD_ENV_ID);
+            return { id, entry };
+          }).pipe(Effect.provide(e2eOnboardingLayer(mac, trust, httpCalls)));
+
+          expect(result.id).toBe(CLOUD_ENV_ID);
+          expect(result.entry?.enabled).toBe(true);
+          expect(httpCalls).toEqual([]);
+          const pin = yield* Effect.promise(() => trust.readPin(CLOUD_ENV_ID));
+          expect(pin).toEqual({
+            v: 1,
+            publicKey: mac.publicKey,
+            enrolledAt: FAKE_ENROLLED_AT,
+            deviceId: FAKE_MAC_DEVICE_ID,
+          });
+          expect(mac.connections).toHaveLength(1);
+          expect(mac.connections[0]!.message3()).toMatchObject({
+            enroll: { kind: "desktop", label: "SSHCode Test" },
+          });
+          mac.close();
+        }),
+    );
+
+    it.effect("enrolls with a typed enrollment code when qrPayload is absent", () =>
+      Effect.gen(function* () {
+        const codeBytes = new Uint8Array(10).fill(5);
+        const secret: EnrollmentSecret = { kind: "code", bytes: codeBytes };
+        const typedCode = encodeEnrollmentCode(codeBytes);
+        const mac = fakeMac({ environmentId: CLOUD_ENV_ID, enrollmentSecret: secret });
+        const { trust } = memoryTrust();
+        const httpCalls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const expiresAt = yield* futureIso;
+
+        const id = yield* Effect.gen(function* () {
+          const onboarding = yield* Onboarding.ConnectionOnboarding;
+          return yield* onboarding.registerE2e({
+            url: CLOUD_URL,
+            environmentId: CLOUD_ENV_ID,
+            expiresAt,
+            typedCode,
+            expectedEnvironmentId: CLOUD_ENV_ID,
+          });
+        }).pipe(Effect.provide(e2eOnboardingLayer(mac, trust, httpCalls)));
+
+        expect(id).toBe(CLOUD_ENV_ID);
+        expect(httpCalls).toEqual([]);
+        const pin = yield* Effect.promise(() => trust.readPin(CLOUD_ENV_ID));
+        expect(pin?.publicKey).toEqual(mac.publicKey);
+        mac.close();
+      }),
+    );
+
+    it.effect(
+      "reuses an existing matching pin via mode-1 reconnect on warm re-pair, and re-enrolls when revoked or redeployed",
+      () =>
+        Effect.gen(function* () {
+          const tokenBytes = new Uint8Array(16).fill(11);
+          const secret: EnrollmentSecret = { kind: "token", bytes: tokenBytes };
+          // 1. Warm re-pair: fakeMac has NO enrollmentSecret configured, so a mode-2 attempt would
+          //    fail, proving registerE2e verifies the existing pin over mode 1 instead.
+          const warmMac = fakeMac({ environmentId: CLOUD_ENV_ID });
+          const { trust } = memoryTrust();
+          yield* Effect.promise(() => warmMac.seedPin(trust));
+          const expiresAt = yield* futureIso;
+          const warmQr = encodeQrPayload(CLOUD_ENV_ID, warmMac.publicKey, tokenBytes);
+
+          const warmId = yield* Effect.gen(function* () {
+            const onboarding = yield* Onboarding.ConnectionOnboarding;
+            return yield* onboarding.registerE2e({
+              url: CLOUD_URL,
+              environmentId: CLOUD_ENV_ID,
+              expiresAt,
+              qrPayload: warmQr,
+              expectedEnvironmentId: CLOUD_ENV_ID,
+            });
+          }).pipe(Effect.provide(e2eOnboardingLayer(warmMac, trust, [])));
+          expect(warmId).toBe(CLOUD_ENV_ID);
+          expect(warmMac.connections).toHaveLength(1);
+          expect(warmMac.connections[0]!.message3()).not.toHaveProperty("enroll");
+          warmMac.close();
+
+          // 2. Revoked pin: server refuses mode-1 reconnect with device-removed -> re-enrolls on mode 2.
+          const revokedMac = fakeMac({
+            environmentId: CLOUD_ENV_ID,
+            refuseReconnect: "device-removed",
+            enrollmentSecret: secret,
+          });
+          yield* Effect.promise(() => revokedMac.seedPin(trust));
+          const revokedQr = encodeQrPayload(CLOUD_ENV_ID, revokedMac.publicKey, tokenBytes);
+          yield* Effect.gen(function* () {
+            const onboarding = yield* Onboarding.ConnectionOnboarding;
+            return yield* onboarding.registerE2e({
+              url: CLOUD_URL,
+              environmentId: CLOUD_ENV_ID,
+              expiresAt,
+              qrPayload: revokedQr,
+            });
+          }).pipe(Effect.provide(e2eOnboardingLayer(revokedMac, trust, [])));
+          expect(revokedMac.connections).toHaveLength(2);
+          expect(revokedMac.connections[1]!.message3()).toHaveProperty("enroll");
+          revokedMac.close();
+
+          // 3. Redeployed cloud machine (new static key): skips mode 1 and enrolls directly with new key.
+          const redeployedMac = fakeMac({ environmentId: CLOUD_ENV_ID, enrollmentSecret: secret });
+          const redeployedQr = encodeQrPayload(CLOUD_ENV_ID, redeployedMac.publicKey, tokenBytes);
+          yield* Effect.gen(function* () {
+            const onboarding = yield* Onboarding.ConnectionOnboarding;
+            return yield* onboarding.registerE2e({
+              url: CLOUD_URL,
+              environmentId: CLOUD_ENV_ID,
+              expiresAt,
+              qrPayload: redeployedQr,
+            });
+          }).pipe(Effect.provide(e2eOnboardingLayer(redeployedMac, trust, [])));
+          expect(redeployedMac.connections).toHaveLength(1);
+          expect(redeployedMac.connections[0]!.message3()).toHaveProperty("enroll");
+          const updatedPin = yield* Effect.promise(() => trust.readPin(CLOUD_ENV_ID));
+          expect(updatedPin?.publicKey).toEqual(redeployedMac.publicKey);
+          redeployedMac.close();
+        }),
+    );
+
+    it.effect(
+      "refuses expired grants and mismatched expectedEnvironmentId before opening a socket",
+      () =>
+        Effect.gen(function* () {
+          const tokenBytes = new Uint8Array(16).fill(13);
+          const secret: EnrollmentSecret = { kind: "token", bytes: tokenBytes };
+          const mac = fakeMac({ environmentId: CLOUD_ENV_ID, enrollmentSecret: secret });
+          const { trust } = memoryTrust();
+          const qrPayload = encodeQrPayload(CLOUD_ENV_ID, mac.publicKey, tokenBytes);
+          const expiredAt = yield* pastIso;
+          const validUntil = yield* futureIso;
+
+          const expiredError = yield* Effect.gen(function* () {
+            const onboarding = yield* Onboarding.ConnectionOnboarding;
+            return yield* Effect.flip(
+              onboarding.registerE2e({
+                url: CLOUD_URL,
+                environmentId: CLOUD_ENV_ID,
+                expiresAt: expiredAt,
+                qrPayload,
+              }),
+            );
+          }).pipe(Effect.provide(e2eOnboardingLayer(mac, trust, [])));
+          expect(expiredError).toMatchObject({
+            _tag: "ConnectionBlockedError",
+            reason: "configuration",
+            detail: expect.stringContaining("expired"),
+          });
+
+          const mismatchError = yield* Effect.gen(function* () {
+            const onboarding = yield* Onboarding.ConnectionOnboarding;
+            return yield* Effect.flip(
+              onboarding.registerE2e({
+                url: CLOUD_URL,
+                environmentId: CLOUD_ENV_ID,
+                expiresAt: validUntil,
+                qrPayload,
+                expectedEnvironmentId: EnvironmentId.make("different-cloud-machine"),
+              }),
+            );
+          }).pipe(Effect.provide(e2eOnboardingLayer(mac, trust, [])));
+          expect(mismatchError).toMatchObject({
+            _tag: "ConnectionBlockedError",
+            reason: "configuration",
+          });
+          expect(mac.connections).toHaveLength(0);
+          expect(yield* Effect.promise(() => trust.readPin(CLOUD_ENV_ID))).toBeUndefined();
+          mac.close();
+        }),
     );
   });
 });

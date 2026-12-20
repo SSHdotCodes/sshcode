@@ -1,0 +1,296 @@
+// @effect-diagnostics nodeBuiltinImport:off -- OS credential store and an inherited local process pipe. No HTTP endpoint.
+import { AsyncEntry } from "@napi-rs/keyring";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeTimers from "node:timers";
+import { jobUsageFilename } from "../secrets/ProjectKeyUsage.ts";
+import { destinationMatches } from "../secrets/ToolDestination.ts";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as Schema from "effect/Schema";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import { StoredKey, active, validateConnection } from "../secrets/ApiKeyLedger.ts";
+import { vaultServiceName } from "../secrets/ApiKeyVault.ts";
+import { launchBoundCommand } from "../secrets/BoundCommand.ts";
+
+const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(StoredKey)));
+const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+export type ToolRequest = {
+  readonly kind: string;
+  readonly tool: string;
+  readonly command: ReadonlyArray<string>;
+};
+
+export function selectToolBindings(
+  rows: readonly StoredKey[],
+  input: Pick<ToolRequest, "kind" | "tool">,
+  command: readonly string[],
+  device: "Mac" | "Remote",
+  now: number,
+) {
+  const matches = rows.flatMap((item) =>
+    active(item) && item.scope === "all" && (item.expiresAt === null || item.expiresAt > now)
+      ? (item.connections ?? []).flatMap((binding) =>
+          binding.device === device &&
+          binding.kind === input.kind &&
+          binding.tool === input.tool &&
+          validateConnection(binding, item)
+            ? [{ id: item.id, name: item.name, binding }]
+            : [],
+        )
+      : [],
+  );
+  const seenVars = new Set<string>();
+  let stdinCount = 0;
+  for (const { binding } of matches) {
+    if (seenVars.has(binding.variable)) throw new Error();
+    seenVars.add(binding.variable);
+    if (binding.delivery === "stdin") stdinCount += 1;
+  }
+  if (
+    !matches.length ||
+    stdinCount > 1 ||
+    !matches.every(({ binding, name }) => destinationMatches(binding, command, [], name))
+  )
+    throw new Error();
+  return matches;
+}
+
+const activeStreamGroups = new Set<number>();
+const killActiveStreamGroups = () => {
+  for (const pgid of activeStreamGroups) {
+    try {
+      process.kill(-pgid, "SIGKILL");
+    } catch {
+      // Group already exited.
+    }
+  }
+  activeStreamGroups.clear();
+};
+
+function trackStreamGroup(pgid: number) {
+  if (activeStreamGroups.size === 0) process.on("exit", killActiveStreamGroups);
+  activeStreamGroups.add(pgid);
+  return () => {
+    activeStreamGroups.delete(pgid);
+    if (activeStreamGroups.size === 0) process.off("exit", killActiveStreamGroups);
+  };
+}
+
+/** Runs in the owner's Unix account. Re-open the current index on every
+ * launch, even with the server asleep. There is no CLI that prints a key. */
+export async function runConnectedTool(input: ToolRequest, platform: string) {
+  if (!input.command.length || (platform !== "darwin" && platform !== "linux")) throw new Error();
+  // MCP and model launches require a session grant, never this offline path.
+  if (
+    !["command", "job", "service"].includes(input.kind) ||
+    !NodePath.isAbsolute(input.command[0]!)
+  )
+    throw new Error();
+  const command = [await NodeFSP.realpath(input.command[0]!), ...input.command.slice(1)];
+  const mac = platform === "darwin";
+  const root = NodePath.join(
+    NodeOS.userInfo().homedir,
+    mac ? ".t3" : ".local/share/rtx-pro-apps/sshcode/data",
+    "userdata",
+  );
+  const service = vaultServiceName(root);
+  const read = async () => {
+    const file = await NodeFSP.open(
+      NodePath.join(root, "sshcode-api-keys.json"),
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+    );
+    try {
+      const st = await file.stat();
+      if (
+        !st.isFile() ||
+        st.uid !== process.getuid?.() ||
+        st.mode & 0o077 ||
+        st.nlink !== 1 ||
+        st.size > 4 * 1024 * 1024
+      )
+        throw new Error();
+      return decode(await file.readFile("utf8"));
+    } finally {
+      await file.close();
+    }
+  };
+  const collect = async () =>
+    selectToolBindings(
+      await read(),
+      input,
+      command,
+      mac ? "Mac" : "Remote",
+      Effect.runSync(Clock.currentTimeMillis),
+    );
+  const selected = await collect();
+  const values = await Promise.all(
+    selected.map(async ({ id, name, binding }) => {
+      const key = await new AsyncEntry(service, id).getPassword();
+      if (!key) throw new Error();
+      const report =
+        binding.kind === "job" && selected.length === 1 ? jobUsageFilename(id, binding) : undefined;
+      return { ...binding, name, value: key, ...(report ? { usageFile: report } : {}) };
+    }),
+  );
+  if (encode(selected) !== encode(await collect())) throw new Error();
+  return launchTool(command, Redacted.make(encode(values)));
+}
+
+/** Exit status and filtered output are the only result channels. */
+export async function launchTool(
+  command: readonly string[],
+  bindings: Redacted.Redacted<string>,
+  stream?: import("node:stream").Duplex,
+  killGraceMs = 5_000,
+  shutdownSignal?: AbortSignal,
+) {
+  return new Promise<number>((resolve, reject) => {
+    const child = NodeChildProcess.spawn(
+      "/usr/bin/python3",
+      ["-I", "-c", launchBoundCommand, ...command],
+      {
+        shell: false,
+        // Give attached MCP launches their own process group so revocation and
+        // server shutdown terminate the launcher, tool child, and descendants
+        // together; standalone jobs stay in the caller's process group.
+        detached: Boolean(stream),
+        stdio: stream
+          ? ["pipe", "pipe", "ignore", "pipe"]
+          : ["inherit", "inherit", "inherit", "pipe"],
+        env: { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" },
+      },
+    );
+    const untrack = stream && child.pid !== undefined ? trackStreamGroup(child.pid) : undefined;
+    const privatePipe = child.stdio[3];
+    let forceKill: ReturnType<typeof NodeTimers.setTimeout> | undefined;
+    const signalTree = (sig: NodeJS.Signals) => {
+      if (stream && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Process group may already be gone; fall back to direct child signal.
+        }
+      }
+      child.kill(sig);
+    };
+    const interrupt = () => signalTree("SIGINT");
+    const terminate = () => {
+      if (stream && child.stdin) {
+        stream.unpipe(child.stdin);
+        child.stdin.end();
+      }
+      signalTree("SIGTERM");
+      if (stream && forceKill === undefined) {
+        // @effect-diagnostics-next-line globalTimers:off -- Unrefed fallback for wedged MCP process groups after stream revocation.
+        forceKill = NodeTimers.setTimeout(() => signalTree("SIGKILL"), killGraceMs);
+        forceKill.unref();
+      }
+    };
+    const forceShutdown = () => {
+      if (stream && child.stdin) {
+        stream.unpipe(child.stdin);
+        child.stdin.end();
+      }
+      signalTree("SIGKILL");
+    };
+    if (shutdownSignal) {
+      if (shutdownSignal.aborted) forceShutdown();
+      else shutdownSignal.addEventListener("abort", forceShutdown, { once: true });
+    }
+    if (stream) {
+      stream.once("close", terminate);
+      if (!child.stdin || !child.stdout || stream.destroyed) {
+        terminate();
+        reject(new Error());
+        return;
+      }
+      child.stdin.on("error", () => stream.destroy());
+      child.stdout.on("error", () => stream.destroy());
+      stream.pipe(child.stdin);
+      child.stdout.pipe(stream);
+    } else {
+      process.on("SIGINT", interrupt);
+      process.on("SIGTERM", terminate);
+    }
+    const cleanup = () => {
+      if (forceKill !== undefined) {
+        NodeTimers.clearTimeout(forceKill);
+        forceKill = undefined;
+      }
+      if (stream?.destroyed || shutdownSignal?.aborted) signalTree("SIGKILL");
+      untrack?.();
+      shutdownSignal?.removeEventListener("abort", forceShutdown);
+      stream?.off("close", terminate);
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", terminate);
+    };
+    child.once("error", () => {
+      cleanup();
+      reject(new Error());
+    });
+    child.once("close", (code, signal) => {
+      cleanup();
+      resolve(code ?? (signal === "SIGINT" ? 130 : 143));
+    });
+    if (!privatePipe || !("end" in privatePipe)) {
+      signalTree("SIGKILL");
+      reject(new Error());
+      return;
+    }
+    privatePipe.once("error", () => {
+      signalTree("SIGKILL");
+      reject(new Error());
+    });
+    privatePipe.end(Redacted.value(bindings));
+  });
+}
+
+// The provider only sees an opaque, single-use handle. It cannot choose a
+// different process or URL. The server owns both ends of credential delivery.
+export async function attachMcp() {
+  const parts = process.env.SSHCODE_MCP_LAUNCH?.match(/^[0-9a-f]{64}:([0-9]{1,5}):([a-f0-9]{64})$/);
+  delete process.env.SSHCODE_MCP_LAUNCH;
+  if (!parts) throw new Error();
+  const port = Number(parts[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error();
+  return new Promise<void>((resolve, reject) => {
+    const req = NodeHttp.request({
+      hostname: "127.0.0.1",
+      port,
+      path: "/connect",
+      method: "GET",
+      agent: false,
+      headers: {
+        Connection: "Upgrade",
+        Upgrade: "sshcode-mcp",
+        Authorization: "Bearer " + parts[2],
+      },
+    });
+    req.setTimeout(15_000, () => req.destroy(new Error()));
+    req.once("error", () => reject(new Error()));
+    req.once("response", (r) => {
+      r.resume();
+      reject(new Error());
+    });
+    req.once("upgrade", (_response, socket, head) => {
+      socket.setTimeout(0);
+      socket.on("error", () => reject(new Error()));
+      socket.once("close", () => {
+        process.stdin.unpipe(socket);
+        process.stdin.pause();
+        resolve();
+      });
+      if (head.length) socket.unshift(head);
+      socket.pipe(process.stdout, { end: false });
+      process.stdin.pipe(socket);
+    });
+    req.end();
+  });
+}

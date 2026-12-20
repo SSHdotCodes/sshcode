@@ -250,6 +250,20 @@ function makeHarness(options: {
     Layer.succeed(McpInvocationContext.McpInvocationContext, callerScope),
   );
 
+  const runList = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const toolkit = yield* PendingRequestToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ThreadHandlers.layerPendingRequests).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const result = yield* toolkit
+        .handle("t3_pending_request_list", { threadId })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      return result.at(-1)?.result;
+    });
   const runRead = (args: { readonly threadId?: ThreadId; readonly requestId: RuntimeRequestId }) =>
     Effect.gen(function* () {
       const toolkit = yield* PendingRequestToolkit.pipe(
@@ -284,7 +298,7 @@ function makeHarness(options: {
       return result.at(-1)?.result;
     });
 
-  return { runRead, runRespond, dispatched };
+  return { runList, runRead, runRespond, dispatched };
 }
 
 describe("pending request tools fallback to owned subagents", () => {

@@ -1,3 +1,4 @@
+import { reportedContextWindow } from "@t3tools/shared/model";
 import type { OpenCodeClient } from "@opencode/client/effect";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -85,6 +86,7 @@ export const loadOpenCode2Catalog = (
           ...(defaultVariant ? { defaultVariant } : {}),
           variants: model.variants.map((variant) => ({ id: variant.id })),
           // The server's own catalogue: every listed model says what it reads.
+          ...(reportedContextWindow(model) ? { contextWindow: reportedContextWindow(model) } : {}),
           imageInput: model.capabilities.input.includes("image"),
         };
       });

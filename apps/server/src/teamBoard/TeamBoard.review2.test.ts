@@ -268,8 +268,9 @@ const runtimeFixture = (options: {
           modelSelection,
           runtimeMode: modes.runtimeMode,
           interactionMode: modes.interactionMode,
-          branch: child ? `fixture-${threadId}` : null,
-          worktreePath: child ? `/lab/${threadId}` : null,
+          // These siblings coordinate in the lead's checkout by default.
+          branch: null,
+          worktreePath: null,
           activeProviderThreadId: null,
           lineage: {
             parentThreadId: child ? leadId : null,

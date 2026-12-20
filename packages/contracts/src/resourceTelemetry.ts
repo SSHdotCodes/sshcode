@@ -521,7 +521,7 @@ export const ResourceTelemetryRetryResult = Schema.Struct({
 });
 export type ResourceTelemetryRetryResult = typeof ResourceTelemetryRetryResult.Type;
 
-/** Chats whose agents keep the machine busy, while it has little CPU to spare. */
+/** Kept for clients from before 12-19, which still subscribe; servers now always answer idle. */
 export const BusyChatsSnapshot = Schema.Struct({
   busy: Schema.Boolean,
   chats: Schema.Array(

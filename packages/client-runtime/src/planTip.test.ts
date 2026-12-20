@@ -1,4 +1,6 @@
 import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -7,6 +9,8 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { planActivity } from "./state/usageContributors.ts";
+import { v2ThreadShell } from "./state/orchestrationV2TestFixtures.ts";
 import { continueOnOtherPlan, runningChatAccountTip } from "./planTip.ts";
 
 const NOW = Date.parse("2026-11-17T08:00:00.000Z");
@@ -106,4 +110,60 @@ describe("continueOnOtherPlan", () => {
       continueOnOtherPlan(true, [resetOwn, other], { instanceId: "claudeAgent", model }, NOW),
     ).toBeNull();
   });
+});
+
+it("shows the same eligible account move next to the running chat, respecting dismissal and stale limits", () => {
+  const environmentId = EnvironmentId.make("Mac");
+  const from = account("claudeAgent", "Max 1", 97);
+  const other = account("claudeAgent_work", "Max 2", 20);
+  const providers = [from, other];
+  const source = {
+    ...v2ThreadShell,
+    status: "running" as const,
+    activityRunStatus: "running" as const,
+    providerInstanceId: from.instanceId,
+    modelSelection: { instanceId: from.instanceId, model },
+  };
+  const activity = (dismissed: boolean, at: number, enabled = true) =>
+    planActivity(
+      {
+        since: null,
+        readings: [
+          {
+            environmentId,
+            instanceIds: [from.instanceId],
+            connected: true,
+            result: "loading",
+            serverConfig: {
+              providers,
+              settings: {
+                ...DEFAULT_SERVER_SETTINGS,
+                providerInstances: {
+                  [from.instanceId]: { driver: from.driver, enabled: true },
+                  [other.instanceId]: { driver: other.driver, enabled },
+                },
+              },
+            },
+          },
+        ],
+      },
+      [
+        {
+          environmentId,
+          source: { ...source, ...(dismissed ? { accountTipDismissed: true as const } : {}) },
+        },
+      ],
+      {
+        account: {
+          limits: from.usageLimits!,
+          environments: [{ environmentId, label: "Computer" }],
+        },
+        now: at,
+        privateLabel: (_, __, name) => name,
+      },
+    ).running[0]?.suggestion;
+  expect(activity(false, NOW)).toContain("Max 2");
+  expect(activity(false, NOW, false)).toBeUndefined();
+  expect(activity(true, NOW)).toBeUndefined();
+  expect(activity(false, NOW + 3_600_000)).toBeUndefined();
 });

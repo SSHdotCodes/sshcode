@@ -23,13 +23,24 @@ import {
   decodeStoredThreadSnapshot,
   encodeStoredThreadSnapshot as encodeOptional,
   MOBILE_THREAD_CACHE_SCHEMA_VERSION,
+  firstScreenRows,
 } from "./thread-cache-encoding";
+
+it("keeps a real exchange when sixteen recent events collapse to one tool row", () => {
+  const tools = Array.from({ length: 90 }, (_, id) => ({ item: { type: "tool_call" }, id }));
+  const user = { item: { type: "user_message" }, id: 91 };
+  const agent = { item: { type: "assistant_message" }, id: 92 };
+  expect(firstScreenRows([user, agent, ...tools])).toEqual([user, agent, ...tools.slice(-16)]);
+  expect(firstScreenRows([user, ...tools, agent])).toEqual([user, ...tools.slice(-15), agent]);
+  expect(firstScreenRows([user])).toEqual([user]);
+  expect(firstScreenRows([])).toEqual([]);
+});
 
 const encodeStoredThreadSnapshot = (stored: typeof StoredOrchestrationThreadSnapshot.Type) =>
   encodeOptional(stored).pipe(
     Effect.map((raw) => {
       if (raw === undefined) throw new Error("Expected fixture to fit the cache");
-      return raw;
+      return raw.payload;
     }),
   );
 
@@ -136,8 +147,10 @@ describe("mobile thread cache encoding", () => {
             },
           },
         };
-        const raw = yield* encodeStoredThreadSnapshot(complete);
-        const previewRaw = JSON.parse(raw).firstScreen as string;
+        const record = yield* encodeOptional(complete);
+        if (!record?.firstScreen) throw new Error("Expected a separate chat preview");
+        const { payload: raw, firstScreen: previewRaw } = record;
+        expect(JSON.parse(raw)).not.toHaveProperty("firstScreen");
         const preview = yield* decodeStoredThreadSnapshot(previewRaw);
         expect(preview.snapshot.projection.visibleTurnItems.map((row) => row.sourceItemId)).toEqual(
           rows.slice(-16).map((row) => row.sourceItemId),
@@ -149,8 +162,9 @@ describe("mobile thread cache encoding", () => {
           (yield* decodeLegacy(yield* encodeLegacy(complete))).snapshot,
         );
         expect(decoded.snapshot.projection.visibleTurnItems).toHaveLength(40);
-        // The shipped v6 decoder ignores the optional firstScreen field and still
-        // reads the complete projection, not a partial synchronization baseline.
+        // Pre-upgrade copies included the preview in the full row.
+        const old = JSON.stringify({ ...JSON.parse(raw), firstScreen: previewRaw });
+        expect((yield* decodeStoredThreadSnapshot(old)).snapshot).toEqual(decoded.snapshot);
         expect(JSON.parse(raw).schemaVersion).toBe(MOBILE_THREAD_CACHE_SCHEMA_VERSION);
       }),
   );

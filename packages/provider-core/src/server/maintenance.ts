@@ -26,11 +26,47 @@ export interface ProviderMaintenanceCapabilities {
   readonly compareVersions?: (current: string, latest: string) => number;
 }
 
+/** Bounded evidence reported only after the owning installer verified this release. */
+export const providerSourceChecks = {
+  npm: "npm signature, publisher and repo",
+  provenance: "npm provenance, publisher and repo",
+  digest: "Vendor checksum",
+  pypi: "PyPI provenance and checksum",
+  commit: "Vendor repository and commit",
+  team: "Mac signature and Team ID",
+  adhoc: "Mac ad hoc signature",
+} as const;
+export type ProviderSourceCheck = keyof typeof providerSourceChecks;
+
+/** Checked local installation. Paths and commands come only from the owning
+ * installer. The optional stage returns an immutable, separately built launcher.
+ * Managed registry installers publish a verified pointer themselves. */
+export interface ProviderInstallation {
+  readonly key: string;
+  readonly root: string;
+  readonly entry: string;
+  readonly stage?: (
+    slot: string,
+    version: string,
+    signal: AbortSignal,
+    previousVersion: string,
+  ) => Promise<string>;
+  /** Selected by a fresh installer for each rollout. Empty means no evidence. */
+  readonly sourceChecks?: () => ReadonlyArray<ProviderSourceCheck>;
+  readonly check: (file: string, version: string, signal: AbortSignal) => Promise<void>;
+  readonly restorePreferences?: (signal: AbortSignal) => Promise<void>;
+}
+
 export interface ProviderMaintenanceCommandAction {
+  readonly installation?: ProviderInstallation;
   readonly command: string;
   readonly executable: string;
   readonly args: ReadonlyArray<string>;
   readonly lockKey: string;
+  /** Only an atomic, side-by-side installer can run with a live chat. */
+  readonly allowDuringUse?: boolean;
+  /** Long native installations own a bounded build deadline. */
+  readonly timeoutMs?: number;
   /**
    * Extra environment for the spawned updater, on top of the server's own.
    * A native updater finds its install through the same variables the

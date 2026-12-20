@@ -24,6 +24,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { ConnectionDoctor } from "../connection/ConnectionDoctor";
 import { ConnectionEnvironmentRow } from "../connection/ConnectionEnvironmentRow";
+import { EncryptedDevicesSection } from "./EncryptedDevicesSection";
 import { EnvironmentRoutesSection } from "./EnvironmentRoutesSection";
 import { RemoteLinksSwitchRow } from "./RemoteLinksSwitchRow";
 import { SettingsActionRow } from "./components/SettingsActionRow";
@@ -162,11 +163,11 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
     );
   }
 
-  function requestProviderUpdate(provider: ServerProvider) {
+  function requestProviderUpdate(provider: ServerProvider, undoId?: string) {
     if (
       busy ||
       !readEnvironmentScope(environmentId, AuthProvidersManageScope) ||
-      !canUpdateEnvironmentProvider(provider)
+      (undoId ? provider.updateState?.undoId !== undoId : !canUpdateEnvironmentProvider(provider))
     )
       return;
     void run(provider.instanceId, async () => {
@@ -175,6 +176,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
         input: {
           provider: provider.driver,
           instanceId: provider.instanceId,
+          ...(undoId ? { undoId } : {}),
         },
       });
       if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
@@ -223,6 +225,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 })
               }
             />
+            <EncryptedDevicesSection environmentId={environmentId} connected={connected} />
             {!connected ? (
               <Text className="px-2 text-sm text-foreground-muted">
                 Connect this environment to manage it.
@@ -368,6 +371,14 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                             >
                               {provider.updateState.message ??
                                 `Update ${provider.updateState.status}`}
+                              {provider.updateState.finishedAt &&
+                              provider.updateState.previousVersion
+                                ? " · " +
+                                  new Date(provider.updateState.finishedAt).toLocaleTimeString(
+                                    undefined,
+                                    { hour: "numeric", minute: "2-digit" },
+                                  )
+                                : ""}
                             </Text>
                           ) : null}
                           {provider.compatibilityAdvisory?.message ? (
@@ -387,6 +398,17 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                             </Text>
                           ) : null}
                         </View>
+                        {provider.updateState?.undoId && canManageProviders ? (
+                          <SettingsActionRow
+                            icon="arrow.uturn.backward"
+                            label={`Undo update to ${provider.displayName ?? provider.driver}`}
+                            disabled={busy}
+                            onPress={() => {
+                              const id = provider.updateState?.undoId;
+                              if (id) requestProviderUpdate(provider, id);
+                            }}
+                          />
+                        ) : null}
                         {canUpdateEnvironmentProvider(provider) ? (
                           <SettingsActionRow
                             icon="arrow.up.circle"

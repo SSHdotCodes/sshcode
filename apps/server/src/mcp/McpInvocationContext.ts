@@ -52,6 +52,8 @@ export const clientRuntimeModeCeiling = (client: McpClientCaller | undefined): R
  * need `thread`.
  */
 export interface McpInvocationScope {
+  /** Derived from the actual transport on every request, never a tool parameter. */
+  readonly arrivedThroughProxy?: boolean;
   readonly environmentId: EnvironmentId;
   readonly capabilities: ReadonlySet<McpCapability>;
   readonly issuedAt: number;

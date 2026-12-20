@@ -2,11 +2,64 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
 import { RunId } from "./baseSchemas.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
 import { ThreadMetadataMcpUpdateInput } from "./threadMetadataMcp.ts";
 
 const decodeUpdate = Schema.decodeUnknownSync(ThreadMetadataMcpUpdateInput);
 
 describe("ThreadMetadataMcpUpdateInput", () => {
+  it("requires an actionable model target and keeps the explicit user request separate", () => {
+    const option = { id: "reasoningEffort", value: "xhigh" };
+    for (const options of [[option], { reasoningEffort: "xhigh" }]) {
+      const decoded = decodeUpdate({
+        action: "set_model",
+        threadId: "task-1",
+        target: { options, userNamedModel: true },
+      });
+      assert.deepEqual(decoded.target, { options: [option], userNamedModel: true });
+    }
+    const target = { model: "gpt-6-astra", providerInstanceId: ProviderInstanceId.make("codex") };
+    assert.deepEqual(decodeUpdate({ action: "set_model", target }).target, target);
+    for (const invalid of [
+      undefined,
+      {},
+      { userNamedModel: true },
+      { options: {} },
+      { options: { effort: 1 } },
+      { model: "m", userNamedModel: "true" },
+    ]) {
+      assert.throws(() => decodeUpdate({ action: "set_model", target: invalid }));
+    }
+    assert.throws(() => decodeUpdate({ action: "set_model", target, title: "extra" }));
+    assert.throws(() => decodeUpdate({ action: "set_model", target, runId: "r" }));
+    assert.throws(() => decodeUpdate({ action: "settle", target }));
+    const modelPick = { model: target.model, pickedAt: 100 };
+    // MCP refuses unknown properties. Non-strict internal decoders must also
+    // never retain an owner pick, including when the user asked for the edit.
+    const request = { action: "set_model", target: { ...target, userNamedModel: true } } as const;
+    for (const forged of [
+      { ...request, modelPick },
+      { ...request, target: { ...request.target, modelPick } },
+    ]) {
+      assert.throws(() => decodeUpdate(forged, { onExcessProperty: "error" }));
+      assert.deepEqual(decodeUpdate(forged), request);
+    }
+  });
+
+  it("validates sender-owned queue controls and pagination", () => {
+    const runId = RunId.make("sender-run");
+    assert.deepEqual(decodeUpdate({ action: "list_queued", cursor: 0 }), {
+      action: "list_queued",
+      cursor: 0,
+    });
+    for (const action of ["steer_queued", "cancel_queued"] as const) {
+      assert.deepEqual(decodeUpdate({ action, runId }), { action, runId });
+      assert.throws(() => decodeUpdate({ action }));
+      assert.throws(() => decodeUpdate({ action, runId, cursor: 1 }));
+    }
+    assert.throws(() => decodeUpdate({ action: "list_queued", runId }));
+    assert.throws(() => decodeUpdate({ action: "list_queued", cursor: -1 }));
+  });
   it("decodes each metadata action with only its required fields", () => {
     assert.deepEqual(decodeUpdate({ action: "rename", title: "Release follow-up" }), {
       action: "rename",

@@ -13,7 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import type { EnvironmentId, OrchestrationV2Subagent, ThreadId } from "@t3tools/contracts";
 
-export type SubagentRowTone = "working" | "completed" | "failed" | "stopped";
+export type SubagentRowTone = "needs-you" | "working" | "completed" | "failed" | "stopped";
 
 export interface SubagentRowPresentation {
   readonly title: string;
@@ -67,6 +67,7 @@ export function resolveSubagentRowPresentation(
     "title" | "prompt" | "status" | "progress" | "result" | "childThreadId"
   >,
   phase?: EnvironmentConnectionPhase,
+  needsYou = false,
 ): SubagentRowPresentation {
   const live = isActiveSubagentStatus(subagent.status);
   const connection = live ? connectionWorkStatus(phase) : null;
@@ -79,11 +80,12 @@ export function resolveSubagentRowPresentation(
       live: false,
       canOpenThread: subagent.childThreadId !== null,
     };
+  const waitingForOwner = live && needsYou;
   return {
     title: rowTitle(subagent),
     detail: subagentDetailPreview(subagent),
-    statusLabel: rowStatusLabel(subagent.status),
-    tone: rowTone(subagent.status),
+    statusLabel: waitingForOwner ? "Needs you" : rowStatusLabel(subagent.status),
+    tone: waitingForOwner ? "needs-you" : rowTone(subagent.status),
     live,
     canOpenThread: subagent.childThreadId !== null,
   };

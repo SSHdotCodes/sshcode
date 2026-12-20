@@ -33,6 +33,7 @@ import { CodexAppServerUnresponsiveError } from "./Adapters/CodexAdapterV2.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { EffectWorkerSlot } from "./EffectWorkerSlot.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
@@ -1433,5 +1434,58 @@ it.effect("delivers secret answers through the quiet server mailbox", () =>
       createdBy: "agent",
       creationSource: "server",
     });
+  }),
+);
+
+it.effect("takes other chats' effects while one waits in a Workstation model's line", () =>
+  Effect.gen(function* () {
+    const now = DateTime.formatIso(yield* DateTime.now);
+    const effectFor = (name: string): EffectOutbox.OrchestrationEffectV2 => ({
+      id: `effect:${name}`,
+      commandId: CommandId.make(`command:${name}`),
+      threadId: ThreadId.make(`thread:${name}`),
+      request: { type: "terminal.cleanup" },
+      status: "running",
+      attemptCount: 1,
+      availableAt: now,
+      leaseOwner: "worker-workstation-line",
+      leaseExpiresAt: now,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+      lastError: null,
+    });
+    const claims = [effectFor("waiting-for-a-slot"), effectFor("other-chat")];
+    const otherRan = yield* Deferred.make<void>();
+    const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+      claimNext: () => Effect.sync(() => Option.fromNullishOr(claims.shift())),
+      nextClaimableAt: Effect.succeedNone,
+      get: (id) => Effect.succeedSome(effectFor(id.replace("effect:", ""))),
+      awaitCancellation: () => Effect.never,
+      clearCancellation: () => Effect.void,
+      succeed: () => Effect.succeed(true),
+    });
+    const layerExecutor = Layer.succeed(
+      EffectWorker.OrchestrationEffectExecutorV2,
+      EffectWorker.OrchestrationEffectExecutorV2.of({
+        execute: (effect) =>
+          effect.id === "effect:waiting-for-a-slot"
+            ? // A turn start that has to wait in line hands its slot back and waits on.
+              Effect.flatMap(EffectWorkerSlot, (slot) => slot.release).pipe(
+                Effect.andThen(Effect.never),
+              )
+            : Deferred.succeed(otherRan, undefined).pipe(Effect.asVoid),
+      }),
+    );
+    const layerWorker = EffectWorker.layerWithOptions({ workerId: "worker-workstation-line" }).pipe(
+      Layer.provide(Layer.merge(layerOutbox, layerExecutor)),
+    );
+    const daemon = yield* EffectWorker.runDaemonWithOptions({ concurrency: 1 }).pipe(
+      Effect.provide(layerWorker),
+      Effect.forkChild,
+    );
+    // No clock moves: the one slot took the other chat's effect without its 30 s wait.
+    yield* Deferred.await(otherRan);
+    yield* Fiber.interrupt(daemon);
   }),
 );

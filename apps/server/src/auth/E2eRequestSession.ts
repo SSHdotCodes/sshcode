@@ -13,7 +13,10 @@ import type { AuthenticatedSession } from "./EnvironmentAuth.ts";
  */
 export class E2eRequestSession extends Context.Service<
   E2eRequestSession,
-  { readonly session: AuthenticatedSession }
+  {
+    readonly session: AuthenticatedSession;
+    readonly devicePublicKey?: Uint8Array | undefined;
+  }
 >()("t3/auth/E2eRequestSession") {}
 
 /** Whether the current request runs inside an end-to-end session. */

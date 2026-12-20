@@ -88,6 +88,7 @@ function layerCloudClient() {
         clearAgentAwarenessRegistrationRecord: Effect.void,
         loadRecentThreadShortcuts: Effect.succeed([]),
         saveRecentThreadShortcuts: () => Effect.void,
+        removeRecentThreadShortcutsForEnvironment: () => Effect.void,
       }),
     ),
     ManagedRelay.layer({
@@ -377,6 +378,75 @@ describe("mobile cloud link environment client", () => {
         expect.objectContaining({ liveActivitiesEnabled: true }),
         expect.objectContaining({ liveActivitiesEnabled: true }),
       ]);
+    }),
+  );
+
+  it.effect("rejects a mismatched relayIssuer origin before configuring the local server", () =>
+    Effect.gen(function* () {
+      const fetchMock = vi.fn((url: string | URL) => {
+        if (String(url).endsWith("/v1/client/environment-link-challenges")) {
+          return Promise.resolve(Response.json(validLinkChallengeResponse()));
+        }
+        if (String(url).endsWith("/api/connect/link-proof")) {
+          return Promise.resolve(Response.json(validLinkProof()));
+        }
+        return Promise.resolve(
+          Response.json({
+            ...validLinkResponse(),
+            relayIssuer: "https://evil-relay.example.test",
+          }),
+        );
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const error = yield* withCloudServices(
+        linkEnvironmentToCloudWithPreference({
+          clerkToken: "clerk-token",
+          connection: savedConnection,
+          liveActivitiesEnabled: true,
+        }),
+      ).pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "CloudEnvironmentLinkError",
+        message: "Relay returned credentials for an unexpected relay issuer.",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    }),
+  );
+
+  it.effect("rejects a non-HTTPS managed endpoint URL before configuring the local server", () =>
+    Effect.gen(function* () {
+      const fetchMock = vi.fn((url: string | URL) => {
+        if (String(url).endsWith("/v1/client/environment-link-challenges")) {
+          return Promise.resolve(Response.json(validLinkChallengeResponse()));
+        }
+        if (String(url).endsWith("/api/connect/link-proof")) {
+          return Promise.resolve(Response.json(validLinkProof()));
+        }
+        return Promise.resolve(
+          Response.json({
+            ...validLinkResponse(),
+            endpoint: {
+              ...validLinkResponse().endpoint,
+              httpBaseUrl: "http://managed.example.test/",
+            },
+          }),
+        );
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const error = yield* withCloudServices(
+        linkEnvironmentToCloudWithPreference({
+          clerkToken: "clerk-token",
+          connection: savedConnection,
+          liveActivitiesEnabled: true,
+        }),
+      ).pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "CloudEnvironmentLinkError",
+        message: "Relay returned an invalid managed endpoint URL.",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
     }),
   );
 });

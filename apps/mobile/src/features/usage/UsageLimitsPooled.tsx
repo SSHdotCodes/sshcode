@@ -1,3 +1,5 @@
+import { planActivityKey, planVerdict } from "@t3tools/client-runtime/state/usage-contributors";
+import { PlanActivity, PlanDetails } from "./PlanActivity";
 import { getProviderClient } from "../../lib/providerClients";
 import { useEnvironmentDisplayLabels } from "../../state/environment-labels";
 import { useAtomValue } from "@effect/atom-react";
@@ -10,6 +12,7 @@ import {
   collectLimitPools,
   cursorUsageWindowDetails,
   formatAsOf,
+  formatReadTime,
   formatUsageBalance,
   isUsageWindowAlmostOut,
   mistralPayAsYouGoNotices,
@@ -30,11 +33,9 @@ import {
   currentResetCredits,
   describeBankedResetTip,
   describeLimitForecast,
-  headlineWindows,
-  poolForecast,
 } from "@t3tools/shared/usageLimitForecast";
 import { Fragment, type ReactNode, useState } from "react";
-import { Linking, Pressable, ScrollView, View } from "react-native";
+import { type LayoutChangeEvent, Linking, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/AppActivityIndicator";
@@ -62,10 +63,72 @@ const BUILT_IN_DRIVER_LABEL: Partial<Record<string, string>> = {
 const providerLabel = (driver: string) =>
   BUILT_IN_DRIVER_LABEL[driver] ?? getProviderClient(driver)?.label ?? driver;
 
+type Verdict = ReturnType<typeof planVerdict>;
+
+/** Most urgent first; equal priorities keep their incoming order. */
+function byUrgency<T>(items: readonly T[], priority: (item: T) => number): T[] {
+  return items
+    .map((item, index) => ({ item, index, priority: priority(item) }))
+    .sort((a, b) => b.priority - a.priority || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+/** Content width from which two columns still show every line in full; below it, one column. */
+const TWO_COLUMN_MIN_WIDTH = 880;
+const COLUMN_GAP = 24;
+
+/** The laid-out content width, read from layout rather than the window so insets and panes count. */
+function useContentWidth() {
+  const [width, setWidth] = useState(0);
+  const onLayout = (event: LayoutChangeEvent) =>
+    setWidth(Math.round(event.nativeEvent.layout.width));
+  return { width, onLayout, wide: width >= TWO_COLUMN_MIN_WIDTH };
+}
+
+const sentenceCase = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** One limit as a labelled bar of the share used, with an optional muted line under it. */
+function LimitBar({
+  label,
+  window,
+  meta,
+}: {
+  readonly label: string;
+  readonly window: LimitPoolMember["window"] | LimitPoolWindow;
+  readonly meta: string | null;
+}) {
+  const used = usedPercentLabel(window);
+  return (
+    <View className="gap-1.5">
+      <View className="flex-row items-baseline gap-3">
+        <Text className="min-w-0 flex-1 text-sm text-foreground">{label}</Text>
+        <Text className="shrink-0 text-sm font-t3-medium tabular-nums text-foreground">{used}</Text>
+      </View>
+      <View
+        accessible
+        accessibilityRole="progressbar"
+        accessibilityLabel={`${label}: ${used}`}
+        className="h-2 overflow-hidden rounded-full bg-subtle"
+      >
+        <View
+          className="h-full rounded-full"
+          style={{
+            width: `${Math.max(window.usedPercent, window.usedPercent > 0 ? 2 : 0)}%`,
+            ...(isUsageWindowAlmostOut(window) ? { maxWidth: "99%" } : {}),
+            backgroundColor: LIMIT_TONE_COLOR[limitTone(window.usedPercent)],
+          }}
+        />
+      </View>
+      {meta ? <Text className="text-xs tabular-nums text-foreground-muted">{meta}</Text> : null}
+    </View>
+  );
+}
+
 /**
- * One provider: its windows as bars of the share used, in the provider's own
- * order, each with when it resets. A row opens the account behind it. A plan
- * that read nothing keeps a row with its notice, so it never just vanishes.
+ * One provider: a verdict on what needs action, then its windows as bars of
+ * the share used, in the provider's own order, each with when it resets. A
+ * row opens the account behind it, most urgent account first. A plan that
+ * read nothing keeps a row with its notice, so it never just vanishes.
  */
 function ProviderLimitsCard({
   pool,
@@ -73,6 +136,7 @@ function ProviderLimitsCard({
   now,
   environmentIds,
   startsNewChats,
+  verdicts,
 }: {
   readonly pool: LimitPool;
   /** Null when no plan in the section has numbers to draw. */
@@ -81,6 +145,7 @@ function ProviderLimitsCard({
   readonly environmentIds: readonly string[] | null;
   /** Of the user's accounts of this provider, the one new chats start on. */
   readonly startsNewChats: boolean;
+  readonly verdicts: ReadonlyMap<string, Verdict>;
 }) {
   const navigation = useNavigation();
   const windows = limits?.windows ?? [];
@@ -89,8 +154,18 @@ function ProviderLimitsCard({
   const accountName = (account: LimitPool["accounts"][number]) =>
     account.displayName ??
     `Account ${accounts.findIndex((candidate) => candidate.key === account.key) + 1}`;
-  // Use the same recent-or-average forecast as the web and thread details. A Google plan's
-  // headline follows Gemini's limits, not the pool it shares out to Claude and GPT.
+  const ranked = byUrgency(
+    pool.accounts,
+    (account) => verdicts.get(account.key)?.priority ?? Number.NEGATIVE_INFINITY,
+  );
+  const rank = new Map(ranked.map((account, index) => [account.key, index]));
+  // The verdict is the card's one forecast: a sentence for each account that
+  // needs action, else the most urgent account's, named when the pool has several.
+  const flagged = ranked.filter((account) => verdicts.get(account.key)?.attention);
+  const verdictLines = (flagged.length ? flagged : ranked.slice(0, 1)).flatMap((account) => {
+    const verdict = verdicts.get(account.key);
+    return verdict?.text ? [{ account, verdict }] : [];
+  });
   // With one account, its per-window rows would only repeat the bars above them, so the
   // card ends in a single row that opens the account instead.
   const soleAccountWindow =
@@ -105,9 +180,6 @@ function ProviderLimitsCard({
       ),
     ).values(),
   ];
-  const forecastWindows = headlineWindows(pool.driver, windows);
-  const forecast = poolForecast(forecastWindows, now);
-  const forecastText = forecast ? describeLimitForecast(forecast, now) : null;
   const openAccount = (window: LimitPoolWindow, member: LimitPoolMember) => {
     navigation.navigate("SettingsSheet", {
       screen: "SettingsContent",
@@ -125,18 +197,37 @@ function ProviderLimitsCard({
   };
   return (
     <View className="gap-4 rounded-[24px] border-continuous bg-grouped-card p-4">
-      <View className="flex-row items-center gap-2">
-        <ProviderIcon provider={pool.driver} iconUrl={limitPoolIconUrl(pool)} size={18} />
-        <Text className="min-w-0 flex-1 text-base font-t3-bold text-foreground" numberOfLines={1}>
-          {pool.label ?? providerLabel(pool.driver)}
-        </Text>
-        {startsNewChats ? (
-          <Text className="text-xs text-foreground-muted">New chats start here</Text>
-        ) : accounts.length > 1 ? (
-          <Text className="text-xs text-foreground-muted">{accounts.length} accounts</Text>
-        ) : plan ? (
-          <Text className="max-w-[60%] text-right text-xs text-foreground-muted">{plan}</Text>
-        ) : null}
+      <View className="gap-1.5">
+        <View className="flex-row items-center gap-2">
+          <ProviderIcon provider={pool.driver} iconUrl={limitPoolIconUrl(pool)} size={18} />
+          <Text
+            accessibilityRole="header"
+            className="min-w-0 flex-1 text-base font-t3-bold text-foreground"
+          >
+            {pool.label ?? providerLabel(pool.driver)}
+          </Text>
+          {startsNewChats ? (
+            <Text className="shrink-0 text-xs text-foreground-muted">New chats start here</Text>
+          ) : accounts.length > 1 ? (
+            <Text className="shrink-0 text-xs text-foreground-muted">
+              {accounts.length} accounts
+            </Text>
+          ) : plan ? (
+            <Text className="max-w-[60%] text-right text-xs text-foreground-muted">{plan}</Text>
+          ) : null}
+        </View>
+        {verdictLines.map(({ account, verdict }) => (
+          <Text
+            key={`verdict:${account.key}`}
+            className={
+              verdict.attention
+                ? "text-sm font-t3-medium text-warning-foreground"
+                : "text-sm text-foreground"
+            }
+          >
+            {pool.accounts.length > 1 ? `${accountName(account)}: ${verdict.text}` : verdict.text}
+          </Text>
+        ))}
       </View>
       {incidents.map((incident) => (
         <Pressable
@@ -151,9 +242,7 @@ function ProviderLimitsCard({
             size={15}
             tintColorClassName="accent-warning-foreground"
           />
-          <Text className="min-w-0 flex-1 text-sm text-warning-foreground" numberOfLines={2}>
-            {incident.title}
-          </Text>
+          <Text className="min-w-0 flex-1 text-sm text-warning-foreground">{incident.title}</Text>
         </Pressable>
       ))}
       {mistralPayAsYouGoNotices(windows).map((notice) => (
@@ -161,29 +250,12 @@ function ProviderLimitsCard({
           {notice}
         </Text>
       ))}
-      {forecast && forecastText ? (
-        <View className="gap-0.5">
-          <Text
-            className={
-              forecastText.warn
-                ? "text-sm font-t3-medium text-warning-foreground"
-                : "text-sm text-foreground-muted"
-            }
-          >
-            {forecast.kind === "runsOut" ? "Heads up. " : ""}
-            {forecastText.text}
-          </Text>
-          {forecastWindows.length > 1 ? (
-            <Text className="text-xs text-foreground-muted">
-              Based on the {forecast.label} limit
-            </Text>
-          ) : null}
-        </View>
-      ) : null}
-      {pool.accounts.map((account) => {
+      {ranked.map((account) => {
         // An older reading stopped counting when it was read; its pace says nothing now.
         const tip = account.asOf === undefined ? bankedResetTip(account.limits, now) : null;
-        if (!tip) return null;
+        // The verdict already carries the forecast; a banked reset adds a line only
+        // when it asks for something now or before the credit expires.
+        if (!tip || tip.kind === "notNeeded" || tip.kind === "atRunOut") return null;
         const spent = tip.kind === "now" && tip.out;
         const window = windows.find((candidate) =>
           candidate.members.some((member) => member.account.key === account.key),
@@ -216,84 +288,80 @@ function ProviderLimitsCard({
       })}
       {windows.map((window) => {
         const details = pool.driver === "cursor" ? cursorUsageWindowDetails(window.id) : undefined;
-        const label = details?.label ?? window.label;
-        const color = LIMIT_TONE_COLOR[limitTone(window.usedPercent)];
         const resetsIn = resetsInLabel(window, now);
         const description = details?.description ?? monthlyBudgetDetail(window);
+        // A Google plan's verdict follows Gemini; the pool it shares out to Claude and GPT
+        // keeps its own warning, as it is not the verdict's limit.
         const shared = borrowedPoolForecast(pool.driver, window, now);
+        const sharedText = shared ? describeLimitForecast(shared, now) : null;
         return (
           <View key={`${window.kind}:${window.id}`} className="gap-1.5">
-            <View className="flex-row items-baseline justify-between gap-3">
-              <Text className="min-w-0 flex-1 text-sm text-foreground" numberOfLines={1}>
-                {label}
-              </Text>
-              <Text className="text-sm font-t3-medium tabular-nums text-foreground">
-                {usedPercentLabel(window)}
-              </Text>
-            </View>
-            <View className="h-2 overflow-hidden rounded-full bg-subtle">
-              <View
-                className="h-full rounded-full"
-                style={{
-                  width: `${Math.max(window.usedPercent, window.usedPercent > 0 ? 2 : 0)}%`,
-                  ...(isUsageWindowAlmostOut(window) ? { maxWidth: "99%" } : {}),
-                  backgroundColor: color,
-                }}
-              />
-            </View>
-            {resetsIn || description ? (
-              <Text className="text-xs tabular-nums text-foreground-muted" numberOfLines={2}>
-                {[resetsIn, description].filter(Boolean).join(" · ")}
-              </Text>
-            ) : null}
-            {shared ? (
-              <Text className="text-xs text-warning-foreground">
-                {describeLimitForecast(shared, now).text}
-              </Text>
-            ) : null}
-            {(soleMember ? [] : window.members).map((member) => (
-              <Pressable
-                key={member.account.key}
-                accessibilityRole="button"
-                accessibilityHint="Show account details"
-                onPress={() => openAccount(window, member)}
-                className="flex-row items-center gap-2 border-t border-border-subtle py-2 active:opacity-60"
-                style={{ minHeight: 44 }}
+            <LimitBar
+              label={details?.label ?? window.label}
+              window={window}
+              meta={[resetsIn, description].filter(Boolean).join(" · ") || null}
+            />
+            {sharedText ? (
+              <Text
+                className={
+                  sharedText.warn
+                    ? "text-xs text-warning-foreground"
+                    : "text-xs text-foreground-muted"
+                }
               >
-                <View className="min-w-0 flex-1">
-                  <Text className="text-sm text-foreground">{accountName(member.account)}</Text>
-                  <Text className="text-xs text-foreground-muted">
-                    {[
-                      member.account.plan,
-                      member.account.sourceLabel,
-                      formatResetsIn(member.window, now),
-                      member.account.asOf === undefined
-                        ? null
-                        : formatAsOf(member.account.asOf, now),
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
+                {sharedText.text}
+              </Text>
+            ) : null}
+            {/* Sort a copy so the original account order survives. Hermes supports this form. */}
+            {(soleMember ? [] : [...window.members])
+              .sort((a, b) => (rank.get(a.account.key) ?? 0) - (rank.get(b.account.key) ?? 0))
+              .map((member) => (
+                <Pressable
+                  key={member.account.key}
+                  accessibilityRole="button"
+                  accessibilityHint="Show account details"
+                  onPress={() => openAccount(window, member)}
+                  className="flex-row items-center gap-2 border-t border-border-subtle py-2 active:opacity-60"
+                  style={{ minHeight: 44 }}
+                >
+                  <View className="min-w-0 flex-1">
+                    <Text className="text-sm text-foreground">{accountName(member.account)}</Text>
+                    <Text className="text-xs text-foreground-muted">
+                      {[
+                        member.account.plan,
+                        member.account.sourceLabel,
+                        formatResetsIn(member.window, now),
+                        member.account.asOf === undefined
+                          ? null
+                          : formatAsOf(member.account.asOf, now),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </Text>
+                  </View>
+                  <Text className="shrink-0 text-sm tabular-nums text-foreground-muted">
+                    {usedPercentLabel(member.window)}
                   </Text>
-                </View>
-                <Text className="text-sm tabular-nums text-foreground-muted">
-                  {usedPercentLabel(member.window)}
-                </Text>
-                <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-muted" />
-              </Pressable>
-            ))}
+                  <SymbolView
+                    name="chevron.right"
+                    size={12}
+                    tintColorClassName="accent-icon-muted"
+                  />
+                </Pressable>
+              ))}
           </View>
         );
       })}
-      {pool.accounts.flatMap((account) => {
+      {ranked.flatMap((account) => {
         const balance = account.limits.balance;
         if (balance === undefined) return [];
         return [
           <View key={`balance:${account.key}`} className="gap-1">
-            <View className="flex-row items-baseline justify-between gap-3">
-              <Text className="min-w-0 flex-1 text-sm text-foreground" numberOfLines={1}>
+            <View className="flex-row items-baseline gap-3">
+              <Text className="min-w-0 flex-1 text-sm text-foreground">
                 {balance.label ?? "Balance"}
               </Text>
-              <Text className="text-sm font-t3-medium tabular-nums text-foreground">
+              <Text className="shrink-0 text-sm font-t3-medium tabular-nums text-foreground">
                 {formatUsageBalance(balance)}
               </Text>
             </View>
@@ -309,25 +377,26 @@ function ProviderLimitsCard({
       {soleAccountWindow && soleMember ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityHint="Show account details"
+          accessibilityHint="Show plan activity and account details"
           onPress={() => openAccount(soleAccountWindow, soleMember)}
           className="flex-row items-center gap-2 border-t border-border-subtle pt-3 active:opacity-60"
           style={{ minHeight: 44 }}
         >
-          <View className="shrink-0">
-            <Text className="text-sm text-foreground">Account details</Text>
+          <View className="min-w-0 flex-1">
+            <Text className="text-sm text-foreground">
+              {soleMember.account.sourceKeys.length ? "Activity & account" : "Account details"}
+            </Text>
             {soleMember.account.asOf === undefined ? null : (
               <Text className="text-xs text-foreground-muted">
                 {formatAsOf(soleMember.account.asOf, now)}
               </Text>
             )}
           </View>
-          <Text
-            className="min-w-0 flex-1 text-right text-sm text-foreground-muted"
-            numberOfLines={1}
-          >
-            {soleMember.account.sourceLabel}
-          </Text>
+          {soleMember.account.sourceLabel ? (
+            <Text className="max-w-[50%] text-right text-sm text-foreground-muted">
+              {soleMember.account.sourceLabel}
+            </Text>
+          ) : null}
           <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-muted" />
         </Pressable>
       ) : null}
@@ -378,10 +447,10 @@ function StorageCard({
     <View className="gap-4 rounded-[24px] border-continuous bg-grouped-card p-4">
       <View className="flex-row items-center gap-2">
         <SymbolView name="cloud" size={18} tintColorClassName="accent-icon-muted" />
-        <Text className="min-w-0 flex-1 text-base font-t3-bold text-foreground" numberOfLines={1}>
+        <Text className="min-w-0 flex-1 text-base font-t3-bold text-foreground">
           {storage.label}
         </Text>
-        <Text className="text-xs text-foreground-muted">Storage</Text>
+        <Text className="shrink-0 text-xs text-foreground-muted">Storage</Text>
       </View>
       <View className="gap-1.5">
         <Text className="text-sm tabular-nums text-foreground">{text.used}</Text>
@@ -399,7 +468,7 @@ function StorageCard({
             }}
           />
         </View>
-        <Text className="text-xs tabular-nums text-foreground-muted" numberOfLines={2}>
+        <Text className="text-xs tabular-nums text-foreground-muted">
           {[text.trash, text.checked].filter(Boolean).join(" · ")}
         </Text>
         {storage.error ? (
@@ -429,19 +498,36 @@ export function UsageLimitsSection({
     selectedEnvironmentIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
-  // Most used first: the hours each plan's chats and subagents ran this past week.
+  const { width, onLayout, wide } = useContentWidth();
+  // The hours each plan's chats and subagents ran this past week order the pools,
+  // then the most urgent account in each moves its pool up. Ties keep that order.
   const pools = collectLimitPools(
     collectLimitAccounts(selected, { withNotices: true }),
     now,
     recentUseBySource(selected),
   );
+  const verdicts = new Map(
+    pools.flatMap((pool) =>
+      [...pool.accounts, ...pool.unread].map(
+        (account) => [account.key, planVerdict(account, now)] as const,
+      ),
+    ),
+  );
   const summaries = new Map(summarizeProviderLimits(pools).map((entry) => [entry.pool.key, entry]));
   // Every plan keeps its card: with bars, a balance, or its notice.
-  const cards = pools.filter(
+  const cards = byUrgency(
+    pools.filter(
+      (pool) =>
+        summaries.has(pool.key) ||
+        pool.unread.length > 0 ||
+        pool.accounts.some((account) => account.limits.balance !== undefined),
+    ),
     (pool) =>
-      summaries.has(pool.key) ||
-      pool.unread.length > 0 ||
-      pool.accounts.some((account) => account.limits.balance !== undefined),
+      Math.max(
+        ...[...pool.accounts, ...pool.unread].map(
+          (account) => verdicts.get(account.key)?.priority ?? Number.NEGATIVE_INFINITY,
+        ),
+      ),
   );
   const startsNewChats = newSessionAccountKeys(selected, now);
   const notices = collectLimitNotices(selected, now);
@@ -462,8 +548,37 @@ export function UsageLimitsSection({
         pool.driver === "codex" || pool.driver === "claudeAgent" ? index : last,
       -1,
     ) + 1;
+  // Cards pair up only when both columns fit every line; the prompt spans both.
+  const cell = wide ? { width: Math.floor((width - COLUMN_GAP) / 2) } : undefined;
+  const prompt = cursorPrompt ? <View className="w-full">{cursorPrompt}</View> : null;
   return (
-    <View className="gap-6">
+    <View className="gap-6" onLayout={onLayout}>
+      {notices.length > 0 || failedLabels.length > 0 ? (
+        <View
+          accessible
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          className="flex-row items-start gap-2 rounded-xl border border-warning-border bg-warning px-3.5 py-3"
+        >
+          <SymbolView
+            name="exclamationmark.triangle"
+            size={16}
+            tintColorClassName="accent-warning-foreground"
+          />
+          <View className="min-w-0 flex-1 gap-0.5">
+            {notices.map((notice) => (
+              <Text key={notice} className="text-sm font-t3-medium text-warning-foreground">
+                {notice}
+              </Text>
+            ))}
+            {failedLabels.length > 0 ? (
+              <Text className="text-sm font-t3-medium text-warning-foreground">
+                {failedLabels.join(", ")} could not refresh limits. Showing the last known values.
+              </Text>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
       {cards.length === 0 &&
       notices.length === 0 &&
       failedLabels.length === 0 &&
@@ -497,24 +612,35 @@ export function UsageLimitsSection({
           />
         )
       ) : null}
-      {cards.map((pool, index) => (
-        <Fragment key={pool.key}>
-          {index === cursorPromptAt ? cursorPrompt : null}
-          <ProviderLimitsCard
-            pool={pool}
-            limits={summaries.get(pool.key) ?? null}
-            now={now}
-            environmentIds={selectedEnvironmentIds === null ? null : [...selectedEnvironmentIds]}
-            startsNewChats={[...pool.accounts, ...pool.unread].some((account) =>
-              account.sourceKeys.some((key) => startsNewChats.has(key)),
-            )}
-          />
-        </Fragment>
-      ))}
-      {cursorPromptAt === cards.length ? cursorPrompt : null}
-      {storage.map((entry) => (
-        <StorageCard key={entry.label} storage={entry} now={now} />
-      ))}
+      {cards.length > 0 || prompt || storage.length > 0 ? (
+        <View className={wide ? "flex-row flex-wrap items-start gap-6" : "gap-6"}>
+          {cards.map((pool, index) => (
+            <Fragment key={pool.key}>
+              {index === cursorPromptAt ? prompt : null}
+              <View style={cell}>
+                <ProviderLimitsCard
+                  pool={pool}
+                  limits={summaries.get(pool.key) ?? null}
+                  now={now}
+                  environmentIds={
+                    selectedEnvironmentIds === null ? null : [...selectedEnvironmentIds]
+                  }
+                  startsNewChats={[...pool.accounts, ...pool.unread].some((account) =>
+                    account.sourceKeys.some((key) => startsNewChats.has(key)),
+                  )}
+                  verdicts={verdicts}
+                />
+              </View>
+            </Fragment>
+          ))}
+          {cursorPromptAt === cards.length ? prompt : null}
+          {storage.map((entry) => (
+            <View key={entry.label} style={cell}>
+              <StorageCard storage={entry} now={now} />
+            </View>
+          ))}
+        </View>
+      ) : null}
       {externalLinks.map((link) => (
         <View key={link.url} className="gap-3 rounded-xl border border-border-subtle p-4">
           <Text className="text-base font-t3-medium text-foreground">{link.label}</Text>
@@ -531,32 +657,6 @@ export function UsageLimitsSection({
           </Pressable>
         </View>
       ))}
-      {notices.length > 0 || failedLabels.length > 0 ? (
-        <View
-          accessible
-          accessibilityRole="alert"
-          accessibilityLiveRegion="polite"
-          className="flex-row items-start gap-2 rounded-xl border border-warning-border bg-warning px-3.5 py-3"
-        >
-          <SymbolView
-            name="exclamationmark.triangle"
-            size={16}
-            tintColorClassName="accent-warning-foreground"
-          />
-          <View className="min-w-0 flex-1 gap-0.5">
-            {notices.map((notice) => (
-              <Text key={notice} className="text-sm font-t3-medium text-warning-foreground">
-                {notice}
-              </Text>
-            ))}
-            {failedLabels.length > 0 ? (
-              <Text className="text-sm font-t3-medium text-warning-foreground">
-                {failedLabels.join(", ")} could not refresh limits. Showing the last known values.
-              </Text>
-            ) : null}
-          </View>
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -568,13 +668,19 @@ type AccountScreenProps = StaticScreenProps<{
   environmentIds: readonly string[] | null;
 }>;
 
-/** Resolve the account again so live quota and credit updates reach the open detail screen. */
+/**
+ * One account: its heading, a one-sentence verdict, its bars, then who is
+ * using it. Resolve the account again so live quota and credit updates reach
+ * the open screen.
+ */
 export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const environmentLabels = useEnvironmentDisplayLabels();
   const insets = useSafeAreaInsets();
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const { accountKey, windowId, windowKind, environmentIds } = route.params;
   const now = useVisibleMinuteClock();
+  const { onLayout, wide } = useContentWidth();
+  const [revealed, setRevealed] = useState(false);
   const selectedIds =
     environmentIds === null ? null : new Set(environmentIds.map((id) => EnvironmentId.make(id)));
   const selected =
@@ -584,32 +690,102 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const accounts = collectLimitAccounts(selected);
   const account = accounts.find((candidate) => candidate.key === accountKey);
   const credits = currentResetCredits(account?.limits.resetCredits, now);
-  const pool = collectLimitPools(accounts, now)
-    .find((candidate) => candidate.accounts.some((member) => member.key === accountKey))
-    ?.windows.find((candidate) => candidate.id === windowId && candidate.kind === windowKind);
-  const window = pool?.members.find((member) => member.account.key === accountKey)?.window;
-  const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);
-  const [revealed, setRevealed] = useState(false);
+  const activity = account ? planActivityKey(account, now) : null;
+  const pool = collectLimitPools(accounts, now).find((candidate) =>
+    candidate.accounts.some((member) => member.key === accountKey),
+  );
+  // Every window of this account in its pool's order. A reset's share of a
+  // shared pool only says something new when other accounts share it.
+  const bars = (pool?.windows ?? []).flatMap((poolWindow) => {
+    const member = poolWindow.members.find((candidate) => candidate.account.key === accountKey);
+    if (!member) return [];
+    const reset =
+      poolWindow.members.length > 1
+        ? poolWindow.resets.find((candidate) => candidate.member.account.key === accountKey)
+        : undefined;
+    const label =
+      pool?.driver === "cursor"
+        ? (cursorUsageWindowDetails(poolWindow.id)?.label ?? poolWindow.label)
+        : poolWindow.label;
+    return [
+      {
+        key: `${poolWindow.kind}:${poolWindow.id}`,
+        label,
+        window: member.window,
+        restores:
+          reset && reset.at > now && reset.restoresPercent > 0 ? reset.restoresPercent : null,
+      },
+    ];
+  });
+  const opened = pool?.windows.some(
+    (candidate) =>
+      candidate.id === windowId &&
+      candidate.kind === windowKind &&
+      candidate.members.some((member) => member.account.key === accountKey),
+  );
+  if (!account || !opened) {
+    return (
+      <SettingsScreen title="Account">
+        <ScrollView
+          contentInsetAdjustmentBehavior="automatic"
+          contentContainerClassName="gap-5 p-5"
+          contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
+        >
+          <Text className="text-base text-foreground-muted">
+            This account is no longer reporting limits on the selected environments.
+          </Text>
+        </ScrollView>
+      </SettingsScreen>
+    );
+  }
+  const verdict = planVerdict(account, now);
+  const checkedAt = Date.parse(account.limits.checkedAt);
+  // Update times and where the account is signed in, behind Details.
+  const details = [
+    Number.isFinite(checkedAt) ? `Limits checked ${formatReadTime(checkedAt, now)}` : null,
+    ...bars.map(({ label, window }) =>
+      window.resetsAt
+        ? `${label} resets ${new Date(window.resetsAt).toLocaleString(undefined, {
+            dateStyle: "medium",
+            timeStyle: "short",
+          })}`
+        : null,
+    ),
+    account.environments.length
+      ? `Signed in on ${account.environments
+          .map(
+            (environment) => environmentLabels.get(environment.environmentId) ?? environment.label,
+          )
+          .join(", ")}`
+      : account.sourceLabel
+        ? `Reported by ${account.sourceLabel}`
+        : null,
+  ];
+  const column = wide ? "min-w-0 flex-1 gap-5" : "gap-5";
   return (
     <SettingsScreen title="Account">
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
-        contentContainerClassName="gap-5 p-5"
+        contentContainerClassName="p-5"
         contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
       >
-        {!account || !window ? (
-          <Text className="text-base text-foreground-muted">
-            This account is no longer reporting limits on the selected environments.
-          </Text>
-        ) : (
-          <>
+        <View onLayout={onLayout} className={wide ? "flex-row items-start gap-5" : "gap-5"}>
+          <View className={column}>
             <View className="gap-2">
               <View className="flex-row items-center gap-2">
                 <ProviderIcon provider={account.driver} iconUrl={account.iconUrl} size={24} />
-                <Text className="flex-1 text-xl font-t3-bold text-foreground">
+                <Text
+                  accessibilityRole="header"
+                  className="min-w-0 flex-1 text-xl font-t3-bold text-foreground"
+                >
                   {account.displayName ?? providerLabel(account.driver)}
                 </Text>
               </View>
+              {account.plan ? (
+                <Text selectable className="text-sm text-foreground-muted">
+                  {account.plan}
+                </Text>
+              ) : null}
               {account.email ? (
                 <Pressable
                   accessibilityRole="button"
@@ -622,51 +798,42 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
                   </Text>
                 </Pressable>
               ) : null}
-              {account.plan ? (
-                <Text selectable className="text-sm text-foreground-muted">
-                  {account.plan}
-                </Text>
-              ) : null}
             </View>
-            <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">
-              <Text className="text-sm font-t3-medium text-foreground">{window.label}</Text>
-              {/* "Used", like the row this screen was opened from. */}
-              <Text className="text-3xl font-t3-bold tabular-nums text-foreground">
-                {usedPercentLabel(window)}
+            {verdict.text ? (
+              <Text
+                className={
+                  verdict.attention
+                    ? "text-base font-t3-medium text-warning-foreground"
+                    : "text-base text-foreground"
+                }
+              >
+                {verdict.text}
               </Text>
+            ) : null}
+            <View className="gap-4 rounded-[24px] border-continuous bg-grouped-card p-4">
+              {bars.map(({ key, label, window, restores }) => (
+                <LimitBar
+                  key={key}
+                  label={label}
+                  window={window}
+                  meta={
+                    sentenceCase(
+                      [
+                        formatResetsIn(window, now),
+                        restores === null ? null : `restores ${restores}% of the pool`,
+                      ]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ) || null
+                  }
+                />
+              ))}
+              {/* An older reading changes what every bar means, so it stays in view. */}
               {account.asOf === undefined ? null : (
-                <Text className="text-sm text-foreground-muted">
+                <Text className="text-xs text-foreground-muted">
                   {account.limits.refreshing ? "Refreshing · reading" : "Reading"}{" "}
                   {formatAsOf(account.asOf, now)}
                 </Text>
-              )}
-              {window.resetsAt ? (
-                <Text selectable className="text-sm text-foreground-muted">
-                  Resets{" "}
-                  {new Date(window.resetsAt).toLocaleString(undefined, {
-                    dateStyle: "medium",
-                    timeStyle: "short",
-                  })}
-                </Text>
-              ) : null}
-              {reset && reset.at > now && reset.restoresPercent > 0 ? (
-                <Text className="text-sm text-foreground-muted">
-                  Restores {reset.restoresPercent}% of the pool
-                </Text>
-              ) : null}
-            </View>
-            <View className="gap-2 rounded-[24px] border-continuous bg-grouped-card p-4">
-              <Text className="text-sm font-t3-medium text-foreground">
-                {account.environments.length ? "Signed in" : "Source"}
-              </Text>
-              {account.environments.length ? (
-                account.environments.map((environment) => (
-                  <Text key={environment.environmentId} className="text-sm text-foreground-muted">
-                    {environmentLabels.get(environment.environmentId) ?? environment.label}
-                  </Text>
-                ))
-              ) : (
-                <Text className="text-sm text-foreground-muted">{account.sourceLabel}</Text>
               )}
             </View>
             {account.redeem && credits ? (
@@ -681,8 +848,15 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
                 />
               </View>
             ) : null}
-          </>
-        )}
+          </View>
+          <View className={column}>
+            {activity ? (
+              <PlanActivity query={activity} account={account} now={now} details={details} />
+            ) : (
+              <PlanDetails lines={details} />
+            )}
+          </View>
+        </View>
       </ScrollView>
     </SettingsScreen>
   );

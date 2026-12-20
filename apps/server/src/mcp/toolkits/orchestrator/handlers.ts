@@ -2,7 +2,13 @@ import * as MonitorMcpService from "../../MonitorMcpService.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- one id for a link send without a clientRequestId.
 import * as NodeCrypto from "node:crypto";
 import {
+  type ApiKeyError,
+  type ProjectKeyAccess,
   type CommandId,
+  assignedProjectKey,
+  requestedKeyProvider,
+  suggestedKeyProvider,
+  type ThreadMetadataMcpUpdateInput,
   MessageId,
   NodeId,
   OrchestratorMcpFailure,
@@ -28,9 +34,14 @@ import {
   remoteLinkIdOf,
 } from "../../../orchestration-v2/ThreadLinks.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import { hasLocalThreadAncestry } from "../../threadAccess.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import { MergeTaskToolkit, OrchestratorToolkit } from "./tools.ts";
 import * as ApiKeyStore from "../../../secrets/ApiKeyStore.ts";
+import { commandDenied } from "../../../secrets/ChatKeyScope.ts";
+import type { ProjectCaller } from "../../../secrets/ProjectCommands.ts";
+import { inScope } from "../../../secrets/ProjectAccess.ts";
+import { projectChoice, projectListing, projectTarget } from "../../../secrets/ProjectKeys.ts";
 import { requireThreadScope } from "../../McpInvocationContext.ts";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
@@ -43,6 +54,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as MergeTaskMcpService from "../../MergeTaskMcpService.ts";
+import { requestAgentQueueWithTarget } from "../../requestAgentQueue.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 import { offerOverviewAction } from "../../../overview/OverviewActions.ts";
 import * as TeamBoard from "../../../teamBoard/TeamBoard.ts";
@@ -90,12 +102,83 @@ const sendToRemoteLink = (
     } satisfies OrchestratorMcpThreadSendResult;
   });
 
-const includeSharedApiKeys = (threadId: ThreadId) =>
+const privateKeyCaller = (scope: McpInvocationContext.McpInvocationScope) =>
   Effect.gen(function* () {
+    const denied = () =>
+      new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message:
+          "Use a private chat on this computer to request or use credentials. A local lead can do this for a remote task.",
+      });
+    if (scope.arrivedThroughProxy || scope.client || !scope.thread) return yield* denied();
     const threads = yield* ThreadManagementService.ThreadManagementService;
-    const shell = yield* threads.getThreadShell(threadId).pipe(Effect.option);
-    if (Option.isNone(shell) || shell.value === null) return false;
-    return !(yield* callerThreadAccess(threads, shell.value)).restricted;
+    const shell = yield* threads.getThreadShell(scope.thread.threadId).pipe(Effect.option);
+    if (
+      Option.isNone(shell) ||
+      shell.value === null ||
+      !(yield* hasLocalThreadAncestry(threads, shell.value)) ||
+      (yield* callerThreadAccess(threads, shell.value)).restricted
+    )
+      return yield* denied();
+    return { ...scope.thread, projectId: shell.value.projectId };
+  });
+
+// A paired child may use an inherited grant. It cannot create a new
+// approval or request arbitrary secrets on behalf of a remote parent.
+const commandCaller = (scope: McpInvocationContext.McpInvocationScope) =>
+  Effect.gen(function* () {
+    if (scope.arrivedThroughProxy || scope.client || !scope.thread) return yield* commandDenied();
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    if (!service.keyCaller) return yield* commandDenied();
+    return yield* service.keyCaller(scope);
+  });
+
+/** An agent sees only an error's fields, so this one carries its next step. */
+const explainNoProvider = <A, R>(effect: Effect.Effect<A, ApiKeyError, R>) =>
+  effect.pipe(
+    Effect.catchIf(
+      (error) => error.reason === "no_provider",
+      (error) =>
+        Effect.fail(
+          new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+        ),
+    ),
+  );
+
+const askAccess = (
+  scope: McpInvocationContext.McpInvocationScope,
+  caller: ProjectCaller,
+  access: ProjectKeyAccess,
+) =>
+  Effect.gen(function* () {
+    if (caller.peerGrants) return yield* commandDenied();
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const otherRoot =
+      access.repo && access.keys.some((k) => !k.once) && caller.peerRoot
+        ? yield* Effect.promise(caller.peerRoot)
+        : undefined;
+    const result = yield* service.requestSecret(scope, {
+      label: "Key access · " + access.keys.map((k) => k.title).join(", "),
+      reason: "Use saved keys in commands.",
+      apiKey: {
+        name: access.keys[0]!.name,
+        access:
+          otherRoot && access.repo ? { ...access, repo: { ...access.repo, otherRoot } } : access,
+      },
+    });
+    if (result.status !== "asked")
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "The access card could not be opened.",
+      });
+    return {
+      ...result,
+      // A subagent's card closes when its task finishes, and an approval in a
+      // lead's chat already covers that lead's subagents.
+      note: caller.ancestors?.length
+        ? "The owner has the access card. It closes if this task finishes before they answer. Keep working on what you can; their reply arrives as a message. If you finish first, tell your lead which keys you need: an approval in its chat also covers its subagents."
+        : "The owner has the access card. Wait for their reply before preparing this command again.",
+    };
   });
 
 const withBoardCompletion = (
@@ -109,6 +192,50 @@ const withBoardCompletion = (
     return note
       ? { ...result, notice: result.notice ? `${result.notice}\n${note}` : note }
       : result;
+  });
+
+const updateThread = (input: ThreadMetadataMcpUpdateInput) =>
+  Effect.gen(function* () {
+    const scope = yield* McpInvocationContext.McpInvocationContext;
+    if (
+      input.action === "list_queued" ||
+      input.action === "cancel_queued" ||
+      input.action === "steer_queued"
+    ) {
+      const ref = input.threadId ?? scope.thread?.threadId;
+      if (ref === undefined)
+        return yield* new OrchestratorMcpFailure({
+          code: "target_required",
+          message: "Pass the threadId of the receiving chat.",
+        });
+      const { threadId: target, result: queue } = yield* requestAgentQueueWithTarget({
+        threadId: ref,
+        action:
+          input.action === "list_queued"
+            ? "list"
+            : input.action === "cancel_queued"
+              ? "cancel"
+              : "promote_to_steer",
+        ...(input.runId === undefined ? {} : { queuedRunId: input.runId }),
+        ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
+        ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+      });
+      if (input.action === "list_queued" && "items" in queue)
+        return { action: input.action, threadId: target, ...queue };
+      if (input.action !== "list_queued" && input.runId !== undefined && "sequence" in queue)
+        return {
+          action: input.action,
+          threadId: target,
+          runId: input.runId,
+          sequence: queue.sequence,
+        };
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: "Unexpected queue response.",
+      });
+    }
+    const service = yield* ThreadMetadataMcpService.ThreadMetadataMcpService;
+    return yield* service.update(scope, input);
   });
 
 const handlers = {
@@ -201,41 +328,56 @@ const handlers = {
       return yield* service.council(scope, input);
     }),
   ),
-  task_status: McpToolAccess.actsAsCaller(({ taskId, grades, summaryOffset, waitForChangeMs }) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const feedback = yield* service.gradeTasks(scope, grades);
-      const status = compactDelegateTaskResult(
-        yield* service.taskStatus(scope, taskId, waitForChangeMs),
-        summaryOffset,
-      );
-      const rated =
-        feedback.saved > 0 &&
-        !feedback.skipped.some((entry) => entry.taskId === taskId) &&
-        Array.isArray(grades) &&
-        grades.some(
-          (grade: unknown) =>
-            grade !== null &&
-            typeof grade === "object" &&
-            "taskId" in grade &&
-            grade.taskId === taskId,
+  task_status: McpToolAccess.actsAsCaller(
+    ({ taskId, team, grades, summaryOffset, waitForChangeMs }) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const invalid = (message: string) =>
+          Effect.fail(new OrchestratorMcpFailure({ code: "invalid_request", message }));
+        if (team !== undefined && team !== false) {
+          // A team page is a snapshot: no report text and no wait.
+          if (taskId !== undefined || summaryOffset !== undefined || waitForChangeMs !== undefined)
+            return yield* invalid(
+              "team lists every direct child; omit taskId, summaryOffset and waitForChangeMs.",
+            );
+          const feedback = yield* service.gradeTasks(scope, grades);
+          const page = yield* service.taskTeamStatus(scope, team === true ? 0 : team);
+          return feedback.skipped.length ? { ...page, grades: feedback } : page;
+        }
+        if (taskId === undefined)
+          return yield* invalid("Pass taskId, or team:true for every child.");
+        const feedback = yield* service.gradeTasks(scope, grades);
+        const status = compactDelegateTaskResult(
+          yield* service.taskStatus(scope, taskId, waitForChangeMs),
+          summaryOffset,
         );
-      // A skipped grade is not evidence that the caller read the report.
-      const {
-        summary: _readSummary,
-        latestTerminalSummary: _readTerminalSummary,
-        nextSummaryOffset: _nextSummaryOffset,
-        ...withoutResult
-      } = status;
-      const result =
-        rated && (summaryOffset === undefined || status.summary === undefined)
-          ? withoutResult
-          : status;
-      const withNotice =
-        summaryOffset === undefined ? yield* withBoardCompletion(scope, result) : result;
-      return feedback.skipped.length ? { ...withNotice, grades: feedback } : withNotice;
-    }),
+        const rated =
+          feedback.saved > 0 &&
+          !feedback.skipped.some((entry) => entry.taskId === taskId) &&
+          Array.isArray(grades) &&
+          grades.some(
+            (grade: unknown) =>
+              grade !== null &&
+              typeof grade === "object" &&
+              "taskId" in grade &&
+              grade.taskId === taskId,
+          );
+        // A skipped grade is not evidence that the caller read the report.
+        const {
+          summary: _readSummary,
+          latestTerminalSummary: _readTerminalSummary,
+          nextSummaryOffset: _nextSummaryOffset,
+          ...withoutResult
+        } = status;
+        const result =
+          rated && (summaryOffset === undefined || status.summary === undefined)
+            ? withoutResult
+            : status;
+        const withNotice =
+          summaryOffset === undefined ? yield* withBoardCompletion(scope, result) : result;
+        return feedback.skipped.length ? { ...withNotice, grades: feedback } : withNotice;
+      }),
   ),
   task_cancel: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
@@ -337,12 +479,72 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const keyStore = yield* ApiKeyStore.ApiKeyStore;
+      if (input.provider !== undefined && !requestedKeyProvider(input.name, input.provider))
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Use a known provider variable that fits the name, e.g. OPENROUTER_API_KEY.",
+        });
+      const provider = input.provider ?? suggestedKeyProvider(input.name);
+      const session = keyStore.projectCommands ? yield* commandCaller(scope) : undefined;
+      const caller = session ? { threadId: session.thread } : yield* privateKeyCaller(scope);
+      const available = yield* keyStore.list(caller.threadId);
+      const found = projectChoice(available, input.name);
+      // A key saved without a provider has nowhere to go. A new card records one.
+      const match =
+        found &&
+        (provider === undefined ||
+          projectTarget(found, session?.chat.device ?? keyStore.peer?.machine))
+          ? found
+          : undefined;
+      if (session && match && keyStore.projectCommands) {
+        const permission = yield* explainNoProvider(
+          keyStore.projectCommands.request(session, [input.name], false),
+        );
+        if (permission.access) return yield* askAccess(scope, session, permission.access);
+        return {
+          status: "api_key_saved" as const,
+          note: "Approved. Use prepare_api_key in this chat.",
+        };
+      }
+      if (session?.peerGrants) return yield* commandDenied();
+      const projectKey = match && assignedProjectKey(match);
+      if (
+        match &&
+        projectKey &&
+        projectTarget(match, keyStore.peer?.machine) &&
+        keyStore.canUseProjectKey &&
+        (yield* keyStore.canUseProjectKey(input.name, match.id, caller.threadId))
+      ) {
+        return {
+          status: "api_key_saved" as const,
+          note: `Project key ready. Use prepare_api_key with ${input.name}.`,
+        };
+      }
+      // Rotating older entries preserves their original machine scope.
+      const paired = keyStore.peer?.machine;
+      const syncSupported =
+        (paired === "Mac" || paired === "Remote") &&
+        (yield* keyStore.list().pipe(
+          Effect.map(
+            (rows) =>
+              !rows.some(
+                (row) =>
+                  row.scope === "all" &&
+                  row.name === input.name &&
+                  (row.macManaged || (paired === "Remote" && !row.devices)),
+              ),
+          ),
+          Effect.orElseSucceed(() => false),
+        ));
       const result = yield* service.requestSecret(scope, {
         label: input.label,
         reason: input.reason,
         ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
         apiKey: {
+          ...(syncSupported ? { syncSupported: true as const } : {}),
           name: input.name,
+          ...(provider === undefined ? {} : { provider }),
           ...(input.suggestedScope === undefined ? {} : { suggestedScope: input.suggestedScope }),
           ...(input.suggestedExpiresAt === undefined
             ? {}
@@ -362,11 +564,24 @@ const handlers = {
         "list_api_keys",
       );
       const store = yield* ApiKeyStore.ApiKeyStore;
-      const includeShared = yield* includeSharedApiKeys(scope.thread.threadId);
-      const items = yield* includeShared
-        ? store.list(scope.thread.threadId)
-        : store.list(scope.thread.threadId, { includeShared: false });
-      return { keys: items.map(({ name, scope, expiresAt }) => ({ name, scope, expiresAt })) };
+      const session = store.projectCommands ? yield* commandCaller(scope) : undefined;
+      if (!session) yield* privateKeyCaller(scope);
+      const items = yield* store.list(scope.thread.threadId);
+      return {
+        keys: projectListing(
+          session?.peerGrants
+            ? items.filter(
+                (item) =>
+                  item.projectPermissions?.some((p) => inScope(p, session)) ||
+                  items.some((k) =>
+                    k.projectPermissions?.some(
+                      (p) => p.partnerId === item.id && inScope(p, session),
+                    ),
+                  ),
+              )
+            : items,
+        ),
+      };
     }),
   ),
   prepare_api_key: McpToolAccess.actsAsCaller((input) =>
@@ -381,6 +596,63 @@ const handlers = {
           code: "invalid_request",
           message: "Pass either name (one key) or names (several keys).",
         });
+      const store = yield* ApiKeyStore.ApiKeyStore;
+      if (input.connect) {
+        yield* privateKeyCaller(scope);
+        const { args, publicOptions, ...proposal } = input.connect;
+        const key = input.name
+          ? projectChoice(
+              (yield* store.list()).filter((row) => row.scope === "all"),
+              input.name,
+            )
+          : undefined;
+        if (!key || key.scope !== "all" || input.names || !store.propose)
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Connect one all-chat key by name.",
+          });
+        const connection = yield* store.propose(key.id, proposal, args ?? [], publicOptions);
+        const { device, tool, kind } = connection;
+        const managed = kind === "mcp" || kind === "harness" || kind === "api";
+        const installedCli =
+          device === store.peer?.machine
+            ? (yield* store.secretRunCommand).replace(/ run$/, " exec")
+            : "t3 secret exec";
+        const launch =
+          kind === "api"
+            ? "Use prepare_api_key again for an approved provider request."
+            : managed
+              ? "Applied on the next tool launch, once the destination has synced."
+              : `${installedCli} --kind ${kind} --tool ${tool} -- <command> [args...]`;
+        return {
+          proposed: { device, tool },
+          launch: "Pending in Settings → API keys. After approval, " + launch,
+        };
+      }
+      if (store.projectCommands) {
+        const session = yield* commandCaller(scope);
+        const permission = yield* explainNoProvider(
+          store.projectCommands.request(session, names, true),
+        );
+        if (permission.access) {
+          const { status, note } = yield* askAccess(scope, session, permission.access);
+          return { status, note };
+        }
+        if (!permission.ticket)
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "No access for this command.",
+          });
+        const cli = (yield* store.secretRunCommand).replace(/ run$/, " project");
+        return {
+          command:
+            cli +
+            " --ticket '" +
+            permission.ticket +
+            "' -- <command> [args...]  # Run once on this computer. SDK variables are set for this command.",
+        };
+      }
+      const caller = yield* privateKeyCaller(scope);
       const serverOption = yield* Effect.serviceOption(HttpServer.HttpServer);
       if (Option.isNone(serverOption))
         return yield* new OrchestratorMcpFailure({
@@ -402,28 +674,42 @@ const handlers = {
           message:
             "API key shell access requires the server to listen on loopback or a wildcard address.",
         });
-      const store = yield* ApiKeyStore.ApiKeyStore;
-      const includeShared = yield* includeSharedApiKeys(scope.thread.threadId);
       const endpoint = `http://${host === "::1" ? "[::1]" : host}:${server.address.port}/mcp/api-key`;
       const cli = yield* store.secretRunCommand;
+      const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const current =
+        Option.isSome(projects) && caller.projectId
+          ? yield* projects.value
+              .getById(caller.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()))
+          : Option.none();
+      const project = Option.isSome(current)
+        ? { id: caller.projectId, name: current.value.title }
+        : undefined;
+      const items = yield* store.list(caller.threadId);
       // One single-use ticket per name; a batch never shares or widens a ticket.
       const commands = yield* Effect.forEach(names, (name) =>
         Effect.gen(function* () {
-          const ticket = yield* includeShared
-            ? store.prepare(name, scope.thread.threadId)
-            : store.prepare(name, scope.thread.threadId, { includeShared: false });
+          const item = projectChoice(items, name);
+          const ticket = yield* store.prepare(name, scope.thread.threadId, {
+            project,
+            expectedId: item?.id,
+          });
           return {
             name,
-            command: `${cli} --endpoint '${endpoint}' --ticket '${ticket}' --env ${name} -- <command> [args...]`,
+            command: `${cli} --endpoint '${endpoint}' --ticket '${ticket}' --env ${name} -- <command> [args...]  # One request to $SSHCODE_API_BASE with the local token in ${name}.`,
           };
         }),
       );
-      return input.names === undefined ? { command: commands[0]!.command } : { commands };
+      if (input.names !== undefined) return { commands };
+      const first = commands[0]!;
+      return { command: first.command };
     }),
   ),
   request_secret: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
+      yield* privateKeyCaller(scope);
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.requestSecret(scope, input);
     }),
@@ -452,14 +738,10 @@ const handlers = {
       return yield* service.readThread(scope, input);
     }),
   ),
-  t3_thread_update: McpToolAccess.writesThreads(
-    (input) => [input.threadId],
-    (input) =>
-      Effect.gen(function* () {
-        const scope = yield* McpInvocationContext.McpInvocationContext;
-        const service = yield* ThreadMetadataMcpService.ThreadMetadataMcpService;
-        return yield* service.update(scope, input);
-      }),
+  t3_thread_update: McpToolAccess.either(
+    (input) => input.action === "list_queued",
+    McpToolAccess.reads(updateThread),
+    McpToolAccess.writesThreads((input) => [input.threadId], updateThread),
   ),
   t3_thread_send: McpToolAccess.writesThreads(
     (input) => [input.threadId],

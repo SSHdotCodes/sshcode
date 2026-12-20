@@ -97,6 +97,7 @@ export function ModelMentionChip(props: {
     <ContextChip kind="model" data-markdown-copy={props.source} aria-label={`Model ${label}`}>
       {presentation ? (
         <ProviderInstanceIcon
+          model={props.model}
           driverKind={presentation.driverKind}
           displayName={presentation.providerDisplayName}
           acpRegistryAgentId={presentation.acpRegistryAgentId}

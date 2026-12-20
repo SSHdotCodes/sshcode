@@ -428,6 +428,7 @@ it.effect(
         }),
     } as unknown as ElectronApp.ElectronApp["Service"];
     const electronWindow = {
+      main: Effect.succeed(Option.some(window)),
       currentMainOrFirst: Effect.succeed(Option.some(window)),
       reveal: () => Effect.sync(() => revealed.resolve()),
     } as unknown as ElectronWindow.ElectronWindow["Service"];
@@ -674,6 +675,7 @@ it.effect(
         }),
     } as unknown as ElectronApp.ElectronApp["Service"];
     const electronWindow = {
+      main: Effect.sync(() => currentWindow),
       currentMainOrFirst: Effect.sync(() => currentWindow),
       reveal: () =>
         Effect.sync(() => {

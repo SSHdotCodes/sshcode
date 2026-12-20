@@ -1,4 +1,5 @@
 import type { AutoModelFeedback, ModelSelection, ServerProvider } from "@t3tools/contracts";
+import { autoCandidateState } from "@t3tools/shared/autoModel/recommendAutoModel";
 import type { TaskDifficulty } from "@t3tools/shared/autoModel/classifyTaskDifficulty";
 import type {
   AutoModelCandidate,
@@ -22,6 +23,7 @@ export interface AutoModelDraftState {
   readonly difficulty: TaskDifficulty | null;
   readonly recommendation: AutoModelRecommendation | null;
   readonly shown: boolean;
+  readonly manualPick?: boolean;
   readonly accepted: boolean;
   readonly dismissed: boolean;
 }
@@ -40,7 +42,8 @@ export const EMPTY_AUTO_MODEL_DRAFT: AutoModelDraftState = {
  * prompt is judged against, so Auto still suggests when the task wants the other kind.
  */
 export function autoModelAfterManualPick(state: AutoModelDraftState): AutoModelDraftState {
-  return state.difficulty === null || state.dismissed ? state : { ...state, dismissed: true };
+  if (state.difficulty === null || state.manualPick) return state;
+  return { ...state, dismissed: true, ...(state.shown ? { manualPick: true } : {}) };
 }
 
 /**
@@ -76,6 +79,7 @@ export function sameAutoModelRecommendation(
   return (
     a.tier === b.tier &&
     a.label === b.label &&
+    a.reason === b.reason &&
     selectionKey(a.selection) === selectionKey(b.selection)
   );
 }
@@ -111,7 +115,7 @@ export function autoModelOutcome(
   state: AutoModelDraftState | undefined,
 ): Pick<
   AutoModelFeedback,
-  "suggestedTier" | "confidence" | "suggestedModel" | "shown" | "accepted"
+  "suggestedTier" | "confidence" | "suggestedModel" | "shown" | "accepted" | "manualPick"
 > {
   return {
     suggestedTier: state?.difficulty?.tier ?? null,
@@ -122,6 +126,7 @@ export function autoModelOutcome(
           instanceId: state.recommendation.selection.instanceId as ModelSelection["instanceId"],
         }
       : null,
+    ...(state?.manualPick ? { manualPick: true } : {}),
     shown: state?.shown ?? false,
     accepted: state?.accepted ?? false,
   };
@@ -164,6 +169,9 @@ export function autoModelCandidates(input: {
       {
         selection,
         key,
+        defaultEffortId: option.capabilities?.optionDescriptors?.find(
+          (d) => d.type === "select" && d.effortSource,
+        )?.id,
         label: option.label,
         quality,
         available: canRunWork(provider) && option.isUnavailable !== true,
@@ -199,7 +207,7 @@ export function autoModelEvidenceKey(
 ): string {
   const fallbacks = autoModelFallbacks(picks);
   return [
-    candidates.length,
+    autoCandidateState(candidates),
     selectionKey(fallbacks.quality),
     selectionKey(fallbacks.speed),
     selectionKey(fallbacks.frugal),
@@ -207,5 +215,6 @@ export function autoModelEvidenceKey(
 }
 
 export function autoModelSuggestionText(recommendation: AutoModelRecommendation): string {
+  if (recommendation.reason) return `Use ${recommendation.label} · ${recommendation.reason}`;
   return `${recommendation.tier === "fast" ? "Simple task" : "Needs more power"} · use ${recommendation.label}`;
 }

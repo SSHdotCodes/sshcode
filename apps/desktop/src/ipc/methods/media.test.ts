@@ -20,20 +20,48 @@ afterEach(async () => {
 });
 
 describe("desktop media ipc", () => {
-  it("requires the exact main web contents and main frame", () => {
-    const main = { webContents: { id: 7, mainFrame: {} } };
+  it("requires the exact main web contents, main frame, and trusted origin", () => {
+    const frame = { url: "t3code://app/chat", isDestroyed: () => false };
+    const main = {
+      isDestroyed: () => false,
+      webContents: { id: 7, mainFrame: frame, isDestroyed: () => false },
+    };
     expect(
       isTrustedMediaSender(
         { sender: main.webContents, senderFrame: main.webContents.mainFrame },
         main,
+        "t3code://app/",
       ),
     ).toBe(true);
     expect(
+      isTrustedMediaSender(
+        { sender: main.webContents, senderFrame: main.webContents.mainFrame },
+        main,
+        "t3code-dev://app/",
+      ),
+    ).toBe(false);
+    expect(
       isTrustedMediaSender({ sender: { id: 7 }, senderFrame: main.webContents.mainFrame }, main),
     ).toBe(false);
-    expect(isTrustedMediaSender({ sender: main.webContents, senderFrame: {} }, main)).toBe(false);
+    expect(
+      isTrustedMediaSender(
+        { sender: main.webContents, senderFrame: { url: "t3code://app/" } },
+        main,
+      ),
+    ).toBe(false);
     expect(isTrustedMediaSender({ sender: main.webContents }, main)).toBe(false);
     expect(isTrustedMediaSender(undefined, main)).toBe(false);
+    const untrustedFrame = { url: "file:///tmp/evil.html", isDestroyed: () => false };
+    const driftedMain = {
+      isDestroyed: () => false,
+      webContents: { id: 7, mainFrame: untrustedFrame, isDestroyed: () => false },
+    };
+    expect(
+      isTrustedMediaSender(
+        { sender: driftedMain.webContents, senderFrame: untrustedFrame },
+        driftedMain,
+      ),
+    ).toBe(false);
   });
   it("rejects invalid payloads and bounds the materialized bytes", () => {
     expect(
@@ -61,8 +89,10 @@ describe("desktop media ipc", () => {
     Effect.gen(function* () {
       const store = yield* Effect.promise(() => DesktopMediaStore.create());
       stores.push(store);
+      const mainFrame = { url: "t3code://app/chat", isDestroyed: () => false };
       const main = {
-        webContents: { id: 7, mainFrame: {} },
+        isDestroyed: () => false,
+        webContents: { id: 7, mainFrame, isDestroyed: () => false },
         previewFile: vi.fn(),
         closeFilePreview: vi.fn(),
       };
@@ -75,7 +105,7 @@ describe("desktop media ipc", () => {
         mimeType: "image/png",
         bytes: new Uint8Array([1, 2, 3]),
       };
-      const wrongFrame = { sender: main.webContents, senderFrame: {} };
+      const wrongFrame = { sender: main.webContents, senderFrame: { url: "t3code://app/chat" } };
       const valid = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
       const denied = yield* methods.prepare
         .handler(input, wrongFrame)

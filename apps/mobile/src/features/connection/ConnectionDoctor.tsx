@@ -12,6 +12,8 @@ import { Alert, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { environmentCatalog } from "../../connection/catalog";
 import { relayEnvironmentDiscovery } from "../../state/relay";
+import { environmentSession } from "../../state/session";
+import { AddThisPhone } from "../cloud/AddThisPhone";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatSettingsStatusDate } from "../settings/lib/settingsStatusDate";
 import { SettingsActionRow } from "../settings/components/SettingsActionRow";
@@ -34,6 +36,8 @@ export function ConnectionDoctor({ environmentId }: { readonly environmentId: En
     environmentCatalog.stopConnectingWithoutEncryption,
     "use encryption again",
   );
+  // Owner rights as the live connection itself says, never a cached config's.
+  const ownerAccess = useAtomValue(environmentSession.ownerAccessAtom(environmentId));
   const state = Option.getOrElse(AsyncResult.value(stateResult), () => AVAILABLE_CONNECTION_STATE);
   const discovered = discovery.environments.get(environmentId);
   const relayStatus =
@@ -81,7 +85,7 @@ export function ConnectionDoctor({ environmentId }: { readonly environmentId: En
             onPress={() =>
               Alert.alert(
                 "Connect without encryption?",
-                "The encrypted connection didn't work. Without it, the T3 Connect relay can read this connection until you turn encryption back on.",
+                "The encrypted connection didn't work. Without it, the T3 Connect relay or the network in between can read this connection until you turn encryption back on.",
                 [
                   { text: "Cancel", style: "cancel" },
                   {
@@ -102,6 +106,19 @@ export function ConnectionDoctor({ environmentId }: { readonly environmentId: En
           />
         ) : null}
       </SettingsSection>
+      {ownerAccess === "owner" || ownerAccess === "t3-connect" ? (
+        <SettingsSection title="Owner access">
+          <View className="gap-2 px-4 py-3">
+            {ownerAccess === "owner" ? (
+              <Text className="text-sm text-foreground-muted">
+                This phone has full owner rights on this computer.
+              </Text>
+            ) : (
+              <AddThisPhone environmentId={environmentId} />
+            )}
+          </View>
+        </SettingsSection>
+      ) : null}
       {doctor === null ? null : (
         <SettingsSection title="Connection doctor">
           <View className="gap-1 px-4 py-3">

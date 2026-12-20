@@ -188,6 +188,7 @@ export type WebhookTriggerResult =
     }
   | { readonly _tag: "expired" };
 
+const encodeTaskColumn = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeTask = Schema.decodeUnknownEffect(ScheduledTask);
 const decodeTaskId = Schema.decodeUnknownOption(ScheduledTaskId);
 const decodeScheduleJson = Schema.decodeUnknownEffect(
@@ -526,7 +527,30 @@ export const layer = Layer.effect(
       yield* PubSub.publish(changesPubSub, undefined);
     });
 
-    const selectAllRows = () => sql<ScheduledTaskRow>`
+    const { webhooks } = durableState;
+    // Move legacy plaintext before serving any reads. The private writes
+    // finish first, so a failed migration leaves the original rows intact.
+    const migrateHooks = Effect.gen(function* () {
+      const rows = yield* sql<
+        Pick<ScheduledTaskRow, "task_id" | "webhook_token" | "webhook_secret">
+      >`
+        SELECT task_id, webhook_token, webhook_secret FROM scheduled_tasks
+        WHERE (webhook_token IS NOT NULL AND webhook_token NOT GLOB 'hook:v1:*')
+           OR (webhook_secret IS NOT NULL AND webhook_secret NOT GLOB 'hook:v1:*')
+      `;
+      for (const row of rows) {
+        const token = row.webhook_token?.startsWith("hook:v1:")
+          ? row.webhook_token
+          : yield* webhooks.protect(row.task_id, "token", row.webhook_token);
+        const secret = row.webhook_secret?.startsWith("hook:v1:")
+          ? row.webhook_secret
+          : yield* webhooks.protect(row.task_id, "signature", row.webhook_secret);
+        yield* sql`UPDATE scheduled_tasks SET webhook_token=${token}, webhook_secret=${secret} WHERE task_id=${row.task_id}`;
+      }
+    });
+    yield* sql.withTransaction(migrateHooks);
+    const selectAllRows = () =>
+      sql<ScheduledTaskRow>`
       SELECT
         task_id,
         title,
@@ -552,7 +576,7 @@ export const layer = Layer.effect(
         webhook_secret
       FROM scheduled_tasks
       ORDER BY updated_at DESC, task_id ASC
-    `;
+    `.pipe(Effect.flatMap(webhooks.read<ScheduledTaskRow>));
 
     // Strict decode for the API surface: a corrupt row is a visible error.
     const listRows = Effect.fn("ScheduledTaskService.listRows")(function* () {
@@ -561,7 +585,8 @@ export const layer = Layer.effect(
       return yield* Effect.forEach(rows, (row) => decodeRow(row, origin), { concurrency: 1 });
     });
 
-    const getRows = (id: ScheduledTaskId) => sql<ScheduledTaskRow>`
+    const getRows = (id: ScheduledTaskId) =>
+      sql<ScheduledTaskRow>`
       SELECT
         task_id,
         title,
@@ -587,7 +612,7 @@ export const layer = Layer.effect(
         webhook_secret
       FROM scheduled_tasks
       WHERE task_id = ${id}
-    `;
+    `.pipe(Effect.flatMap(webhooks.read<ScheduledTaskRow>));
 
     /** Load a task, returning `null` when it does not exist; real load/decode failures propagate. */
     const findTask = Effect.fn("ScheduledTaskService.findTask")(function* (id: ScheduledTaskId) {
@@ -669,7 +694,10 @@ export const layer = Layer.effect(
         readonly secretChanged: boolean;
       },
     ) =>
-      sql<{ task_id: string }>`
+      Effect.gen(function* () {
+        const token = yield* webhooks.protect(task.id, "token", webhook.token);
+        const secret = yield* webhooks.protect(task.id, "signature", webhook.secret);
+        return yield* sql<{ task_id: string }>`
         INSERT INTO scheduled_tasks (
           task_id,
           title,
@@ -699,11 +727,11 @@ export const layer = Layer.effect(
           ${task.title},
           ${task.prompt},
           ${task.enabled ? 1 : 0},
-          ${JSON.stringify(newOnceOccurrence ? { ...task.schedule, countedOnceRuns: {} } : task.schedule)},
+          ${encodeTaskColumn(newOnceOccurrence ? { ...task.schedule, countedOnceRuns: {} } : task.schedule)},
           ${task.projectId},
           ${task.threadId},
-          ${JSON.stringify(task.workspaceStrategy)},
-          ${JSON.stringify(task.accountPinned ? { ...task.modelSelection, accountPinned: true } : task.modelSelection)},
+          ${encodeTaskColumn(task.workspaceStrategy)},
+          ${encodeTaskColumn(task.accountPinned ? { ...task.modelSelection, accountPinned: true } : task.modelSelection)},
           ${task.runtimeMode},
           ${task.interactionMode},
           ${task.createdBy},
@@ -715,8 +743,8 @@ export const layer = Layer.effect(
           ${task.lastRunStatus},
           ${task.lastRunError},
           ${task.runCount},
-          ${webhook.token},
-          ${webhook.secret}
+          ${token},
+          ${secret}
         WHERE ${requireExisting ? 0 : 1} = 1
            OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
         ON CONFLICT (task_id)
@@ -751,15 +779,16 @@ export const layer = Layer.effect(
           END
         RETURNING task_id
       `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not save schedule task.", { taskId: task.id, cause }),
-        ),
-        Effect.flatMap((rows) =>
-          rows.length > 0
-            ? Effect.void
-            : taskError("Schedule task not found.", { taskId: task.id }),
-        ),
-      );
+          Effect.mapError((cause) =>
+            taskError("Could not save schedule task.", { taskId: task.id, cause }),
+          ),
+          Effect.flatMap((rows) =>
+            rows.length > 0
+              ? Effect.void
+              : taskError("Schedule task not found.", { taskId: task.id }),
+          ),
+        );
+      });
 
     const deleteRow = (id: ScheduledTaskId) =>
       sql
@@ -1642,7 +1671,7 @@ export const layer = Layer.effect(
         if (task.schedule.type !== "webhook") {
           return yield* taskError("Only webhook tasks have a URL token.", { taskId: input.id });
         }
-        const token = yield* newWebhookToken;
+        const token = yield* webhooks.protect(input.id, "token", yield* newWebhookToken);
         const now = yield* localNow;
         // Matching created_at keeps a rotation from landing on a task deleted
         // and recreated under the same id since it was loaded.

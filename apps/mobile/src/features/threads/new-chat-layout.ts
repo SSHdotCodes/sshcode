@@ -51,10 +51,23 @@ export function resolveNewChatLayout(input: {
     compactNewChatLayout,
     compactDashboard: input.showsDashboard && compactNewChatLayout,
     compactProjectHero,
-    editorMinHeight: compactNewChatLayout ? 40 : 72,
-    composerMinHeight: compactNewChatLayout ? 104 : 140,
     composerPaddingTop: compactNewChatLayout ? 12 : 14,
     heroSize: compactProjectHero ? compactProjectMascotSize : scratchHeroSize,
     heroViewportHeight: input.showsDashboard ? restingHeroHeight : null,
   };
+}
+
+/**
+ * The band the composer dock paints across the column behind its card. Over the iOS cloud it
+ * paints none, keyboard open or closed: only the card keeps its own fill, and the resting cloud
+ * shows behind it down to the keyboard. Android's sheet covers the cloud, so there the dock still
+ * hides the hero behind it while the cards are away.
+ */
+export function composerDockFill(input: {
+  readonly platform: string;
+  readonly showsBackdrop: boolean;
+  readonly showsDashboard: boolean;
+}) {
+  if (input.platform === "android") return input.showsDashboard ? null : "bg-sheet-solid";
+  return input.showsBackdrop ? null : "bg-sheet";
 }

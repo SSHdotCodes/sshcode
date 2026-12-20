@@ -24,6 +24,7 @@ import {
   ALL_ENVIRONMENTS_VALUE,
   ALL_PROJECTS_VALUE,
   environmentAxisValue,
+  formatScopeMachineList,
   projectAxisValue,
   selectEnvironmentAxis,
   selectProjectAxis,
@@ -55,7 +56,22 @@ export function SettingsScopeSentence() {
   const scope = useOptionalSettingsScope();
   const pathname = useLocation({ select: (location) => location.pathname });
   const { environments } = useEnvironments();
+  const privateLabel = usePrivacyLabel();
   if (scope === null || SETTINGS_DEVICE_ONLY_PATHS.has(pathname)) return null;
+  // A legacy checkout link names one environment without `machine`.
+  const acrossAll = !scope.search.machine && scope.scope.kind !== "checkout";
+  // "All environments" writes to the connected ones only; name them so the
+  // reach of a change is visible without opening the picker.
+  const reachedMachines =
+    acrossAll && !scope.singleEnvironment
+      ? scope.connectedEnvironments.map((environment) =>
+          privateLabel(
+            "Computer",
+            environment.environmentId,
+            settingsScopeEnvironmentLabel(environment, environments),
+          ),
+        )
+      : null;
   const props: SettingsScopeMenuProps = {
     value: scope.search,
     singleEnvironment: scope.singleEnvironment,
@@ -71,11 +87,11 @@ export function SettingsScopeSentence() {
         <ProjectScopeMenu {...props} />
       </span>
       <span className="flex min-w-0 items-center gap-1.5">
-        <span className="shrink-0">
-          {/* A legacy checkout link names one environment without `machine`. */}
-          {scope.search.machine || scope.scope.kind === "checkout" ? "on" : "across"}
-        </span>
+        <span className="shrink-0">{acrossAll ? "across" : "on"}</span>
         <EnvironmentScopeMenu {...props} />
+        {reachedMachines ? (
+          <span className="min-w-0 truncate">({formatScopeMachineList(reachedMachines)})</span>
+        ) : null}
       </span>
     </p>
   );

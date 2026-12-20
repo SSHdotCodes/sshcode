@@ -1,5 +1,6 @@
 import {
   agentBehaviorLevels,
+  ORCHESTRATION_V2_WS_METHODS,
   type EnvironmentId,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -27,7 +28,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import {
   createAtomCommandScheduler,
@@ -37,6 +38,7 @@ import {
   createEnvironmentRpcSubscriptionAtomFamily,
   createEnvironmentSubscriptionAtomFamily,
   createRuntimeCommand,
+  provideRpcPermissions,
   scheduleAtomCommandEffect,
 } from "./runtime.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
@@ -1486,6 +1488,23 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:scheduled-tasks:live",
       tag: WS_METHODS.scheduledTasksSubscribe,
     }),
+    threadCatchUp: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:thread-catch-up",
+      tag: ORCHESTRATION_V2_WS_METHODS.getThreadCatchUp,
+      staleTimeMs: 5 * 60_000,
+      revalidateOnReconnect: "stale",
+    }),
+    usageContributors: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:usage-contributors",
+      idleTtlMs: 0,
+      refreshIntervalMs: 60_000,
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetUsageContributors>) =>
+        Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+          requestGuarded(WS_METHODS.serverGetUsageContributors, input).pipe(
+            provideRpcPermissions(runtime, registry),
+          ),
+        ),
+    }),
     // A cold transcript scan is measured in seconds, so keep the result around
     // long enough that switching windows or re-rendering does not rescan.
     // Slow sources answer from cache first: that summary stays on screen, with
@@ -1494,6 +1513,7 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:thread-usage",
       tag: WS_METHODS.serverGetThreadUsage,
       staleTimeMs: 60_000,
+      revalidateOnRemount: true,
       revalidateOnReconnect: "stale",
       // Matches how long the server keeps one corpus: asking sooner only repeats it.
       refreshIntervalMs: 180_000,
@@ -1523,6 +1543,7 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:usage-summary",
       tag: WS_METHODS.serverGetUsageSummary,
       staleTimeMs: 60_000,
+      revalidateOnRemount: true,
       revalidateOnReconnect: "stale",
       refreshTrigger: ({ environmentId }) => usageScanSettingsAtom(environmentId),
       execute: (input, emit) =>
@@ -1549,11 +1570,6 @@ export function createServerEnvironmentAtoms<R, E>(
     resourceTelemetry: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:resource-telemetry",
       tag: WS_METHODS.subscribeResourceTelemetry,
-      idleTtlMs: 0,
-    }),
-    busyChats: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-      label: "environment-data:server:busy-chats",
-      tag: WS_METHODS.subscribeBusyChats,
       idleTtlMs: 0,
     }),
     resourceTelemetryHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -1753,9 +1769,34 @@ export function createServerEnvironmentAtoms<R, E>(
     }),
     apiKeys: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:server:api-keys",
+      idleTtlMs: 0,
       refreshIntervalMs: 60_000,
       execute: (_input: { readonly action: "list" }) =>
-        requestGuarded(WS_METHODS.apiKeysManage, { action: "list" }),
+        Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+          requestGuarded(WS_METHODS.apiKeysManage, { action: "list" }).pipe(
+            provideRpcPermissions(runtime, registry),
+          ),
+        ),
+    }),
+    saveApiKey: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:api-keys:save",
+      tag: WS_METHODS.apiKeysManage,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([
+            environmentId,
+            input.action === "save"
+              ? input.name
+              : input.action === "revoke-project"
+                ? input.approvalId
+                : null,
+          ]),
+      },
+    }),
+    connectApiKey: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:api-keys:connection",
+      tag: WS_METHODS.apiKeysManage,
     }),
     updateApiKeyExpiry: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:api-keys:update-expiry",
@@ -1764,6 +1805,52 @@ export function createServerEnvironmentAtoms<R, E>(
     deleteApiKey: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:api-keys:delete",
       tag: WS_METHODS.apiKeysManage,
+    }),
+    e2eDevices: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:e2e-devices",
+      idleTtlMs: 0,
+      refreshIntervalMs: 60_000,
+      execute: (_input: Record<string, never>) =>
+        Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+          requestGuarded(WS_METHODS.e2eDevicesList, {}).pipe(
+            provideRpcPermissions(runtime, registry),
+          ),
+        ),
+    }),
+    removeE2eDevice: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:e2e-devices:remove",
+      tag: WS_METHODS.e2eDevicesRemove,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.id]),
+      },
+    }),
+    ownerPhones: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:owner-phones",
+      idleTtlMs: 0,
+      refreshIntervalMs: 15_000,
+      execute: (_input: Record<string, never>) =>
+        Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+          requestGuarded(WS_METHODS.ownerPhonesList, {}).pipe(
+            provideRpcPermissions(runtime, registry),
+          ),
+        ),
+    }),
+    removeOwnerPhone: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:owner-phones:remove",
+      tag: WS_METHODS.ownerPhonesRemove,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.id]),
+      },
+    }),
+    startOwnerPhonePairing: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:owner-phones:start-pairing",
+      tag: WS_METHODS.ownerPhonesStartPairing,
+    }),
+    claimOwnerPhone: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:owner-phones:claim",
+      tag: WS_METHODS.ownerPhonesClaim,
     }),
     // Off the config lane: answering a card must not queue behind settings
     // edits. One answer per card at a time.
@@ -1795,6 +1882,10 @@ export function createServerEnvironmentAtoms<R, E>(
     getBenchmarkFeed: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:benchmark-feed",
       tag: WS_METHODS.serverGetBenchmarkFeed,
+    }),
+    getComposerPersonalWords: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:composer-personal-words",
+      tag: WS_METHODS.composerPersonalWords,
     }),
     getXPostPreview: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:x-post-preview",

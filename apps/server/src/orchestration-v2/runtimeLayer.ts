@@ -35,6 +35,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as WarmWorktreePool from "../project/WarmWorktreePool.ts";
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as CheckpointCaptureService from "./CheckpointCaptureService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
@@ -196,6 +197,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
   Layer.provide(TerminalHandoffState.layer),
   Layer.provide(
     Layer.mergeAll(
+      BackgroundCompactionService.layer,
       layerThreadWorktreeRestore,
       layerHandoffBriefsProvided,
       GitVcsDriver.layer,
@@ -255,6 +257,7 @@ const layerRunFinalizationServiceProvided = RunFinalizationService.layer.pipe(
 const layerOrchestratorProvided = Orchestrator.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      BackgroundCompactionService.layer,
       layerCheckpointServiceProvided,
       CommandPolicy.layer,
       layerStores,
@@ -347,7 +350,7 @@ const layerThreadLifecycleProvided = ThreadLifecycleService.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
 const layerSecretRequestsProvided = SecretRequests.layer.pipe(
-  Layer.provide(layerThreadManagementProvided),
+  Layer.provide(Layer.merge(layerThreadManagementProvided, layerProjectService)),
 );
 const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
   Layer.provide(
@@ -426,6 +429,7 @@ const layerSideChatServiceProvided = SideChatService.layer.pipe(
 );
 
 export const layer = Layer.mergeAll(
+  BackgroundCompactionService.layer,
   layerEventSinkProvided,
   layerCommandOutputHubProvided,
   layerOrchestratorProvided,

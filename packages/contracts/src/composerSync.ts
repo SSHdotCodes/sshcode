@@ -38,6 +38,12 @@ export const WriteDraft = Schema.Struct({
 });
 export type WriteDraft = typeof WriteDraft.Type;
 
+/** Words the owner types, counted from their own sent messages, for composer autocorrect. */
+export const ComposerPersonalWords = Schema.Struct({
+  words: Schema.Array(Schema.Struct({ word: Schema.String, count: Schema.Number })),
+});
+export type ComposerPersonalWords = typeof ComposerPersonalWords.Type;
+
 export class DraftSyncError extends Schema.TaggedError<DraftSyncError>()("DraftSyncError", {
   message: Schema.String,
 }) {}

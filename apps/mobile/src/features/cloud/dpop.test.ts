@@ -32,9 +32,22 @@ vi.mock("expo-crypto", () => ({
 }));
 
 const secureStore = new Map<string, string>();
+const secureStoreOptions: Array<unknown> = [];
+let secureStoreLocked = false;
 vi.mock("expo-secure-store", () => ({
-  getItemAsync: (key: string) => Promise.resolve(secureStore.get(key) ?? null),
-  setItemAsync: (key: string, value: string) => {
+  WHEN_UNLOCKED_THIS_DEVICE_ONLY: 5,
+  getItemAsync: (key: string, options?: unknown) => {
+    secureStoreOptions.push({ op: "get", key, options });
+    if (secureStoreLocked) {
+      return Promise.reject(new Error("Protected data unavailable"));
+    }
+    return Promise.resolve(secureStore.get(key) ?? null);
+  },
+  setItemAsync: (key: string, value: string, options?: unknown) => {
+    secureStoreOptions.push({ op: "set", key, options });
+    if (secureStoreLocked) {
+      return Promise.reject(new Error("Protected data unavailable"));
+    }
     secureStore.set(key, value);
     return Promise.resolve();
   },
@@ -74,21 +87,98 @@ describe("mobile DPoP", () => {
     }).pipe(Effect.provide(Dpop.layer)),
   );
 
-  it.effect("persists and reuses the installation proof key", () =>
-    Effect.gen(function* () {
-      secureStore.clear();
-      const first = yield* loadOrCreateDpopProofKeyPair();
-      const second = yield* loadOrCreateDpopProofKeyPair();
+  it.effect(
+    "persists and reuses the installation proof key with unlocked device-only Keychain access",
+    () =>
+      Effect.gen(function* () {
+        secureStoreLocked = false;
+        secureStore.clear();
+        secureStoreOptions.length = 0;
+        const first = yield* loadOrCreateDpopProofKeyPair();
+        const second = yield* loadOrCreateDpopProofKeyPair();
 
-      expect(second.thumbprint).toBe(first.thumbprint);
-      expect(second.privateJwk).toEqual(first.privateJwk);
-      const persisted = JSON.parse(secureStore.get("t3code.cloud.dpop-proof-key")!) as {
-        readonly verified?: boolean;
-        readonly thumbprint?: string;
-      };
-      expect(persisted.verified).toBe(true);
-      expect(persisted.thumbprint).toBe(first.thumbprint);
-    }).pipe(Effect.provide(Dpop.layer)),
+        expect(second.thumbprint).toBe(first.thumbprint);
+        expect(second.privateJwk).toEqual(first.privateJwk);
+        const persisted = JSON.parse(secureStore.get("t3code.cloud.dpop-proof-key")!) as {
+          readonly verified?: boolean;
+          readonly thumbprint?: string;
+          readonly deviceOnly?: boolean;
+          readonly accessibility?: string;
+        };
+        expect(persisted.verified).toBe(true);
+        expect(persisted.thumbprint).toBe(first.thumbprint);
+        expect(persisted.deviceOnly).toBe(true);
+        expect(persisted.accessibility).toBe("when-unlocked-this-device-only");
+        expect(secureStoreOptions).toContainEqual({
+          op: "set",
+          key: "t3code.cloud.dpop-proof-key",
+          options: { keychainAccessible: 5 },
+        });
+      }).pipe(Effect.provide(Dpop.layer)),
+  );
+
+  it.effect(
+    "migrates legacy and AFU stored DPoP keys to WHEN_UNLOCKED_THIS_DEVICE_ONLY without rotating",
+    () =>
+      Effect.gen(function* () {
+        secureStoreLocked = false;
+        secureStore.clear();
+        secureStoreOptions.length = 0;
+        const generated = yield* generateDpopProofKeyPair();
+        secureStore.set(
+          "t3code.cloud.dpop-proof-key",
+          JSON.stringify({
+            ...generated.privateJwk,
+            verified: true,
+            thumbprint: generated.thumbprint,
+            deviceOnly: true,
+          }),
+        );
+
+        const loaded = yield* loadOrCreateDpopProofKeyPair();
+        yield* Effect.promise(() => Promise.resolve());
+
+        expect(loaded.thumbprint).toBe(generated.thumbprint);
+        expect(loaded.privateJwk).toEqual(generated.privateJwk);
+        expect(secureStoreOptions).toContainEqual({
+          op: "set",
+          key: "t3code.cloud.dpop-proof-key",
+          options: { keychainAccessible: 5 },
+        });
+        const upgraded = JSON.parse(secureStore.get("t3code.cloud.dpop-proof-key")!) as {
+          readonly deviceOnly?: boolean;
+          readonly accessibility?: string;
+        };
+        expect(upgraded.deviceOnly).toBe(true);
+        expect(upgraded.accessibility).toBe("when-unlocked-this-device-only");
+      }).pipe(Effect.provide(Dpop.layer)),
+  );
+
+  it.effect(
+    "fails locked DPoP key reads recoverably without rotating or overwriting the stored key",
+    () =>
+      Effect.gen(function* () {
+        secureStoreLocked = false;
+        secureStore.clear();
+        secureStoreOptions.length = 0;
+        const original = yield* loadOrCreateDpopProofKeyPair();
+        const writesBeforeLock = secureStoreOptions.filter(
+          (entry) => (entry as { readonly op: string }).op === "set",
+        ).length;
+
+        secureStoreLocked = true;
+        const lockedError = yield* loadOrCreateDpopProofKeyPair().pipe(Effect.flip);
+        expect(lockedError.message).toBe("Could not read the DPoP proof key.");
+        expect(
+          secureStoreOptions.filter((entry) => (entry as { readonly op: string }).op === "set")
+            .length,
+        ).toBe(writesBeforeLock);
+
+        secureStoreLocked = false;
+        const recovered = yield* loadOrCreateDpopProofKeyPair();
+        expect(recovered.thumbprint).toBe(original.thumbprint);
+        expect(recovered.privateJwk).toEqual(original.privateJwk);
+      }).pipe(Effect.provide(Dpop.layer)),
   );
 
   it("matches Node SHA-256 across empty, multi-block, and boundary inputs", () => {

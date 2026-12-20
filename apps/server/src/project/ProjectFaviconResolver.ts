@@ -347,6 +347,20 @@ export const make = Effect.gen(function* () {
     "ProjectFaviconResolver.resolvePath",
   )(function* (cwd, faviconPath) {
     const key = faviconCacheKey(cwd, faviconPath);
+    const knownMissingRoot = workspacePaths.getKnownMissingWorkspaceRoot
+      ? yield* workspacePaths.getKnownMissingWorkspaceRoot(cwd)
+      : null;
+    if (knownMissingRoot !== null) {
+      yield* Cache.invalidate(faviconCache, key);
+      return yield* new ProjectFaviconResolutionError({
+        operation: "normalize-workspace",
+        workspaceRoot: cwd,
+        cause: new WorkspacePaths.WorkspaceRootNotExistsError({
+          workspaceRoot: cwd,
+          normalizedWorkspaceRoot: knownMissingRoot,
+        }),
+      });
+    }
     const cached = yield* Cache.get(faviconCache, key);
     if (cached === null) {
       return null;

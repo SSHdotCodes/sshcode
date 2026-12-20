@@ -36,6 +36,7 @@ export type ModelOption = {
   readonly subtitle: string;
   /** The catalog's model family, which names its maker (`ServerProviderModel.family`). */
   readonly family?: string;
+  readonly aliasFor?: string;
   readonly providerKey: string;
   readonly providerLabel: string;
   readonly providerDriver: string;
@@ -43,6 +44,8 @@ export type ModelOption = {
   readonly providerIconUrl?: string | undefined;
   readonly isDefault: boolean;
   readonly isLegacy: boolean;
+  /** A maker-grouped row's preview release, tagged beside its plain name (`MakerModel.isPreview`). */
+  readonly isPreview?: boolean;
   readonly isUnavailable?: boolean;
   readonly isHidden?: boolean;
   readonly canHide?: boolean;
@@ -52,6 +55,18 @@ export type ModelOption = {
   /** The provider's latest run failed (see `ServerProvider.recentFailure`). */
   readonly providerRecentFailure?: ServerProviderRecentFailure;
 };
+
+/** Carry the catalog's identity even if the selected slug is a harness alias. */
+export function modelOptionIconSource(option: ModelOption | null | undefined, fallback?: string) {
+  return option
+    ? {
+        slug: option.selection.model,
+        name: option.label,
+        family: option.family,
+        aliasFor: option.aliasFor,
+      }
+    : fallback;
+}
 
 type ProviderUpdateRequired = Pick<
   T3ServerConfig["providers"][number],
@@ -355,6 +370,7 @@ export function buildModelOptions(
         ...(model.shortName ? { shortName: model.shortName } : {}),
         subtitle: model.subProvider ?? "",
         ...(model.family ? { family: model.family } : {}),
+        ...(model.aliasFor ? { aliasFor: model.aliasFor } : {}),
         providerKey: provider.instanceId,
         providerLabel,
         providerDriver: provider.driver,

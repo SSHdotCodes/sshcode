@@ -15,6 +15,7 @@ export type ModelRowProps = {
   readonly isFavorite: boolean;
   readonly favoritesLoaded: boolean;
   readonly onToggleFavorite: () => void;
+  readonly onMoveFavoriteFirst?: (() => void) | undefined;
   readonly onToggleHidden?: () => void;
   readonly hiddenUpdatePending?: boolean;
   readonly isFirst: boolean;
@@ -71,7 +72,13 @@ export function ModelRowContent(
       )}
     >
       <Pressable
-        accessibilityLabel={[props.option.label, props.option.subtitle].filter(Boolean).join(", ")}
+        accessibilityLabel={[
+          props.option.label,
+          props.option.isPreview ? "Preview" : null,
+          props.option.subtitle,
+        ]
+          .filter(Boolean)
+          .join(", ")}
         accessibilityRole="radio"
         accessibilityState={{
           checked: props.selected,
@@ -86,7 +93,9 @@ export function ModelRowContent(
         <View className="min-w-0 flex-1">
           <Text className="text-base font-t3-medium text-foreground">{props.option.label}</Text>
           {props.option.subtitle ? (
-            <Text className="text-xs text-foreground-muted">{props.option.subtitle}</Text>
+            // Where it runs, in words: the row's own logo already says whose model it is, and
+            // a second mark beside the plan name read as clutter.
+            <Text className="shrink text-xs text-foreground-muted">{props.option.subtitle}</Text>
           ) : null}
           {creditFailure ? (
             <Text className="mt-1 text-xs text-warning-foreground">
@@ -96,6 +105,7 @@ export function ModelRowContent(
             </Text>
           ) : null}
           {props.option.isDefault ||
+          props.option.isPreview ||
           props.option.isLegacy ||
           props.option.isHidden ||
           props.option.isUnavailable ? (
@@ -103,6 +113,11 @@ export function ModelRowContent(
               {props.option.isDefault ? (
                 <View className="rounded-md border border-input-border bg-card px-1.5 py-0.5">
                   <Text className="text-3xs font-t3-bold text-foreground-muted">Default</Text>
+                </View>
+              ) : null}
+              {props.option.isPreview ? (
+                <View className="rounded-md border border-border bg-subtle px-1.5 py-0.5">
+                  <Text className="text-3xs font-t3-bold text-foreground-muted">Preview</Text>
                 </View>
               ) : null}
               {props.option.isLegacy ? (
@@ -147,6 +162,16 @@ export function ModelRowContent(
         className="min-h-[44px] min-w-[44px] items-center justify-center"
         disabled={!props.favoritesLoaded}
         onPress={props.onToggleFavorite}
+        {...(props.onMoveFavoriteFirst
+          ? {
+              accessibilityHint: "Hold to move to the top of Favorites.",
+              accessibilityActions: [{ name: "moveFirst", label: "Move to top of Favorites" }],
+              onAccessibilityAction: (event) => {
+                if (event.nativeEvent.actionName === "moveFirst") props.onMoveFavoriteFirst?.();
+              },
+              onLongPress: props.onMoveFavoriteFirst,
+            }
+          : {})}
       >
         <SymbolView
           name={props.isFavorite ? "star.fill" : "star"}

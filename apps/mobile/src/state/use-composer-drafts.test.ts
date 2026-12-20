@@ -187,6 +187,7 @@ import {
   migrateLegacyNewTaskDraft,
   modelOptionMemoryAtom,
   releaseUnusedComposerAttachmentFiles,
+  removeComposerDraftAttachment,
   removeComposerDraftsForEnvironment,
   replaceComposerDraftAttachments,
   replaceComposerDraftAttachment,
@@ -504,6 +505,56 @@ describe("mobile composer drafts", () => {
     expect(after.context?.records.map((record) => record.contextId)).toEqual([
       before.context?.records[0]?.contextId,
     ]);
+
+    replaceComposerDraftAttachments(key, []);
+    expect(getComposerDraftSnapshot(key).text).toBe("");
+  });
+
+  it("leaves the draft text empty after removing every attached image so the placeholder returns", () => {
+    const key = "environment-1:thread-placeholder";
+    const image = (id: string, name: string) => ({
+      type: "image" as const,
+      id,
+      name,
+      mimeType: "image/png",
+      sizeBytes: 12,
+      previewUri: `file:///${name}`,
+      fileUri: `file:///${name}`,
+    });
+    const first = image("img-1", "one.png");
+    const second = image("img-2", "two.png");
+
+    // Removing in order leaves no stray padding spaces behind.
+    appendComposerDraftAttachments(key, [first, second], { appendReference: true });
+    removeComposerDraftAttachment(key, first.id);
+    removeComposerDraftAttachment(key, second.id);
+    expect(getComposerDraftSnapshot(key).text).toBe("");
+    expect(getComposerDraftSnapshot(key).attachments).toEqual([]);
+    expect(readComposerDraftSelection(key, "")).toEqual({ start: 0, end: 0 });
+
+    // Removing in reverse order also empties the draft cleanly.
+    appendComposerDraftAttachments(key, [first], { appendReference: true });
+    appendComposerDraftAttachments(key, [second], { appendReference: true });
+    removeComposerDraftAttachment(key, second.id);
+    removeComposerDraftAttachment(key, first.id);
+    expect(getComposerDraftSnapshot(key).text).toBe("");
+
+    // Prose around or before removed images keeps clean single spacing and no trailing space.
+    setComposerDraftText(key, "before after");
+    appendComposerDraftAttachments(key, [first], {
+      appendReference: true,
+      insertion: { text: "before after", start: 7, end: 7 },
+    });
+    removeComposerDraftAttachment(key, first.id);
+    expect(getComposerDraftSnapshot(key).text).toBe("before after");
+
+    setComposerDraftText(key, "check this");
+    appendComposerDraftAttachments(key, [first], {
+      appendReference: true,
+      insertion: { text: "check this", start: 10, end: 10 },
+    });
+    removeComposerDraftAttachment(key, first.id);
+    expect(getComposerDraftSnapshot(key).text).toBe("check this");
   });
 
   it.each(["new-task:draft-1", "pending-task:queued-1", "environment-1:models:picker"])(
@@ -2484,6 +2535,11 @@ describe("mobile composer drafts", () => {
         instanceId: ProviderInstanceId.make("codex"),
         model: "gpt-5.4",
         options: [{ id: "reasoningEffort", value: "xhigh" }],
+      },
+      modelPick: {
+        model: "gpt-5.4",
+        modelPickedAt: 25,
+        effort: { id: "reasoningEffort", value: "xhigh", pickedAt: 30 },
       },
       // An account picked by name is for the message it was picked for.
       modelAccountPinned: true,

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  resolveEnvironmentIdentificationPillLabel,
   resolveServerBackedAppDisplayName,
   resolveServerBackedAppStageLabel,
 } from "./branding.logic";
@@ -18,6 +19,17 @@ afterEach(() => {
 });
 
 describe("branding", () => {
+  it.each(["0.0.46-nightly.20261015.3814", "0.0.46-nightly.20261015.3814+deadbeef", null])(
+    "keeps the installed title clear for server %s",
+    (primaryServerVersion) => {
+      const stage = resolveServerBackedAppStageLabel({
+        primaryServerVersion,
+        fallbackStageLabel: "Nightly",
+      });
+      expect(resolveEnvironmentIdentificationPillLabel(stage)).toBeNull();
+      expect(resolveEnvironmentIdentificationPillLabel("dev")).toBe("Dev");
+    },
+  );
   it("uses injected desktop branding when available", async () => {
     Object.defineProperty(globalThis, "window", {
       configurable: true,

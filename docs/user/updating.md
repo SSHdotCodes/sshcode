@@ -118,9 +118,30 @@ directory and pair with the running server.
 ## Update providers
 
 **Settings → Providers** shows provider updates for the selected environment.
-**Update all** updates every outdated provider on every connected environment
-at once. Hover it to see which providers it will update. Providers that only
-offer a manual update command are not included.
+Hover over **Update all** to see which connected environments and providers
+it covers. Providers that only offer a manual update command are excluded.
+
+On paired computers enrolled in automatic harness updates, each computer checks
+at startup and about every 30 minutes. It updates one managed harness at a time.
+Running sessions keep their current version. New sessions use the checked
+release. Pinned and separate installations stay on their own paths.
+
+If a version or startup check fails, SSHCode keeps or restores the previous
+release and reports the failure. **Undo** in Providers restores the last
+version on that computer and skips that release on future automatic checks.
+
+The model picker refreshes after an update and about every 30 minutes.
+The harness can offer a model before its published details arrive.
+
+## Compare computers
+
+In **Settings → General → Compare computers**, hover over **Mac only** to see
+which Mac app or framework a tool needs. A missing portable skill counts as a
+difference. Each computer uses its own native runtime.
+
+For paired accounts, the last model you chose in a new chat or model switch
+becomes the default on both computers. The Mac supplies the other shared
+preferences and instructions. A paired remote host keeps its own machine instructions.
 
 ## Mobile updates
 

@@ -1,7 +1,10 @@
+import type { ModelPickerChoice } from "@t3tools/contracts";
 import { useLegacyPlanModeState } from "./use-legacy-plan-mode-enabled";
 import { acpWorkModeDescriptor, findAcpApprovalModes } from "@t3tools/shared/acpComposer";
+import { effortPicked } from "@t3tools/shared/harnessDefaults";
 import { useThreadSettingsDraft } from "./use-thread-settings-draft";
 import { createV5StackNavigator as createNativeStackNavigator } from "../../native/createV5StackNavigator";
+import { retainedModelDisplay } from "@t3tools/client-runtime/composer-model-display";
 import { modelPreferencesMigrationPatch } from "@t3tools/shared/serverSettings";
 import type {
   EnvironmentId,
@@ -47,6 +50,7 @@ import Animated, { FadeIn, FadeOut, LinearTransition } from "react-native-reanim
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
+import { usePrivacyMode } from "../../state/use-privacy-mode";
 import { EmptyState } from "../../components/EmptyState";
 import { AppText as Text } from "../../components/AppText";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
@@ -81,6 +85,7 @@ import {
   NativeHeaderToolbar,
   NativeStackScreenOptions,
   nativeHeaderScrollEdgeEffects,
+  SELF_INSET_SCREEN_OPTIONS,
 } from "../../native/StackHeader";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { ChatGptSharingStatus } from "./ChatGptSharingStatus";
@@ -134,6 +139,7 @@ import {
 import {
   canCommitPendingModel,
   favoriteModelOptions,
+  favoriteToFirst,
   planModelFavoriteToggle,
   pendingModelAfterPress,
   threadSettingsListItems,
@@ -379,6 +385,7 @@ type ThreadSettingsSessionValue = {
   readonly favoriteKeys: ReadonlySet<string>;
   readonly favoritesLoaded: boolean;
   readonly toggleFavorite: (option: ModelOption) => void;
+  readonly moveFavoriteFirst: (options: readonly ModelOption[]) => void;
   readonly toggleHidden: (option: ModelOption) => void;
   readonly pendingHiddenKeys: ReadonlySet<string>;
   readonly manageHidden: boolean;
@@ -392,6 +399,7 @@ type ThreadSettingsSessionValue = {
   readonly canChangePrompt: boolean;
   readonly displayedModelSelection: ModelSelection | null;
   readonly reportedModelSelection: ModelSelection | null;
+  readonly sessionDetails: ThreadSettingsSessionProps["sessionDetails"];
   readonly providerExpansionOverrides: ReadonlySet<string>;
   readonly hasLegacyModels: boolean;
   readonly pendingModel: ModelOption | null;
@@ -599,6 +607,21 @@ function ThreadSettingsSessionProvider(
     },
     [favoritesLoaded, legacyFavorites, props.environmentId, registry, saveSettings],
   );
+  const moveFavoriteFirst = useCallback(
+    (options: readonly ModelOption[]) => {
+      const environmentId = props.environmentId;
+      if (!favoritesLoaded || !environmentId) return;
+      const patch = favoriteToFirst(
+        options,
+        registry.get(environmentServerConfigsAtom).get(environmentId),
+        legacyFavorites,
+      );
+      if (!patch) return;
+      void Haptics.selectionAsync();
+      void saveSettings({ environmentId, input: { patch } });
+    },
+    [favoritesLoaded, legacyFavorites, props.environmentId, registry, saveSettings],
+  );
   const toggleHidden = useCallback(
     (option: ModelOption) => {
       if (
@@ -740,6 +763,7 @@ function ThreadSettingsSessionProvider(
         return false;
       }
       void Haptics.selectionAsync();
+      if (!props.rememberModelPicks) return true;
       rememberModelOptions(
         option.selection.instanceId,
         option.selection.model,
@@ -753,12 +777,12 @@ function ThreadSettingsSessionProvider(
       if (model) saveModelRoute(model, ref, providers, balanceAccounts);
       return true;
     },
-    [props.providerGroups, makerGroups, providers, balanceAccounts],
+    [props.providerGroups, props.rememberModelPicks, makerGroups, providers, balanceAccounts],
   );
   const { onSelectModel } = props;
   const applyExistingPick = useCallback(
-    (option: ModelOption) => {
-      if (rememberPick(option)) onSelectModel(option, false);
+    (option: ModelOption, modelPick: ModelPickerChoice) => {
+      if (rememberPick(option)) onSelectModel(option, false, modelPick);
     },
     [rememberPick, onSelectModel],
   );
@@ -783,9 +807,17 @@ function ThreadSettingsSessionProvider(
 
   const pressModel = useCallback(
     (option: ModelOption, accountPick = false) => {
+      const pick = { model: option.selection.model, modelPickedAt: Date.now() };
+      const pressed = {
+        ...option,
+        selection: withRememberedModelOptions(
+          option.selection,
+          undefined,
+          option.capabilities?.optionDescriptors,
+        ),
+      };
       if (!isNewChat) {
-        if (!isApplied(option))
-          applyExistingPick({ ...option, selection: withRememberedModelOptions(option.selection) });
+        if (!isApplied(option)) applyExistingPick(pressed, pick);
         return;
       }
       void Haptics.selectionAsync();
@@ -798,13 +830,15 @@ function ThreadSettingsSessionProvider(
       });
       // Without a pin a running chat is back on its own account, a new chat on the balance.
       setStagedAccount(pinned ? instanceId : (props.currentThreadInstanceId ?? null));
-      setPendingModel((current) =>
-        pendingModelAfterPress({
-          current,
-          pressed: { ...option, selection: withRememberedModelOptions(option.selection) },
-          // Naming the account a new chat is on by balance is a change too: it now stays.
-          pressedIsApplied: isApplied(option) && (!accountPick || appliedAccount === instanceId),
-        }),
+      setPendingModel(
+        (current) =>
+          pendingModelAfterPress({
+            current,
+            pressed,
+            // Naming the account a new chat is on by balance is a change too: it now stays.
+            pressedIsApplied: isApplied(option) && (!accountPick || appliedAccount === instanceId),
+          }),
+        pick,
       );
     },
     [
@@ -827,6 +861,7 @@ function ThreadSettingsSessionProvider(
       balanceAccounts,
       accountSession,
       turnRunning: props.turnRunning === true,
+      sessionDetails: props.sessionDetails,
       isNewChat,
       manageHidden,
       setManageHidden,
@@ -867,6 +902,7 @@ function ThreadSettingsSessionProvider(
       setShowLegacy: setShowLegacyToggle,
       toggleProvider,
       toggleFavorite,
+      moveFavoriteFirst,
     }),
     [
       applyOptionChange,
@@ -901,6 +937,7 @@ function ThreadSettingsSessionProvider(
       providers,
       balanceAccounts,
       props.turnRunning,
+      props.sessionDetails,
       accountSession,
       isNewChat,
       manageHidden,
@@ -912,6 +949,7 @@ function ThreadSettingsSessionProvider(
       showLegacyToggle,
       toggleProvider,
       toggleFavorite,
+      moveFavoriteFirst,
     ],
   );
 
@@ -976,6 +1014,7 @@ function ThreadSettingsModelListRow(props: {
       onPress={onPress}
       isFavorite={starred.length > 0}
       favoritesLoaded={session.favoritesLoaded}
+      onMoveFavoriteFirst={starred.length ? () => session.moveFavoriteFirst(starred) : undefined}
       // A model row stars its route; unstarring clears every route it starred.
       onToggleFavorite={() => {
         if (starred.length === 0) session.toggleFavorite(props.option);
@@ -1077,6 +1116,11 @@ function ThreadSettingsOptionsItem(props: {
           <Text className="text-base font-t3-medium text-foreground">
             {session.displayedMakerModel?.name ??
               session.displayedOption?.label ??
+              (session.displayedModelSelection &&
+                retainedModelDisplay(
+                  session.displayedModelSelection.instanceId,
+                  session.displayedModelSelection.model,
+                )?.name) ??
               session.displayedModelSelection?.model ??
               "No model selected"}
           </Text>
@@ -1108,6 +1152,11 @@ function ThreadSettingsOptionsItem(props: {
                 key={descriptor.id}
                 label={descriptor.label}
                 options={selectableChoices(descriptor)}
+                defaultValue={getProviderOptionCurrentValue(
+                  descriptor,
+                  session.displayedModelSelection,
+                  session.reportedModelSelection,
+                )}
                 value={
                   session.displayedModelSelection?.options?.find(
                     (option) => option.id === descriptor.id,
@@ -1387,6 +1436,13 @@ function ThreadSettingsListSearch() {
   );
 }
 
+/** A page's side padding. On iOS its list spans the side safe area, so it pads past that too. */
+function sideInsetPadding(insets: { readonly left: number; readonly right: number }, gap: number) {
+  return Platform.OS === "ios"
+    ? { paddingLeft: gap + insets.left, paddingRight: gap + insets.right }
+    : { paddingHorizontal: gap };
+}
+
 /** One native scroll owner for the model catalog and its related settings. */
 function ThreadSettingsMainContent(props: {
   readonly onOpenSubmenu: (submenu: ThreadSettingsSubmenuPage) => void;
@@ -1399,6 +1455,9 @@ function ThreadSettingsMainContent(props: {
     searchPlacement === "bottom-toolbar" ? NATIVE_MAIL_SEARCH_TOOLBAR_CONTENT_INSET : 0;
   const session = useThreadSettingsSession();
   const catalogItems = useThreadSettingsCatalogItems(session);
+  const [showDetails, setShowDetails] = useState(false);
+  const privacy = usePrivacyMode();
+  const details = privacy ? null : session.sessionDetails;
   const [animationsReady, setAnimationsReady] = useState(false);
   const hasActiveCatalogFilter =
     session.providerFilter !== null || session.searchQuery.trim().length > 0;
@@ -1546,6 +1605,7 @@ function ThreadSettingsMainContent(props: {
       contentContainerStyle={{
         paddingTop: 4,
         paddingBottom: insets.bottom + bottomToolbarInset + 12,
+        ...sideInsetPadding(insets, 0),
       }}
       contentInsetAdjustmentBehavior="automatic"
       data={listItems}
@@ -1559,6 +1619,54 @@ function ThreadSettingsMainContent(props: {
       maintainVisibleContentPosition={THREAD_SETTINGS_MAINTAIN_VISIBLE_CONTENT_POSITION}
       ListHeaderComponent={
         <>
+          {details && !hasActiveCatalogFilter ? (
+            <View className="mx-4 my-1">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showDetails }}
+                onPress={() => setShowDetails(!showDetails)}
+                className="min-h-11 flex-row items-center gap-2"
+              >
+                <Text className="text-sm text-foreground-muted">Session</Text>
+                <Text
+                  numberOfLines={1}
+                  className={
+                    details.changed
+                      ? "flex-1 text-right text-sm text-warning-foreground"
+                      : "flex-1 text-right text-sm text-foreground"
+                  }
+                >
+                  {details.title}
+                </Text>
+                <SymbolView
+                  name={showDetails ? "chevron.up" : "chevron.down"}
+                  size={13}
+                  tintColorClassName="accent-icon-muted"
+                />
+              </Pressable>
+              {showDetails ? (
+                <View className="mb-2 gap-2 rounded-xl bg-subtle p-3">
+                  {details.rows.map((row) => (
+                    <View
+                      key={row.label}
+                      className="flex-row flex-wrap justify-between gap-x-3 gap-y-1"
+                    >
+                      <Text className="text-sm text-foreground-muted">{row.label}</Text>
+                      <Text className="shrink text-sm text-foreground tabular-nums">
+                        {row.text}
+                      </Text>
+                    </View>
+                  ))}
+                  {details.changed ? (
+                    <Text className="text-xs text-foreground-muted">
+                      The session reports a different compaction limit. A new session uses the saved
+                      setting.
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
           {session.turnRunning && (
             <Text className="mx-4 my-2 text-xs text-foreground-muted">
               Saved as you tap. The running turn keeps its model.
@@ -1663,9 +1771,10 @@ function ThreadSettingsChoiceContent(props: {
               route.source.slug,
               session.accountSession.now,
             );
+          const row = routeRowOption(routesModel, route, 0, session.displayedOption);
           return {
             id: route.key,
-            label: route.label,
+            label: row.subtitle ?? route.label,
             icon: (
               <ProviderIcon
                 iconUrl={route.source.option.providerIconUrl}
@@ -1677,7 +1786,7 @@ function ThreadSettingsChoiceContent(props: {
             selected: route.sources.some((source) => session.isDisplayed(source.option)),
             onPress: () => {
               // Runs in is where an account is picked by name.
-              session.pressModel(routeRowOption(routesModel, route), true);
+              session.pressModel(row, true);
               props.onSelected();
             },
           };
@@ -1739,8 +1848,8 @@ function ThreadSettingsChoiceContent(props: {
       }
       contentContainerStyle={{
         paddingBottom: insets.bottom + 12,
-        paddingHorizontal: 16,
         paddingTop: 16,
+        ...sideInsetPadding(insets, 16),
       }}
       contentInsetAdjustmentBehavior="automatic"
       showsVerticalScrollIndicator={false}
@@ -2014,6 +2123,8 @@ function ThreadSettingsPickerNavigator(props: ThreadSettingsPickerPresentation) 
       <ThreadSettingsPickerStack.Navigator
         initialRouteName="ThreadSettingsModels"
         screenOptions={{
+          // Both pages pad their own lists by the side safe area.
+          ...SELF_INSET_SCREEN_OPTIONS,
           animation: Platform.OS === "android" ? "default" : "slide_from_right",
           contentStyle: { backgroundColor: solidSheetBackground },
           gestureEnabled: true,
@@ -2107,13 +2218,14 @@ export function NewTaskThreadSettingsRouteScreen() {
   return (
     <ThreadSettingsPickerScreen
       environmentId={flow.selectedEnvironmentId}
+      rememberModelPicks
       projectId={flow.selectedProject?.id ?? null}
       {...(flow.selectedModel ? { providerInstanceId: flow.selectedModel.instanceId } : {})}
       providerGroups={flow.providerGroups}
       selectedModel={flow.selectedModel}
       accountPinned={flow.accountPinned}
-      onSelectModel={(option, accountPinned) =>
-        flow.setSelectedModelKey(option.key, option.selection.options, accountPinned)
+      onSelectModel={(option, accountPinned, modelPick) =>
+        flow.setSelectedModelKey(option.key, option.selection.options, accountPinned, modelPick)
       }
       optionDescriptors={optionDescriptors}
       onUpdateOptionSelections={flow.setSelectedModelOptions}

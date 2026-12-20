@@ -23,7 +23,11 @@ import {
   ComputerScreenshotToolkit,
   ComputerStandardToolkit,
 } from "./toolkits/computer/tools.ts";
-import { advertisedJsonSchema, advertisedOutputSchema } from "./advertisedJsonSchema.ts";
+import {
+  advertisedJsonSchema,
+  advertisedOutputSchema,
+  advertisedToolOutputSchema,
+} from "./advertisedJsonSchema.ts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -75,6 +79,7 @@ import {
 } from "./AgentToolCatalog.ts";
 import {
   callerIgnoresOutputSchema,
+  resolveMcpProviderInstance,
   withCompactAgentCatalog,
   withoutOutputSchema,
 } from "./EagerAgentToolCatalog.ts";
@@ -86,6 +91,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import { LINK_FILES_TOOL } from "../orchestration-v2/ThreadLinks.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { refreshesLinkFilesCatalog } from "./LinkFilesCatalog.ts";
+import { httpRequestProvenance } from "../requestProvenance.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpLiveNotifications from "./McpLiveNotifications.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -252,7 +258,8 @@ export const agentToolsListRewrite = (
   const instances: Readonly<Record<string, { readonly driver: string } | undefined>> =
     current.providerInstances;
   const claude =
-    instanceId !== undefined && (instances[instanceId]?.driver ?? instanceId) === "claudeAgent";
+    instanceId !== undefined &&
+    (resolveMcpProviderInstance(instances, instanceId)?.driver ?? instanceId) === "claudeAgent";
   const { compact, deferred, eagerCards, visible } = agentToolListForScope(
     current,
     scope,
@@ -513,6 +520,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         const response = yield* httpEffect.pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, {
             ...invocation,
+            arrivedThroughProxy: httpRequestProvenance(request).proxied,
             acknowledgeBoardRead: (settle) => boardReads.push(settle),
           }),
         );
@@ -639,7 +647,7 @@ const previewSnapshotFailure = <E>(cause: Cause.Cause<E>) => {
       : "PreviewSnapshotError";
   // Preview errors build their message on the server, never from page output,
   // and it tells the agent what to do next, such as falling back to a shell browser.
-  // Parameter errors describe the agent's own input, such as a maxChars over the limit.
+  // Parameter errors describe the agent's own input, such as an invalid includeImage.
   const message =
     isPreviewAutomationError(firstFailure) || AiError.isAiError(firstFailure)
       ? firstFailure.message
@@ -1136,7 +1144,12 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
                   source === undefined ? entry.tool.inputSchema : advertisedJsonSchema(source),
                 ...(entry.tool.outputSchema === undefined
                   ? {}
-                  : { outputSchema: advertisedOutputSchema(entry.tool.outputSchema) }),
+                  : {
+                      outputSchema:
+                        source === undefined
+                          ? advertisedOutputSchema(entry.tool.outputSchema)
+                          : advertisedToolOutputSchema(source),
+                    }),
               }),
               handle: (payload) =>
                 AgentToolPolicy.refuseUnavailableAgentTool(entry.tool.name).pipe(
@@ -1266,8 +1279,8 @@ export const layerOrchestratorToolkit = toolkitRegistration(
   OrchestratorHandlers.layer,
   presentOrchestratorResult,
 ).pipe(
-  Layer.provide(layerOrchestratorMcpService),
   Layer.provide(ThreadMetadataMcpService.layer),
+  Layer.provide(layerOrchestratorMcpService),
   Layer.provide(MonitorMcpService.layer.pipe(Layer.provide(ThreadCommandExecutor.layer))),
 );
 

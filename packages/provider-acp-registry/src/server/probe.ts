@@ -39,6 +39,7 @@ import {
 } from "@t3tools/provider-acp/server/sessionConfig";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import { miniMaxKeySignIn } from "./minimaxAcp.ts";
+import { VIBE_AGENT_ID } from "./vibeSession.ts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 
 const MAX_AUTH_METHODS = 32;
@@ -116,8 +117,21 @@ function advertisedReasoningEffort(
 ): AcpRegistryProbeModel["reasoningEffort"] {
   if (option?.type !== "select" || meta == null) return undefined;
   if (meta.supportsReasoningEffort === false) return null;
-  if (!Array.isArray(meta.reasoningEfforts)) return undefined;
-  const options = meta.reasoningEfforts.flatMap((level: unknown) =>
+  // Vibe advertises levels directly on each model choice, including an
+  // empty list for models without reasoning. Discovery needn't select one.
+  const levels = Array.isArray(meta.reasoningEfforts)
+    ? meta.reasoningEfforts
+    : Array.isArray(meta.thinking_levels)
+      ? meta.thinking_levels
+          .slice(0, MAX_MODELS)
+          .flatMap((level: unknown) =>
+            typeof level === "string" && level
+              ? [{ value: level, label: level.charAt(0).toUpperCase() + level.slice(1) }]
+              : [],
+          )
+      : undefined;
+  if (levels === undefined) return undefined;
+  const options = levels.flatMap((level: unknown) =>
     typeof level === "object" &&
     level !== null &&
     "value" in level &&
@@ -267,14 +281,15 @@ export function normalizeAcpRegistryLiveConfiguration(
   const modelOption = findModelConfigOption(configOptions);
   const currentModelId =
     modelOption?.type === "select" ? modelOption.currentValue : modelState?.currentModelId;
+  const choices = modelOption ? flattenSelectChoices(modelOption.options) : undefined;
   const candidates =
-    modelOption === undefined
+    choices === undefined
       ? (modelState?.availableModels ?? []).map((model) => ({
           id: model.modelId,
           name: model.name,
           description: model.description ?? null,
         }))
-      : flattenSelectChoices(modelOption.options).map((model) => ({
+      : choices.map((model) => ({
           id: model.value,
           name: model.name,
           description: model.description ?? null,
@@ -287,7 +302,8 @@ export function normalizeAcpRegistryLiveConfiguration(
   const models = normalizeModels(candidates, boundedCurrentModelId).map((model) => {
     const reasoningEffort = advertisedReasoningEffort(
       effortOption,
-      modelState?.availableModels.find((info) => info.modelId === model.id)?._meta,
+      modelState?.availableModels.find((info) => info.modelId === model.id)?._meta ??
+        choices?.find((choice) => choice.value === model.id)?._meta,
     );
     return reasoningEffort === undefined ? model : { ...model, reasoningEffort };
   });
@@ -528,6 +544,9 @@ export interface AcpRegistryConfigurationProbeInput {
   /** The models an earlier check published; ones whose own options it knew are read last. */
   readonly knownModels?: ReadonlyArray<ServerProviderModel>;
   readonly readModelIds?: ReadonlySet<string>;
+  readonly onInitialized?: (
+    authMethods: ReadonlyArray<AcpRegistryProbeAuthMethod>,
+  ) => Effect.Effect<void>;
   readonly onProgress?: (result: AcpRegistryConfigurationProbeResult) => Effect.Effect<void>;
 }
 
@@ -581,14 +600,15 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           },
           clientInfo: { name: "t3-code-provider-test", version: "0.0.0" },
           authenticateOnAuthRequired: false,
-          onInitialized: (initializeResult) =>
-            Ref.set(
-              authMethodsRef,
-              normalizeAcpRegistryAuthMethods(initializeResult.authMethods, {
-                command: resolved.spawn.command,
-                args: resolved.spawn.args,
-              }),
-            ),
+          onInitialized: (initializeResult) => {
+            const normalized = normalizeAcpRegistryAuthMethods(initializeResult.authMethods, {
+              command: (resolved.launcher ?? resolved.spawn).command,
+              args: (resolved.launcher ?? resolved.spawn).args,
+            });
+            return Ref.set(authMethodsRef, normalized).pipe(
+              Effect.andThen(input.onInitialized ? input.onInitialized(normalized) : Effect.void),
+            );
+          },
           ...(input.settings.authMethodId ? { authMethodId: input.settings.authMethodId } : {}),
           ...miniMaxKeySignIn(input.settings, input.environment),
         }).pipe(
@@ -690,12 +710,17 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
             input.instanceId,
             started,
             resolved.agent?.icon ?? null,
-            resolved.spawn,
+            resolved.launcher ?? resolved.spawn,
             options,
           ),
           slashCommands: commands.slashCommands,
           skills: commands.skills,
         });
+        // Vibe persists ACP option changes. Even switching back to the original
+        // model can overwrite a concurrent user edit. The session already
+        // advertises the catalog and the available thinking levels.
+        if (resolved.vibeSession === true || input.settings.agentId.trim() === VIBE_AGENT_ID)
+          return result(new Map());
         const onProgress = input.onProgress;
         const options = yield* readAcpRegistryModelOptions(
           runtime,

@@ -290,4 +290,61 @@ describe("ProcessDiagnostics", () => {
       expect(diagnostics.totalRssBytes).toBe(0);
     }),
   );
+
+  it.effect("sanitizes secret-looking argv and native error messages", () =>
+    Effect.gen(function* () {
+      const marker = "synthetic-process-token-887766";
+      const snapshot = makeNativeSnapshot([
+        {
+          pid: 4_343,
+          ppid: process.pid,
+          startTimeMs: 3_000,
+          runTimeMs: 2_000,
+          name: "curl",
+          command: `curl -H "Authorization: Bearer ${marker}" --api-key ${marker} https://user:${marker}@example.com/hook?token=${marker}`,
+          status: "Running",
+          cpuPercent: 0.5,
+          cpuTimeMs: 20,
+          residentBytes: 1_024,
+          virtualBytes: 2_048,
+          ioReadBytes: 0,
+          ioWriteBytes: 0,
+          ioSemantics: "storage",
+        },
+      ]);
+      const layerNative = NativeTelemetryClient.layerTest({
+        sampleNow: Effect.succeed({ generation: 0, snapshot }),
+        health: Effect.succeed({
+          status: "degraded",
+          hello: Option.none(),
+          lastSampleAt: Option.some(DateTime.makeUnsafe(snapshot.sampledAtUnixMs)),
+          lastError: Option.some(`probe failed for https://example.com/?token=${marker}`),
+          restartCount: 0,
+          sampleIntervalMs: 1_000,
+        }),
+      });
+      const layerTelemetry = ResourceTelemetry.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerNative,
+            DesktopTelemetryReceiver.layerTest(),
+            ResourceAttribution.layer,
+          ),
+        ),
+      );
+      const layer = ProcessDiagnostics.layer.pipe(Layer.provide(layerTelemetry));
+
+      const diagnostics = yield* Effect.service(ProcessDiagnostics.ProcessDiagnostics).pipe(
+        Effect.flatMap((processDiagnostics) => processDiagnostics.read),
+        Effect.provide(layer),
+      );
+
+      expect(diagnostics.processes[0]?.command).not.toContain(marker);
+      expect(diagnostics.processes[0]?.command).toContain('-H "Authorization: Bearer [REDACTED]"');
+      expect(diagnostics.processes[0]?.command).toContain("--api-key [REDACTED]");
+      expect(Option.getOrUndefined(diagnostics.error)?.message).toBe(
+        "probe failed for https://example.com/?token=[REDACTED]",
+      );
+    }),
+  );
 });

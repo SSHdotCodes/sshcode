@@ -222,6 +222,18 @@ describe("Grok reasoning effort", () => {
     select("grok-4.6", "low"),
   ];
 
+  it.live("starts the native Grok release missing from the manifest", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(
+        yield* writesPerSelection([select("grok-88.9", "high")], {
+          T3_GROK_MOCK_PROTOCOL: "1",
+          T3_GROK_MOCK_NEW: "1",
+        }),
+        [["set_model grok-88.9 effort=high"]],
+      );
+    }),
+  );
+
   it.live("protocol 1 carries the selected effort on session/set_model", () =>
     Effect.gen(function* () {
       assert.deepEqual(yield* writesPerSelection(selections, { T3_GROK_MOCK_PROTOCOL: "1" }), [

@@ -17,6 +17,7 @@ import {
   type UsageSummary,
   type UsageSummaryInput,
 } from "@t3tools/contracts";
+import { createPlanActivityAtom } from "@t3tools/client-runtime/state/usage-contributors";
 import { needsCursorKeychainAccess, refreshUsage } from "@t3tools/client-runtime/state/usage";
 import { resolveUsageAccess } from "@t3tools/client-runtime/state/usage-access";
 import { mergeUsage, type EnvironmentUsage, type MergedUsage } from "@t3tools/shared/usageMerge";
@@ -29,6 +30,12 @@ import { appAtomRegistry } from "./atom-registry";
 import { environmentPresentations } from "./presentation";
 import { serverEnvironment } from "./server";
 import { environmentSession, readEnvironmentScope } from "./session";
+
+export const planActivityAtom = createPlanActivityAtom(
+  serverEnvironment,
+  environmentPresentations,
+  environmentSession,
+);
 
 export interface EnvironmentUsageStatus {
   readonly environmentId: EnvironmentId;

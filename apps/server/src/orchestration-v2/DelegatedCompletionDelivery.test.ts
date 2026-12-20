@@ -14,6 +14,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  NonNegativeInt,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   ProjectId,
@@ -22,6 +23,7 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -51,6 +53,8 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskReconcileWorker from "./DelegatedTaskReconcileWorker.ts";
+import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
+import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
@@ -802,7 +806,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         assert.notInclude(message?.text ?? "", String(firstTaskId));
         assert.include(
           message?.text ?? "",
-          `Subagent ${taskReference(firstTaskId)}: ${status} (codex/gpt-5.4)`,
+          `Subagent task ${taskReference(firstTaskId)}: ${status === "failed" ? "FAILED" : status} — result available (codex/gpt-5.4)`,
         );
         assert.include(message?.text ?? "", `Result for ${taskReference(firstTaskId)}`);
         assert.include(message?.text ?? "", `Result for ${taskReference(secondTaskId)}`);
@@ -812,6 +816,70 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
           1,
         );
       }),
+  );
+
+  it.effect("renders the latest stored result when a queued completion is dispatched", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:completion-latest-result");
+      const runId = RunId.make("run:completion-latest-result");
+      const taskId = NodeId.make("node:completion-latest-result");
+      const messageId = MessageId.make(`message:delegated-delivery:${threadId}`);
+      yield* seedParentWithTerminalTask({
+        threadId,
+        runId,
+        projectId: ProjectId.make("project:completion-latest-result"),
+        rootNodeId: NodeId.make("node:completion-latest-result-root"),
+        taskId,
+        deliveryState: "claimed",
+        completionWake: "always",
+        deliveryTaskIds: [taskId],
+        now,
+      });
+      const task = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:completion-latest-result"),
+            type: "subagent.updated" as const,
+            threadId,
+            runId,
+            nodeId: taskId,
+            occurredAt: now,
+            payload: {
+              ...task,
+              result: "LATEST RESULT: the corrected final summary is ready to merge.",
+            },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:completion-latest-result"),
+        threadId,
+        messageId,
+        text: "Old wake",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: { parentRunId: runId, generation: 1, taskIds: [taskId] },
+      });
+      const message = (yield* orchestrator.getThreadProjection(threadId)).messages.find(
+        (row) => row.id === messageId,
+      );
+      assert.include(
+        message?.text ?? "",
+        `Subagent task ${taskReference(taskId)}: completed — result available`,
+      );
+      assert.include(
+        message?.text ?? "",
+        "LATEST RESULT: the corrected final summary is ready to merge.",
+      );
+      assert.notInclude(message?.text ?? "", "child finished");
+    }),
   );
 
   it.effect.each(["x", "🙂"])("caps each %s result at 6 KiB without splitting UTF-8", (character) =>
@@ -1342,6 +1410,25 @@ const traceSqlStatements = () => {
   });
   return { statements, tracer };
 };
+
+// Recovery also probes for unbound follow-ups. This returns only a thread ID,
+// never the message payload. Keep checking both keys here and the indexed
+// lookup in ProjectionStore.queryPlans.test.ts, separately from delivery reads.
+function recoveryMessageReads(statements: ReadonlyArray<string>) {
+  const messages = statements.filter((query) =>
+    /\b(?:FROM|JOIN)\s+orchestration_v2_projection_messages\b/iu.test(query),
+  );
+  const probes = messages.filter((query) =>
+    query.includes("SELECT 1 FROM orchestration_v2_projection_messages AS message"),
+  );
+  assert.lengthOf(probes, 1);
+  const probe = probes[0]!;
+  assert.include(probe, "SELECT child.thread_id FROM orchestration_v2_projection_threads AS child");
+  assert.include(probe, "message.thread_id = child.thread_id");
+  assert.include(probe, "message.created_at = task.started_at");
+  assert.lengthOf(probe.match(/\borchestration_v2_projection_messages\b/gu) ?? [], 1);
+  return messages.filter((query) => query !== probe);
+}
 
 const reconcileCommandId = (name: string) => CommandId.make(`command:runtime-reconcile:${name}`);
 
@@ -2563,25 +2650,11 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             ],
           });
         }
-        const statements: string[] = [];
-        const tracer = Tracer.make({
-          span(options) {
-            const span = new Tracer.NativeSpan(options);
-            const end = span.end.bind(span);
-            span.end = (time, exit) => {
-              end(time, exit);
-              const query = span.attributes.get("db.query.text");
-              if (typeof query === "string") statements.push(query);
-            };
-            return span;
-          },
-        });
+        const { statements, tracer } = traceSqlStatements();
         yield* orchestrator.recoverDelegatedTasks.pipe(Effect.withTracer(tracer));
         assert.isFalse(statements.some((query) => query.includes("MIN(ordinal)")));
-        const messageReads = statements.filter((query) =>
-          query.includes("FROM orchestration_v2_projection_messages"),
-        );
-        assert.isNotEmpty(messageReads);
+        const messageReads = recoveryMessageReads(statements);
+        assert.lengthOf(messageReads, 1);
         assert.isTrue(messageReads.every((query) => query.includes("message_id IN")));
         const wake = yield* requests.take;
         assert.equal(wake.delegatedCompletion?.parentRunId, runId);
@@ -4654,6 +4727,8 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
       }),
   );
 
+  // Recovery covers the entire database. Use a fresh layer so the query
+  // counts reflect these 40 historical deliveries and one current delivery.
   it.effect("settles only the current delivery of a parent with long delivery history", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -4744,19 +4819,28 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
       assert.isNull(projection.runs.find((row) => row.id === runId)?.delegatedCompletion?.delivery);
       // Recovery reads the delivery message once, for the current delivery
       // run only. History must not cost one thread reload per past delivery.
+      const reads = recoveryMessageReads(statements);
+      assert.lengthOf(reads, 2);
       assert.lengthOf(
-        statements.filter((statement) =>
-          statement.includes("FROM orchestration_v2_projection_messages AS message"),
-        ),
+        reads.filter((statement) => statement.includes("message_id IN")),
         1,
       );
+      const current = reads.filter((statement) =>
+        statement.includes("SELECT message.payload_json"),
+      );
+      assert.lengthOf(current, 1);
+      assert.include(
+        current[0]!,
+        "message.message_id = json_extract(run.payload_json, '$.userMessageId')",
+      );
+      assert.include(current[0]!, "AND run.run_id =");
 
       // A second recovery finds nothing open on this thread and changes nothing.
       yield* orchestrator.recoverDelegatedTasks;
       const again = yield* orchestrator.getThreadProjection(threadId);
       assert.deepEqual(again.runs, projection.runs);
       assert.deepEqual(again.subagents, projection.subagents);
-    }),
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
   it.effect("settles a cancelled child whose held wakes wait behind it", () =>
@@ -5262,7 +5346,7 @@ it.layer(layerTest)("what a finished task did", (it) => {
       // The lead reads those facts in the completion message itself, not only on request.
       assert.equal(
         delegatedCompletionWakeDetail([child.taskId], [{ ...task!, result: "Report." }]),
-        `Subagent ${taskReference(child.taskId)}: completed (${task!.providerInstanceId}/${task!.model ?? "default"})\n` +
+        `Subagent task ${taskReference(child.taskId)}: completed — result available (${task!.providerInstanceId}/${task!.model ?? "default"})\n` +
           "App saw: check passed: pnpm exec tsc-rs --noEmit; 2 commands; 1 file\nReport.",
       );
 
@@ -6004,5 +6088,1634 @@ it.layer(layerWithWakes)("delegated tasks whose wait ends without a run", (it) =
       Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(layerTest))),
       Effect.scoped,
     ),
+  );
+});
+
+it.layer(layerTest)("subagent adoption", (it) => {
+  const seedAdoption = (name: string) =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const from = {
+        threadId: ThreadId.make(`thread:${name}-from`),
+        runId: RunId.make(`run:${name}-from`),
+        rootNodeId: NodeId.make(`node:${name}-from-root`),
+      };
+      const to = {
+        threadId: ThreadId.make(`thread:${name}-to`),
+        runId: RunId.make(`run:${name}-to`),
+        rootNodeId: NodeId.make(`node:${name}-to-root`),
+      };
+      const unread = `${name}-unread`;
+      yield* seedParentWithTerminalTask({
+        ...from,
+        projectId: ProjectId.make(`project:${name}-from`),
+        taskId: NodeId.make(`node:${name}-from-own`),
+        deliveryState: "claimed",
+        deliveryTaskIds: [NodeId.make(`node:${name}-from-own`), NodeId.make(`node:${unread}`)],
+        now,
+      });
+      yield* seedParentWithTerminalTask({
+        ...to,
+        projectId: ProjectId.make(`project:${name}-to`),
+        taskId: NodeId.make(`node:${name}-to-own`),
+        deliveryState: "acknowledged",
+        now,
+      });
+      const working = yield* seedRestartCancelledChild({
+        parentThreadId: from.threadId,
+        projectId: ProjectId.make(`project:${name}-from`),
+        parentRunId: from.runId,
+        rootNodeId: from.rootNodeId,
+        name: `${name}-working`,
+        completionWake: "always",
+        continuationPending: false,
+        runStatus: "completed",
+        now,
+      });
+      const finished = yield* seedRestartCancelledChild({
+        parentThreadId: from.threadId,
+        projectId: ProjectId.make(`project:${name}-from`),
+        parentRunId: from.runId,
+        rootNodeId: from.rootNodeId,
+        name: unread,
+        completionWake: "settled_only",
+        continuationPending: false,
+        runStatus: "completed",
+        now,
+      });
+      const read = yield* seedRestartCancelledChild({
+        parentThreadId: from.threadId,
+        projectId: ProjectId.make(`project:${name}-from`),
+        parentRunId: from.runId,
+        rootNodeId: from.rootNodeId,
+        name: `${name}-read`,
+        completionWake: "settled_only",
+        continuationPending: false,
+        runStatus: "completed",
+        now,
+      });
+      const projection = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(
+        from.threadId,
+      );
+      const task = (taskId: NodeId) => projection.subagents.find((row) => row.id === taskId)!;
+      yield* eventSink.write({
+        commandId: CommandId.make(`command:seed-adoption:${name}`),
+        events: [
+          ...[
+            { taskId: finished.taskId, state: "claimed" as const },
+            { taskId: read.taskId, state: "acknowledged" as const },
+          ].map(({ taskId, state }) => ({
+            id: EventId.make(`event:${taskId}:finished`),
+            type: "subagent.updated" as const,
+            threadId: from.threadId,
+            runId: from.runId,
+            nodeId: taskId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: {
+              ...task(taskId),
+              status: "completed" as const,
+              result: "done",
+              completedAt: now,
+              completionDelivery: { state, observedByRunId: null },
+            },
+          })),
+          {
+            id: EventId.make(`event:${name}:working-card`),
+            type: "turn-item.updated" as const,
+            threadId: from.threadId,
+            runId: from.runId,
+            nodeId: working.taskId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`turn-item:${name}-working`),
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: working.taskId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 7,
+              status: "running" as const,
+              title: "Working",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "subagent" as const,
+              subagentId: working.taskId,
+              origin: "app_owned" as const,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              childThreadId: working.childThreadId,
+              prompt: "Run it.",
+              result: null,
+            },
+          },
+        ],
+      });
+      return { from, to, working, finished, read };
+    });
+
+  it.effect("moves working tasks and unread results to another chat's live turn", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { from, to, working, finished, read } = yield* seedAdoption("adopt-basic");
+      const commandId = CommandId.make("command:adopt-basic");
+
+      const result = yield* orchestrator.adoptSubagents({
+        commandId,
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+      });
+
+      assert.deepEqual(result.moved.map((task) => task.id).toSorted(), [
+        finished.taskId,
+        working.taskId,
+      ]);
+      const source = yield* orchestrator.getThreadProjection(from.threadId);
+      const target = yield* orchestrator.getThreadProjection(to.threadId);
+      // The read result and the chat's own task stay behind.
+      assert.deepEqual(source.subagents.map((task) => task.id).toSorted(), [
+        NodeId.make("node:adopt-basic-from-own"),
+        read.taskId,
+      ]);
+      // The old chat's reserved wake no longer names the moved result.
+      assert.deepEqual(
+        source.runs.find((run) => run.id === from.runId)?.delegatedCompletion?.delivery?.taskIds,
+        [NodeId.make("node:adopt-basic-from-own")],
+      );
+      const moved = (taskId: NodeId) => target.subagents.find((task) => task.id === taskId);
+      assert.equal(moved(working.taskId)?.runId, to.runId);
+      assert.equal(moved(working.taskId)?.parentNodeId, to.rootNodeId);
+      assert.equal(moved(working.taskId)?.completionWake, "always");
+      // The unread result is reserved for the adopter's live turn.
+      assert.equal(moved(finished.taskId)?.completionDelivery?.state, "claimed");
+      assert.equal(moved(finished.taskId)?.completionWake, "always");
+      const card = target.turnItems.find(
+        (item) => item.type === "subagent" && item.subagentId === working.taskId,
+      );
+      assert.equal(card?.runId, to.runId);
+      assert.isUndefined(
+        source.turnItems.find(
+          (item) => item.type === "subagent" && item.subagentId === working.taskId,
+        ),
+      );
+      const notice = source.turnItems.find((item) => item.type === "system_notice");
+      assert.deepEqual(
+        notice?.type === "system_notice" ? notice.movedSubagents?.taskIds.toSorted() : undefined,
+        [finished.taskId, working.taskId],
+      );
+      assert.isDefined(target.turnItems.find((item) => item.type === "system_notice"));
+      const child = yield* orchestrator.getThreadProjection(working.childThreadId);
+      assert.equal(child.thread.lineage.parentThreadId, to.threadId);
+      assert.equal(child.thread.lineage.rootThreadId, target.thread.lineage.rootThreadId);
+      const readChild = yield* orchestrator.getThreadProjection(read.childThreadId);
+      assert.equal(readChild.thread.lineage.parentThreadId, from.threadId);
+
+      // A retried call reports the same move; a new one finds nothing left.
+      const replay = yield* orchestrator.adoptSubagents({
+        commandId,
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+      });
+      assert.deepEqual(replay.moved.map((task) => task.id).toSorted(), [
+        finished.taskId,
+        working.taskId,
+      ]);
+      const again = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-basic-again"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+      });
+      assert.deepEqual(again.moved, []);
+
+      // The moved child's result now settles into the adopter.
+      yield* orchestrator.recoverDelegatedTask(working.childThreadId);
+      const settled = (yield* orchestrator.getThreadProjection(to.threadId)).subagents.find(
+        (task) => task.id === working.taskId,
+      );
+      assert.equal(settled?.status, "completed");
+      assert.notEqual(settled?.completionDelivery?.state, undefined);
+      assert.isUndefined(
+        (yield* orchestrator.getThreadProjection(from.threadId)).subagents.find(
+          (task) => task.id === working.taskId,
+        ),
+      );
+    }),
+  );
+
+  it.effect("takes a named delivered task, refuses cycles and joins an idle chat's last turn", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { from, to, read, working } = yield* seedAdoption("adopt-named");
+
+      const named = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-named"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+        taskIds: [read.taskId, NodeId.make("node:adopt-named-missing")],
+      });
+      assert.deepEqual(
+        named.moved.map((task) => task.id),
+        [read.taskId],
+      );
+      assert.deepEqual(named.skipped, [
+        { taskId: NodeId.make("node:adopt-named-missing"), reason: "Not a subagent of that chat." },
+      ]);
+      // An acknowledged result keeps its state.
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(to.threadId)).subagents.find(
+          (task) => task.id === read.taskId,
+        )?.completionDelivery?.state,
+        "acknowledged",
+      );
+
+      // A child can't take itself over from the chat above it.
+      const eventSink = yield* EventSink.EventSinkV2;
+      const childRun = runEvent({
+        threadId: read.childThreadId,
+        runId: RunId.make("run:adopt-named-child-live"),
+        ordinal: 2,
+        status: "running",
+        now: yield* DateTime.now,
+      });
+      yield* eventSink.write({
+        commandId: CommandId.make("command:adopt-named-child-live"),
+        events: [
+          {
+            ...childRun,
+            payload: { ...childRun.payload, rootNodeId: NodeId.make("node:adopt-named-child") },
+          },
+        ],
+      });
+      const cycle = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-named-cycle"),
+        threadId: read.childThreadId,
+        fromThreadId: to.threadId,
+        taskIds: [read.taskId],
+      });
+      assert.deepEqual(cycle, {
+        moved: [],
+        skipped: [{ taskId: read.taskId, reason: "It is this chat or above it." }],
+        asking: [],
+      });
+
+      const self = yield* orchestrator
+        .adoptSubagents({
+          commandId: CommandId.make("command:adopt-named-self"),
+          threadId: from.threadId,
+          fromThreadId: from.threadId,
+        })
+        .pipe(Effect.flip);
+      assert.equal(self._tag, "OrchestratorCommandRejectedError");
+
+      // A chat between turns takes them over too (the button): they join its latest turn,
+      // and a Stop that closed that turn to results no longer drops theirs.
+      const toRun = (yield* orchestrator.getThreadProjection(to.threadId)).runs.find(
+        (run) => run.id === to.runId,
+      )!;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:adopt-named-idle-prep"),
+        events: [
+          {
+            id: EventId.make("event:adopt-named-idle-prep"),
+            type: "run.updated",
+            threadId: to.threadId,
+            runId: to.runId,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...toRun,
+              status: "interrupted",
+              completedAt: yield* DateTime.now,
+              delegatedCompletion: { disposition: "stopped", nextGeneration: 1, delivery: null },
+            },
+          },
+        ],
+      });
+      const idle = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-named-idle"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+        taskIds: [working.taskId],
+      });
+      assert.deepEqual(
+        idle.moved.map((task) => task.id),
+        [working.taskId],
+      );
+      const adopter = yield* orchestrator.getThreadProjection(to.threadId);
+      const joined = adopter.subagents.find((task) => task.id === working.taskId);
+      assert.deepEqual([joined?.runId, joined?.completionWake], [to.runId, "always"]);
+      assert.equal(
+        adopter.runs.find((run) => run.id === to.runId)?.delegatedCompletion?.disposition,
+        "open",
+      );
+    }),
+  );
+
+  it.effect(
+    "wakes the adopter for an unread result and for a waited task that finishes later",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const { from, to, working, finished } = yield* seedAdoption("adopt-stranded");
+
+        // Make `finished` an unread completed task with completionWake: "always",
+        // and `working` a running task with completionWake: "settled_only".
+        const sourceBefore = yield* orchestrator.getThreadProjection(from.threadId);
+        const finishedTask = sourceBefore.subagents.find((t) => t.id === finished.taskId)!;
+        const workingTask = sourceBefore.subagents.find((t) => t.id === working.taskId)!;
+        yield* eventSink.write({
+          commandId: CommandId.make("command:adopt-stranded:prep"),
+          events: [
+            {
+              id: EventId.make("event:adopt-stranded:finished-always"),
+              type: "subagent.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: finished.taskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: { ...finishedTask, completionWake: "always" },
+            },
+            {
+              id: EventId.make("event:adopt-stranded:working-settled"),
+              type: "subagent.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: working.taskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: { ...workingTask, completionWake: "settled_only" },
+            },
+          ],
+        });
+
+        yield* orchestrator.adoptSubagents({
+          commandId: CommandId.make("command:adopt-stranded"),
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+        });
+
+        // The unread result is reserved for the adopter's turn at once.
+        const adopted = yield* orchestrator.getThreadProjection(to.threadId);
+        assert.equal(
+          adopted.subagents.find((t) => t.id === finished.taskId)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.include(
+          adopted.runs.find((r) => r.id === to.runId)?.delegatedCompletion?.delivery?.taskIds ?? [],
+          finished.taskId,
+        );
+        // No blocking wait of the adopter holds a waited task: it wakes the adopter like its own.
+        assert.equal(
+          adopted.subagents.find((t) => t.id === working.taskId)?.completionWake,
+          "always",
+        );
+        yield* orchestrator.recoverDelegatedTask(working.childThreadId);
+        const settled = yield* orchestrator.getThreadProjection(to.threadId);
+        assert.equal(settled.subagents.find((t) => t.id === working.taskId)?.status, "completed");
+        assert.include(
+          settled.runs.find((r) => r.id === to.runId)?.delegatedCompletion?.delivery?.taskIds ?? [],
+          working.taskId,
+        );
+      }),
+  );
+
+  it.effect("leaves a result the old chat's running wake is reading", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const { from, to, finished } = yield* seedAdoption("adopt-double-delivery");
+
+      // Materialize the old chat's delegated completion wake as a live running turn.
+      const sourceBefore = yield* orchestrator.getThreadProjection(from.threadId);
+      const delivery = sourceBefore.runs.find((r) => r.id === from.runId)!.delegatedCompletion!
+        .delivery!;
+      const wakeRunId = RunId.make("run:adopt-double-delivery-wake");
+      yield* eventSink.write({
+        commandId: CommandId.make("command:adopt-double-delivery:wake-running"),
+        events: [
+          {
+            id: EventId.make("event:adopt-double-delivery:wake-msg"),
+            type: "message.updated",
+            threadId: from.threadId,
+            runId: wakeRunId,
+            occurredAt: now,
+            payload: {
+              id: delivery.messageId,
+              threadId: from.threadId,
+              runId: wakeRunId,
+              nodeId: null,
+              role: "user",
+              text: "Subagent finished: done",
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "server",
+              delegatedCompletion: {
+                parentRunId: from.runId,
+                generation: delivery.generation,
+                taskIds: delivery.taskIds,
+              },
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            ...runEvent({
+              threadId: from.threadId,
+              runId: wakeRunId,
+              ordinal: 2,
+              status: "running",
+              userMessageId: delivery.messageId,
+              now,
+            }),
+          },
+        ],
+      });
+
+      // Adopter calls adoptSubagents while `from`'s wake run is actively running and reading `finished`!
+      const result = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-double-delivery"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+      });
+
+      assert.notInclude(
+        result.moved.map((t) => t.id),
+        finished.taskId,
+      );
+      const source = yield* orchestrator.getThreadProjection(from.threadId);
+      assert.isDefined(source.subagents.find((t) => t.id === finished.taskId));
+    }),
+  );
+
+  it.effect("acknowledges the rest of a carried turn after one of its tasks moved away", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const { from, to, read } = yield* seedAdoption("adopt-carried-crash");
+
+      const stayedTaskId = NodeId.make("node:adopt-carried-crash-from-own");
+      const sourceBefore = yield* orchestrator.getThreadProjection(from.threadId);
+      const stayedTask = sourceBefore.subagents.find((t) => t.id === stayedTaskId)!;
+      const carriedRun = runEvent({
+        threadId: from.threadId,
+        runId: RunId.make("run:adopt-carried-crash-carrier"),
+        ordinal: 2,
+        status: "completed",
+        now,
+      });
+      yield* eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:adopt-carried-crash"),
+        events: [
+          {
+            id: EventId.make("event:adopt-carried-crash:defer-stayed"),
+            type: "subagent.updated",
+            threadId: from.threadId,
+            runId: from.runId,
+            nodeId: stayedTaskId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: {
+              ...stayedTask,
+              completionDelivery: { state: "pending", withNextTurn: true, observedByRunId: null },
+            },
+          },
+          {
+            ...carriedRun,
+            payload: {
+              ...carriedRun.payload,
+              carriedTaskIds: [read.taskId, stayedTaskId],
+            },
+          },
+        ],
+      });
+
+      // Adopter explicitly adopts `read` (already acknowledged).
+      const adopted = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-carried-crash:adopt"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+        taskIds: [read.taskId],
+      });
+      assert.deepEqual(
+        adopted.moved.map((t) => t.id),
+        [read.taskId],
+      );
+
+      yield* orchestrator.recoverDelegatedTasks;
+      const after = yield* orchestrator.getThreadProjection(from.threadId);
+      assert.equal(
+        after.subagents.find((t) => t.id === stayedTaskId)?.completionDelivery?.state,
+        "acknowledged",
+      );
+    }),
+  );
+
+  it.effect("refuses to take over chats above the adopter's modes", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const { from, to, working } = yield* seedAdoption("adopt-mode-bypass");
+
+      // Adopter is supervised/plan; source and child are full-access/default.
+      const toThread = (yield* orchestrator.getThreadProjection(to.threadId)).thread;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:adopt-mode-bypass:lower-to"),
+        events: [
+          {
+            id: EventId.make("event:adopt-mode-bypass:lower-to"),
+            type: "thread.metadata-updated",
+            threadId: to.threadId,
+            occurredAt: now,
+            payload: {
+              ...toThread,
+              runtimeMode: "approval-required",
+              interactionMode: "plan",
+            },
+          },
+        ],
+      });
+
+      const refused = yield* orchestrator
+        .adoptSubagents({
+          commandId: CommandId.make("command:adopt-mode-bypass"),
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+          taskIds: [working.taskId],
+        })
+        .pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: "approval-required",
+            interactionMode: "plan",
+            callerThreadId: to.threadId,
+          }),
+          Effect.flip,
+        );
+      assert.equal(refused._tag, "OrchestratorThreadAboveModeLimitError");
+      const source = yield* orchestrator.getThreadProjection(from.threadId);
+      assert.isDefined(source.subagents.find((t) => t.id === working.taskId));
+    }),
+  );
+
+  it.effect("places the move notices after each chat's latest turn", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { from, to, working } = yield* seedAdoption("adopt-ordinal");
+
+      yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-ordinal"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+      });
+
+      const source = yield* orchestrator.getThreadProjection(from.threadId);
+      const target = yield* orchestrator.getThreadProjection(to.threadId);
+      const fromNotice = source.turnItems.find((item) => item.type === "system_notice")!;
+      const toNotice = target.turnItems.find((item) => item.type === "system_notice")!;
+      const movedCard = target.turnItems.find(
+        (item) => item.type === "subagent" && item.subagentId === working.taskId,
+      )!;
+      assert.isAtLeast(movedCard.ordinal, 1_000_001);
+      assert.isAtLeast(fromNotice.ordinal, 1_000_001);
+      assert.isAbove(toNotice.ordinal, movedCard.ordinal);
+    }),
+  );
+
+  it.effect("cancels the old chat's queued question notice and flags the question", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+      const now = yield* DateTime.now;
+      const { from, to, working } = yield* seedAdoption("adopt-question-stale");
+
+      // Child asks a pending question before adoption.
+      const requestId = RuntimeRequestId.make("req:adopt-question-stale");
+      const childProj = yield* orchestrator.getThreadProjection(working.childThreadId);
+      const childRun = childProj.runs[0]!;
+      const reqNodeId = NodeId.make("node:adopt-question-stale:req");
+      const pendingRequest = {
+        id: requestId,
+        nodeId: reqNodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input" as const,
+        status: "pending" as const,
+        responseCapability: { type: "message" as const },
+        createdAt: now,
+        resolvedAt: null,
+      };
+      yield* eventSink.write({
+        commandId: CommandId.make("command:adopt-question-stale:ask"),
+        events: [
+          {
+            id: EventId.make("event:adopt-question-stale:req"),
+            type: "runtime-request.updated",
+            threadId: working.childThreadId,
+            runId: childRun.id,
+            nodeId: reqNodeId,
+            occurredAt: now,
+            payload: pendingRequest,
+          },
+          {
+            id: EventId.make("event:adopt-question-stale:item"),
+            type: "turn-item.updated",
+            threadId: working.childThreadId,
+            runId: childRun.id,
+            nodeId: reqNodeId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("turn-item:adopt-question-stale:req"),
+              threadId: working.childThreadId,
+              runId: childRun.id,
+              nodeId: reqNodeId,
+              providerThreadId: childRun.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 10,
+              status: "waiting",
+              title: "Question",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "user_input_request",
+              requestId,
+              questions: [
+                {
+                  id: "q1",
+                  header: "Confirm",
+                  question: "Proceed?",
+                  options: [{ label: "Yes", description: "Go ahead" }],
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      // Reactor wakes the OLD parent (queues a run behind from.runId).
+      yield* reactor.handle({
+        id: EventId.make("event:adopt-question-stale:handle-ask"),
+        type: "runtime-request.updated",
+        threadId: working.childThreadId,
+        runId: childRun.id,
+        nodeId: reqNodeId,
+        occurredAt: now,
+        payload: pendingRequest,
+      });
+      const queuedOnFrom = (yield* orchestrator.getThreadProjection(from.threadId)).runs.find(
+        (r) => r.status === "queued",
+      );
+      assert.isDefined(queuedOnFrom);
+
+      const adopted = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-question-stale:adopt"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+        taskIds: [working.taskId],
+      });
+
+      assert.deepEqual(adopted.asking, [working.childThreadId]);
+      const fromAfter = yield* orchestrator.getThreadProjection(from.threadId);
+      assert.notEqual(fromAfter.runs.find((r) => r.id === queuedOnFrom!.id)?.status, "queued");
+
+      // Replaying the accepted move still reports the pending question.
+      const replayed = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-question-stale:adopt"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+        taskIds: [working.taskId],
+      });
+      assert.deepEqual(replayed.asking, [working.childThreadId]);
+    }).pipe(
+      Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provide(ProjectionStore.layer))),
+    ),
+  );
+
+  it.effect("takes an unread settled_only result finalized while the old run is live", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const now = yield* DateTime.now;
+      const { from, to } = yield* seedAdoption("adopt-settled-undef");
+
+      const waited = yield* seedRestartCancelledChild({
+        parentThreadId: from.threadId,
+        projectId: ProjectId.make("project:adopt-settled-undef-from"),
+        parentRunId: from.runId,
+        rootNodeId: from.rootNodeId,
+        name: "adopt-settled-undef-waited",
+        completionWake: "settled_only",
+        continuationPending: false,
+        runStatus: "completed",
+        now,
+      });
+
+      // Settle through the real finalizer while `from.runId` is still live.
+      yield* orchestrator.recoverDelegatedTask(waited.childThreadId);
+      const before = (yield* orchestrator.getThreadProjection(from.threadId)).subagents.find(
+        (t) => t.id === waited.taskId,
+      );
+      assert.equal(before?.status, "completed");
+      assert.isUndefined(before?.completionDelivery);
+
+      const defaultAdopt = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-settled-undef:default"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+      });
+      assert.include(
+        defaultAdopt.moved.map((t) => t.id),
+        waited.taskId,
+      );
+      const adopted = (yield* orchestrator.getThreadProjection(to.threadId)).subagents.find(
+        (t) => t.id === waited.taskId,
+      );
+      assert.equal(adopted?.completionDelivery?.state, "claimed");
+      assert.equal(adopted?.completionWake, "always");
+    }),
+  );
+
+  it.effect("reserves an explicitly named unread settled_only result on the adopter", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const { from, to } = yield* seedAdoption("adopt-settled-undef-explicit");
+
+      const waited = yield* seedRestartCancelledChild({
+        parentThreadId: from.threadId,
+        projectId: ProjectId.make("project:adopt-settled-undef-explicit-from"),
+        parentRunId: from.runId,
+        rootNodeId: from.rootNodeId,
+        name: "adopt-settled-undef-explicit-waited",
+        completionWake: "settled_only",
+        continuationPending: false,
+        runStatus: "completed",
+        now,
+      });
+
+      yield* orchestrator.recoverDelegatedTask(waited.childThreadId);
+      const moved = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-settled-undef-explicit"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+        taskIds: [waited.taskId],
+      });
+      assert.deepEqual(
+        moved.moved.map((t) => t.id),
+        [waited.taskId],
+      );
+
+      const toProj = yield* orchestrator.getThreadProjection(to.threadId);
+      const toRun = toProj.runs.find((r) => r.id === to.runId)!;
+      assert.include(toRun.delegatedCompletion?.delivery?.taskIds ?? [], waited.taskId);
+      yield* eventSink.write({
+        commandId: CommandId.make("command:adopt-settled-undef-explicit:end-to"),
+        events: [
+          {
+            id: EventId.make("event:adopt-settled-undef-explicit:end-to"),
+            type: "run.updated",
+            threadId: to.threadId,
+            runId: to.runId,
+            occurredAt: now,
+            payload: { ...toRun, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const after = yield* orchestrator.getThreadProjection(to.threadId);
+      const task = after.subagents.find((t) => t.id === waited.taskId);
+      assert.equal(task?.completionDelivery?.state, "claimed");
+    }),
+  );
+
+  it.effect(
+    "leaves a carried withNextTurn result after its carrying run completed before acknowledgement",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const now = yield* DateTime.now;
+        const { from, to, finished } = yield* seedAdoption("adopt-carried-completed-double");
+
+        const offersForTo: Array<
+          NonNullable<
+            ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
+          >
+        > = [];
+        yield* requests.take.pipe(
+          Effect.tap((req) =>
+            Effect.sync(() => {
+              if (req.threadId === to.threadId && req.delegatedCompletion !== undefined) {
+                offersForTo.push(req.delegatedCompletion);
+              }
+            }),
+          ),
+          Effect.forever,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+        const sourceBefore = yield* orchestrator.getThreadProjection(from.threadId);
+        const finishedTask = sourceBefore.subagents.find((t) => t.id === finished.taskId)!;
+        const fromRun = sourceBefore.runs.find((r) => r.id === from.runId)!;
+        const carrierRun = runEvent({
+          threadId: from.threadId,
+          runId: RunId.make("run:adopt-carried-completed-double-carrier"),
+          ordinal: 2,
+          status: "completed",
+          now,
+        });
+        yield* eventSink.write({
+          commandId: CommandId.make("command:runtime-reconcile:adopt-carried-completed-double"),
+          events: [
+            {
+              id: EventId.make("event:adopt-carried-completed-double:clear-delivery"),
+              type: "run.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              occurredAt: now,
+              payload: {
+                ...fromRun,
+                delegatedCompletion: { ...fromRun.delegatedCompletion!, delivery: null },
+              },
+            },
+            {
+              id: EventId.make("event:adopt-carried-completed-double:with-next-turn"),
+              type: "subagent.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: finished.taskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                ...finishedTask,
+                completionDelivery: { state: "pending", withNextTurn: true, observedByRunId: null },
+              },
+            },
+            {
+              ...carrierRun,
+              payload: { ...carrierRun.payload, carriedTaskIds: [finished.taskId] },
+            },
+          ],
+        });
+
+        const adopted = yield* orchestrator.adoptSubagents({
+          commandId: CommandId.make("command:adopt-carried-completed-double:adopt"),
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+        });
+        const toAfter = yield* orchestrator.getThreadProjection(to.threadId);
+        assert.notInclude(
+          toAfter.runs.find((r) => r.id === to.runId)?.delegatedCompletion?.delivery?.taskIds ?? [],
+          finished.taskId,
+        );
+        assert.notInclude(
+          adopted.moved.map((t) => t.id),
+          finished.taskId,
+        );
+        assert.lengthOf(offersForTo, 0);
+      }),
+  );
+
+  it.effect("leaves a result after the old chat's wake run completed before finalization", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      const now = yield* DateTime.now;
+      const { from, to, finished } = yield* seedAdoption("adopt-wake-completed-double");
+
+      const offersForTo: Array<
+        NonNullable<ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]>
+      > = [];
+      yield* requests.take.pipe(
+        Effect.tap((req) =>
+          Effect.sync(() => {
+            if (req.threadId === to.threadId && req.delegatedCompletion !== undefined) {
+              offersForTo.push(req.delegatedCompletion);
+            }
+          }),
+        ),
+        Effect.forever,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+
+      const sourceBefore = yield* orchestrator.getThreadProjection(from.threadId);
+      const delivery = sourceBefore.runs.find((r) => r.id === from.runId)!.delegatedCompletion!
+        .delivery!;
+      const wakeRunId = RunId.make("run:adopt-wake-completed-double-wake");
+      yield* eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:adopt-wake-completed-double"),
+        events: [
+          {
+            id: EventId.make("event:adopt-wake-completed-double:wake-msg"),
+            type: "message.updated",
+            threadId: from.threadId,
+            runId: wakeRunId,
+            occurredAt: now,
+            payload: {
+              id: delivery.messageId,
+              threadId: from.threadId,
+              runId: wakeRunId,
+              nodeId: null,
+              role: "user",
+              text: "Subagent finished: done",
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "server",
+              delegatedCompletion: {
+                parentRunId: from.runId,
+                generation: delivery.generation,
+                taskIds: delivery.taskIds,
+              },
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          runEvent({
+            threadId: from.threadId,
+            runId: wakeRunId,
+            ordinal: 2,
+            status: "completed",
+            userMessageId: delivery.messageId,
+            now,
+          }),
+        ],
+      });
+
+      const adopted = yield* orchestrator.adoptSubagents({
+        commandId: CommandId.make("command:adopt-wake-completed-double:adopt"),
+        threadId: to.threadId,
+        fromThreadId: from.threadId,
+      });
+      const toAfter = yield* orchestrator.getThreadProjection(to.threadId);
+      assert.notInclude(
+        toAfter.runs.find((r) => r.id === to.runId)?.delegatedCompletion?.delivery?.taskIds ?? [],
+        finished.taskId,
+      );
+      assert.notInclude(
+        adopted.moved.map((t) => t.id),
+        finished.taskId,
+      );
+      assert.lengthOf(offersForTo, 0);
+    }),
+  );
+
+  it.effect(
+    "keeps every moved report when folding multiple unread results into a queued wake",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const { from, to, finished } = yield* seedAdoption("adopt-multi-queued");
+
+        const finished2 = yield* seedRestartCancelledChild({
+          parentThreadId: from.threadId,
+          projectId: ProjectId.make("project:adopt-multi-queued-from"),
+          parentRunId: from.runId,
+          rootNodeId: from.rootNodeId,
+          name: "adopt-multi-queued-unread-2",
+          completionWake: "always",
+          continuationPending: false,
+          runStatus: "completed",
+          now,
+        });
+        const fromProj = yield* orchestrator.getThreadProjection(from.threadId);
+        const f1 = fromProj.subagents.find((t) => t.id === finished.taskId)!;
+        const f2 = fromProj.subagents.find((t) => t.id === finished2.taskId)!;
+
+        const toProj = yield* orchestrator.getThreadProjection(to.threadId);
+        const toRun = toProj.runs.find((r) => r.id === to.runId)!;
+        const toOwnId = NodeId.make("node:adopt-multi-queued-to-own");
+        const wakeMsgId = MessageId.make("message:adopt-multi-queued-wake");
+        const wakeRunId = RunId.make("run:adopt-multi-queued-wake");
+        yield* eventSink.write({
+          commandId: CommandId.make("command:adopt-multi-queued:prep"),
+          events: [
+            {
+              id: EventId.make("event:adopt-multi-queued:f1"),
+              type: "subagent.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: f1.id,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                ...f1,
+                result: "ALPHA_UNIQUE_REPORT",
+                startedAt: now,
+                completionDelivery: { state: "pending", observedByRunId: null },
+              },
+            },
+            {
+              id: EventId.make("event:adopt-multi-queued:f2"),
+              type: "subagent.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: f2.id,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                ...f2,
+                status: "completed",
+                result: "BETA_UNIQUE_REPORT",
+                startedAt: DateTime.add(now, { seconds: 1 }),
+                completedAt: DateTime.add(now, { seconds: 1 }),
+                completionDelivery: { state: "pending", observedByRunId: null },
+              },
+            },
+            {
+              id: EventId.make("event:adopt-multi-queued:to-run"),
+              type: "run.updated",
+              threadId: to.threadId,
+              runId: to.runId,
+              occurredAt: now,
+              payload: {
+                ...toRun,
+                delegatedCompletion: {
+                  disposition: "open",
+                  nextGeneration: 2,
+                  delivery: { generation: 1, messageId: wakeMsgId, taskIds: [toOwnId] },
+                },
+              },
+            },
+            {
+              id: EventId.make("event:adopt-multi-queued:wake-msg"),
+              type: "message.updated",
+              threadId: to.threadId,
+              runId: wakeRunId,
+              occurredAt: now,
+              payload: {
+                id: wakeMsgId,
+                threadId: to.threadId,
+                runId: wakeRunId,
+                nodeId: null,
+                role: "user",
+                text: "Initial wake",
+                attachments: [],
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "server",
+                delegatedCompletion: {
+                  parentRunId: to.runId,
+                  generation: 1,
+                  taskIds: [toOwnId],
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            runEvent({
+              threadId: to.threadId,
+              runId: wakeRunId,
+              ordinal: 2,
+              status: "queued",
+              userMessageId: wakeMsgId,
+              now,
+            }),
+          ],
+        });
+
+        yield* orchestrator.adoptSubagents({
+          commandId: CommandId.make("command:adopt-multi-queued:adopt"),
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+          taskIds: [f1.id, f2.id],
+        });
+
+        const after = yield* orchestrator.getThreadProjection(to.threadId);
+        const wakeMsg = after.messages.find((m) => m.id === wakeMsgId)!;
+        assert.include(wakeMsg.text, "ALPHA_UNIQUE_REPORT");
+        assert.include(wakeMsg.text, "BETA_UNIQUE_REPORT");
+      }),
+  );
+
+  it.effect("ignores deleted grandchildren when adopting under a mode limit", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const { from, to, working } = yield* seedAdoption("adopt-deleted-descendant");
+
+      // Lower from, to, and working to approval-required/plan; seed a deleted full-access grandchild.
+      const [fromThread, toThread, workingThread] = yield* Effect.all([
+        orchestrator.getThreadProjection(from.threadId).pipe(Effect.map((p) => p.thread)),
+        orchestrator.getThreadProjection(to.threadId).pipe(Effect.map((p) => p.thread)),
+        orchestrator.getThreadProjection(working.childThreadId).pipe(Effect.map((p) => p.thread)),
+      ]);
+      const grandchild = yield* seedRestartCancelledChild({
+        parentThreadId: working.childThreadId,
+        projectId: ProjectId.make("project:adopt-deleted-descendant-from"),
+        parentRunId: working.childRunId,
+        rootNodeId: NodeId.make("node:adopt-deleted-descendant-child-root"),
+        name: "adopt-deleted-descendant-grandchild",
+        completionWake: "always",
+        continuationPending: false,
+        runStatus: "completed",
+        now,
+      });
+      const grandchildThread = (yield* orchestrator.getThreadProjection(grandchild.childThreadId))
+        .thread;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:adopt-deleted-descendant:prep"),
+        events: [
+          ...[fromThread, toThread, workingThread].map((thread) => ({
+            id: EventId.make(`event:adopt-deleted-descendant:lower:${thread.id}`),
+            type: "thread.metadata-updated" as const,
+            threadId: thread.id,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              runtimeMode: "approval-required" as const,
+              interactionMode: "plan" as const,
+            },
+          })),
+          {
+            id: EventId.make("event:adopt-deleted-descendant:delete-grandchild"),
+            type: "thread.deleted",
+            threadId: grandchildThread.id,
+            occurredAt: now,
+            payload: { ...grandchildThread, deletedAt: now },
+          },
+        ],
+      });
+
+      const adopted = yield* orchestrator
+        .adoptSubagents({
+          commandId: CommandId.make("command:adopt-deleted-descendant:adopt"),
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+          taskIds: [working.taskId],
+        })
+        .pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: "approval-required",
+            interactionMode: "plan",
+            callerThreadId: to.threadId,
+          }),
+        );
+      assert.deepEqual(
+        adopted.moved.map((t) => t.id),
+        [working.taskId],
+      );
+      const deletedAfter = (yield* orchestrator.getThreadProjection(grandchild.childThreadId))
+        .thread;
+      assert.equal(deletedAfter.lineage.rootThreadId, grandchildThread.lineage.rootThreadId);
+      assert.notEqual(deletedAfter.lineage.rootThreadId, to.threadId);
+    }),
+  );
+
+  it.effect(
+    "lists and adopts remote subagents only with held remote locks, cancels A's queued question notice, and replays safely",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const { from, to } = yield* seedAdoption("adopt-remote");
+        const remoteTaskId = NodeId.make("workstation-remote-task-1");
+        const remoteChildId = ThreadId.make("workstation-remote-task-1");
+        const questionMsgId = MessageId.make(
+          `message:delegated-task-question:${from.threadId}:req-remote-1`,
+        );
+        const queuedRunId = RunId.make("run:adopt-remote-question-queued");
+
+        yield* eventSink.write({
+          commandId: CommandId.make("command:adopt-remote:seed"),
+          events: [
+            {
+              id: EventId.make("event:adopt-remote:task"),
+              type: "subagent.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: remoteTaskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: remoteTaskId,
+                threadId: from.threadId,
+                runId: from.runId,
+                parentNodeId: from.rootNodeId,
+                origin: "app_owned",
+                remote: { environmentId: EnvironmentId.make("workstation-test") },
+                createdBy: "agent",
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: null,
+                childThreadId: remoteChildId,
+                nativeTaskRef: null,
+                prompt: "Run on Workstation",
+                title: "Workstation task",
+                model: modelSelection.model,
+                modelSelection,
+                completionWake: "always",
+                status: "running",
+                progress: "Running on Workstation",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("event:adopt-remote:node"),
+              type: "node.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: remoteTaskId,
+              driver,
+              occurredAt: now,
+              payload: {
+                id: remoteTaskId,
+                threadId: from.threadId,
+                runId: from.runId,
+                parentNodeId: from.rootNodeId,
+                rootNodeId: from.rootNodeId,
+                kind: "subagent",
+                status: "running",
+                countsForRun: false,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+            {
+              id: EventId.make("event:adopt-remote:card"),
+              type: "turn-item.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              nodeId: remoteTaskId,
+              driver,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`turn-item:${remoteTaskId}`),
+                threadId: from.threadId,
+                runId: from.runId,
+                nodeId: remoteTaskId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 20,
+                status: "running",
+                title: "Workstation task",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                type: "subagent",
+                subagentId: remoteTaskId,
+                origin: "app_owned",
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                childThreadId: remoteChildId,
+                prompt: "Run on Workstation",
+                result: null,
+              },
+            },
+            {
+              id: EventId.make("event:adopt-remote:question-msg"),
+              type: "message.updated",
+              threadId: from.threadId,
+              runId: queuedRunId,
+              occurredAt: now,
+              payload: {
+                id: questionMsgId,
+                threadId: from.threadId,
+                runId: queuedRunId,
+                nodeId: null,
+                role: "user",
+                text: "Question from Workstation child",
+                attachments: [],
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "server",
+                notification: {
+                  source: { kind: "delegated_task", taskIds: [remoteTaskId] },
+                  outcome: "updated",
+                  summary: "Question",
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            runEvent({
+              threadId: from.threadId,
+              runId: queuedRunId,
+              ordinal: 2,
+              status: "queued",
+              userMessageId: questionMsgId,
+              now,
+            }),
+          ],
+        });
+
+        // Default excludes remote tasks; includeRemote includes them (even without a local child thread).
+        const defaultSources = yield* orchestrator.subagentTakeoverSources(to.threadId);
+        const withRemoteSources = yield* orchestrator.subagentTakeoverSources(to.threadId, {
+          includeRemote: true,
+        });
+        assert.equal(defaultSources.find((s) => s.threadId === from.threadId)?.count, 2);
+        assert.equal(withRemoteSources.find((s) => s.threadId === from.threadId)?.count, 3);
+
+        // Without remote lock hooks, the remote task is still skipped.
+        const skipped = yield* orchestrator.adoptSubagents({
+          commandId: CommandId.make("command:adopt-remote:no-lock"),
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+          taskIds: [remoteTaskId],
+        });
+        assert.deepEqual(skipped.moved, []);
+        assert.deepEqual(skipped.skipped, [
+          { taskId: remoteTaskId, reason: "Runs on another computer." },
+        ]);
+
+        // With remote lock hooks, it moves cleanly and cancels A's queued question notice.
+        const cmdId = CommandId.make("command:adopt-remote:move");
+        const moved = yield* orchestrator.adoptSubagents({
+          commandId: cmdId,
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+          taskIds: [remoteTaskId],
+          remote: {
+            canMove: (task) => task.id === remoteTaskId,
+            isLocked: (task) => task.id === remoteTaskId,
+          },
+        });
+        assert.deepEqual(
+          moved.moved.map((t) => t.id),
+          [remoteTaskId],
+        );
+        assert.equal(moved.moved[0]?.threadId, to.threadId);
+        assert.equal(moved.moved[0]?.runId, to.runId);
+        const fromAfter = yield* orchestrator.getThreadProjection(from.threadId);
+        const toAfter = yield* orchestrator.getThreadProjection(to.threadId);
+        assert.isUndefined(fromAfter.subagents.find((t) => t.id === remoteTaskId));
+        assert.equal(toAfter.subagents.find((t) => t.id === remoteTaskId)?.runId, to.runId);
+        assert.notEqual(fromAfter.runs.find((r) => r.id === queuedRunId)?.status, "queued");
+        const fromNotice = fromAfter.turnItems.find((item) => item.type === "system_notice");
+        assert.include(
+          fromNotice?.type === "system_notice" ? fromNotice.message : "",
+          "Moved 1 subagent",
+        );
+
+        // Replay of the same commandId is idempotent.
+        const replay = yield* orchestrator.adoptSubagents({
+          commandId: cmdId,
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+          taskIds: [remoteTaskId],
+        });
+        assert.deepEqual(
+          replay.moved.map((t) => t.id),
+          [remoteTaskId],
+        );
+      }),
+  );
+
+  // A stale remote.sync to the old chat after a remote adopt never re-creates the task there.
+  it.effect(
+    "a stale remote.sync to the old chat after a remote adopt never re-creates the task there",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const { from, to } = yield* seedAdoption("review-stale-sync");
+        const remoteTaskId = NodeId.make("workstation-review-stale");
+        const remoteChildId = ThreadId.make("workstation-review-stale");
+        const task = {
+          id: remoteTaskId,
+          threadId: from.threadId,
+          runId: from.runId,
+          parentNodeId: from.rootNodeId,
+          origin: "app_owned" as const,
+          remote: { environmentId: EnvironmentId.make("workstation-test") },
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          providerThreadId: null,
+          childThreadId: remoteChildId,
+          nativeTaskRef: null,
+          prompt: "Run on Workstation",
+          title: "Workstation task",
+          model: modelSelection.model,
+          modelSelection,
+          completionWake: "always" as const,
+          status: "running" as const,
+          progress: "Running on Workstation",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        };
+        yield* orchestrator.dispatch({
+          type: "delegated_task.remote.sync",
+          commandId: CommandId.make("command:review-stale:seed"),
+          threadId: from.threadId,
+          task,
+        });
+        const moved = yield* orchestrator.adoptSubagents({
+          commandId: CommandId.make("command:review-stale:adopt"),
+          threadId: to.threadId,
+          fromThreadId: from.threadId,
+          taskIds: [remoteTaskId],
+          remote: { canMove: () => true, isLocked: () => true },
+        });
+        assert.deepEqual(
+          moved.moved.map((t) => t.id),
+          [remoteTaskId],
+        );
+        const staleSync = yield* orchestrator
+          .dispatch({
+            type: "delegated_task.remote.sync",
+            commandId: CommandId.make("command:review-stale:result"),
+            threadId: from.threadId,
+            task: {
+              ...task,
+              status: "completed",
+              progress: undefined,
+              result: "Workstation task finished.",
+              completedAt: now,
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(staleSync._tag, "OrchestratorDispatchError");
+        assert.include(
+          String(
+            staleSync.cause instanceof Error && "cause" in staleSync.cause
+              ? staleSync.cause.cause
+              : staleSync.cause,
+          ),
+          "another chat",
+        );
+        const fromAfter = yield* orchestrator.getThreadProjection(from.threadId);
+        const toAfter = yield* orchestrator.getThreadProjection(to.threadId);
+        const inA = fromAfter.subagents.find((t) => t.id === remoteTaskId);
+        const inB = toAfter.subagents.find((t) => t.id === remoteTaskId);
+        assert.isUndefined(
+          inA,
+          `old chat A got the moved task back (status ${inA?.status}, delivery ${inA?.completionDelivery?.state}); B's copy: ${inB?.threadId} ${inB?.status}`,
+        );
+      }),
+  );
+
+  // Repeated moves A -> B -> A -> B include the adopt commandId in the reparent commandId.
+  it.effect("a remote child moved A -> B -> A -> B ends under B on its host", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projects = yield* ProjectService.ProjectService;
+      const projectId = ProjectId.make("project:review-reparent");
+      const childId = ThreadId.make("workstation-review-reparent-child");
+      const macEnv = EnvironmentId.make("mac-env-review");
+      const leadA = ThreadId.make("thread:review-lead-a");
+      const leadB = ThreadId.make("thread:review-lead-b");
+      yield* projects.create({
+        commandId: CommandId.make("command:review-reparent:project"),
+        projectId,
+        title: "Review reparent",
+        workspaceRoot: "/workspace/review-reparent",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "system",
+        creationSource: "server",
+        commandId: CommandId.make("command:review-reparent:create"),
+        threadId: childId,
+        projectId,
+        title: "Remote child",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        remoteParent: { environmentId: macEnv, threadId: leadA },
+      });
+      const reparent = (
+        fromId: ThreadId,
+        toId: ThreadId,
+        adoptCommandId: string,
+        generation: number,
+      ) =>
+        orchestrator.dispatch({
+          type: "thread.remote-parent.reparent",
+          commandId: CommandId.make(
+            `reparent:${childId}:${fromId}:${toId}:g${generation}:${adoptCommandId}`,
+          ),
+          threadId: childId,
+          parentEnvironmentId: macEnv,
+          fromParentThreadId: fromId,
+          toParentThreadId: toId,
+          generation: NonNegativeInt.make(generation),
+        });
+      const parentNow = Effect.map(
+        orchestrator.getThreadProjection(childId),
+        (p) => p.thread.lineage.parentThreadId,
+      );
+      yield* reparent(leadA, leadB, "adopt-1", 1);
+      assert.equal(yield* parentNow, leadB);
+      yield* reparent(leadB, leadA, "adopt-2", 2);
+      assert.equal(yield* parentNow, leadA);
+      const third = yield* reparent(leadA, leadB, "adopt-3", 3);
+      assert.equal(
+        yield* parentNow,
+        leadB,
+        `third move reported success (sequence ${third.sequence}) but the child still names A`,
+      );
+    }),
+  );
+
+  // getSubagentTakeoverSources' LEFT JOIN still requires a live child row for local tasks.
+  it.effect(
+    "a local subagent whose child chat row is missing is not a takeover source (as before)",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const { to } = yield* seedAdoption("review-ghost-to");
+        const ghost = {
+          threadId: ThreadId.make("thread:review-ghost-lead"),
+          runId: RunId.make("run:review-ghost-lead"),
+          rootNodeId: NodeId.make("node:review-ghost-lead-root"),
+        };
+        yield* seedParentWithTerminalTask({
+          ...ghost,
+          projectId: ProjectId.make("project:review-ghost"),
+          taskId: NodeId.make("node:review-ghost-own"),
+          deliveryState: "acknowledged",
+          now,
+        });
+        const localTaskId = NodeId.make("node:review-ghost-local");
+        yield* eventSink.write({
+          commandId: CommandId.make("command:review-ghost:task"),
+          events: [
+            {
+              id: EventId.make("event:review-ghost:task"),
+              type: "subagent.updated",
+              threadId: ghost.threadId,
+              runId: ghost.runId,
+              nodeId: localTaskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: localTaskId,
+                threadId: ghost.threadId,
+                runId: ghost.runId,
+                parentNodeId: ghost.rootNodeId,
+                origin: "app_owned",
+                createdBy: "agent",
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: null,
+                // No thread row exists for this child.
+                childThreadId: ThreadId.make("thread:review-ghost-missing-child"),
+                nativeTaskRef: null,
+                prompt: "Local work",
+                title: "Local task",
+                model: modelSelection.model,
+                modelSelection,
+                completionWake: "always",
+                status: "running",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        const sources = yield* orchestrator.subagentTakeoverSources(to.threadId);
+        assert.isUndefined(
+          sources.find((s) => s.threadId === ghost.threadId),
+          "a chat whose only owed subagent has no child chat is listed as a takeover source",
+        );
+      }),
   );
 });

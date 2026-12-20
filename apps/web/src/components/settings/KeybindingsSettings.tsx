@@ -591,16 +591,19 @@ function WhenExpressionBuilder({
         <div className="min-w-0">
           <div className="text-sm font-medium text-foreground">When</div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <Button type="button" variant="outline" size="compact" onClick={addRootCondition}>
-            <PlusIcon className="size-3.5" />
-            Condition
-          </Button>
-          <Button type="button" variant="outline" size="compact" onClick={addRootGroup}>
-            <PlusIcon className="size-3.5" />
-            Group
-          </Button>
-        </div>
+        {/* An empty expression offers these in its own box below. */}
+        {value ? (
+          <div className="flex shrink-0 items-center gap-2">
+            <Button type="button" variant="outline" size="compact" onClick={addRootCondition}>
+              <PlusIcon className="size-3.5" />
+              Condition
+            </Button>
+            <Button type="button" variant="outline" size="compact" onClick={addRootGroup}>
+              <PlusIcon className="size-3.5" />
+              Group
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       <div className="space-y-1.5">
@@ -1188,6 +1191,7 @@ function NewKeybindingSettingsRow(props: NewKeybindingProps) {
   return (
     <SettingsRow
       className="bg-muted/15"
+      wideControl
       title="New keybinding"
       description={
         <span className="flex h-6 items-center gap-1.5">

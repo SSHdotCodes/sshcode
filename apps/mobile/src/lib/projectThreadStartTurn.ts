@@ -4,6 +4,7 @@ import {
   ThreadId,
   type ChatAttachment,
   type ModelSelection,
+  type ModelPickerChoice,
   type OrchestrationMessageContext,
   type ProjectId,
   type ProviderInteractionMode,
@@ -27,6 +28,7 @@ export interface ProjectThreadStartTurnSpec {
   /** New uploads or server-owned attachments from a cancelled setup. */
   readonly uploadedAttachments: ReadonlyArray<UploadedMobileAttachment | ChatAttachment>;
   readonly modelSelection: ModelSelection;
+  readonly modelPick?: ModelPickerChoice;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   readonly workspaceMode: "local" | "worktree";
@@ -63,6 +65,7 @@ export function buildProjectThreadStartTurnInput(spec: ProjectThreadStartTurnSpe
         projectId: spec.projectId,
         title,
         modelSelection: spec.modelSelection,
+        ...(spec.modelPick && { modelPick: spec.modelPick }),
         runtimeMode: spec.runtimeMode,
         interactionMode: spec.interactionMode,
         branch: spec.branch,

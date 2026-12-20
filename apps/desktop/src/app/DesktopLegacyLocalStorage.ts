@@ -74,7 +74,7 @@ const make = Effect.gen(function* () {
     const marker = yield* Ref.get(markerPath);
     if (Option.isNone(marker)) return;
     yield* fs
-      .writeFileString(marker.value, "")
+      .writeFileString(marker.value, "", { mode: 0o600 })
       .pipe(
         Effect.catch((error) =>
           Effect.logWarning("Could not record the V1 Local Storage import", error),

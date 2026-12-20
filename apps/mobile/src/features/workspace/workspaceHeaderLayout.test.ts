@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { workspaceTitleMaxWidth } from "./workspaceHeaderLayout";
+import { sidebarHasWorkspaceStatus, workspaceTitleMaxWidth } from "./workspaceHeaderLayout";
+
+describe("Duo usage rings", () => {
+  it("leaves the tab bar clear when the unfolded sidebar owns the rings", () => {
+    expect(sidebarHasWorkspaceStatus(false, true, true)).toBe(true);
+  });
+  it("keeps status reachable when folded, in a native primary list or with the sidebar hidden", () => {
+    expect(sidebarHasWorkspaceStatus(false, false, true)).toBe(false);
+    expect(sidebarHasWorkspaceStatus(true, true, true)).toBe(false);
+    expect(sidebarHasWorkspaceStatus(false, true, false)).toBe(false);
+  });
+});
 
 describe("workspaceTitleMaxWidth", () => {
   it("leaves room for Settings and Search", () => {

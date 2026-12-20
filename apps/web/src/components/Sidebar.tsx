@@ -30,6 +30,7 @@ import { sessionBoxActivity } from "@t3tools/shared/sessionBoxes";
 import {
   sessionBoxStepText,
   sessionBoxConnectionPresentation,
+  workStatusLines,
 } from "@t3tools/client-runtime/state/session-boxes";
 import { environmentPresentations } from "../state/presentation";
 import { serverEnvironment } from "../state/server";
@@ -49,7 +50,6 @@ import { useSidebarChatTabSelection } from "./sidebar/useSidebarChatTabSelection
 import { CollapsibleSectionHeader } from "./ui/collapsible-section-header";
 import {
   setThreadChangeRequestSnapshot,
-  ThreadCpuIndicator,
   ThreadTerminalStatusButton,
 } from "./ThreadStatusIndicators";
 import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
@@ -64,7 +64,12 @@ import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePull
 import { resolveThreadCurrentPullRequestLink } from "@t3tools/shared/threadPullRequests";
 import { useAtomValue } from "@effect/atom-react";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
-import { longRunningFactsForShell, pinnedWaitingLine } from "@t3tools/shared/chatControls";
+import {
+  longRunningFactsForShell,
+  pinnedWaitingLine,
+  turnWait,
+  turnWaitLabel,
+} from "@t3tools/shared/chatControls";
 import {
   antigravityCommandWaitMinutes,
   presentBackgroundWaitInThreadRow,
@@ -177,6 +182,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -279,6 +285,7 @@ import { useEnvironments } from "../state/environments";
 import { useSidebarLayout } from "./sessionBoxes/sidebarLayout";
 import { useNowMinute, useNowMinuteMs, useNowMinuteValue } from "../hooks/useNowMinute";
 import { useNowSecond } from "../hooks/useNowSecond";
+import { TurnWaitClock } from "./TurnWaitClock";
 import {
   useEnvironmentIdentities,
   useConnectedEnvironmentIds,
@@ -392,6 +399,7 @@ import { SidebarDragLifecycle, SidebarPointerSensor } from "./Sidebar.pointer";
 import { createSidebarPrefetch } from "./Sidebar.prefetch";
 import { createSidebarPendingActions, type SidebarPendingAction } from "./Sidebar.optimistic";
 import { createSidebarListMotion, STATIC_ROW_ATTRIBUTE } from "./Sidebar.motion";
+import { resolveSidebarRowStatePlacement, waitDetailAfterWaitingState } from "./Sidebar.rowState";
 import {
   ThreadPullRequestBadgeControl,
   ThreadPullRequestsMiniList,
@@ -516,11 +524,20 @@ function threadTimeLabel(thread: SidebarThreadSummary, nowMs: number): string {
     : compactSidebarTimeLabel(formatRelativeTimeLabel(timestamp, nowMs));
 }
 
-// A minute tick only needs to update the timestamp on an idle row.
-function SidebarThreadTime({ timestamp }: { timestamp: string | null }) {
-  return useNowMinuteValue((nowMs) =>
-    timestamp === null ? "" : compactSidebarTimeLabel(formatRelativeTimeLabel(timestamp, nowMs)),
-  );
+// A minute tick only needs to update the timestamp on an idle row. Spelled out ("1h ago")
+// where the time stands alone under a title; a bare "1h" there read as nothing.
+function SidebarThreadTime({
+  timestamp,
+  spelled = false,
+}: {
+  timestamp: string | null;
+  spelled?: boolean;
+}) {
+  return useNowMinuteValue((nowMs) => {
+    if (timestamp === null) return "";
+    const label = formatRelativeTimeLabel(timestamp, nowMs);
+    return spelled && label !== "just now" ? label : compactSidebarTimeLabel(label);
+  });
 }
 
 const sidebarThreadPaintings = new WeakMap<EnvironmentThreadShell, SessionBoxPaint>();
@@ -605,6 +622,8 @@ function terminalProcessLabel(count: number): string {
 function SidebarProviderStack(props: {
   thread: SidebarThreadSummary;
   providerEntryByInstanceId: ReadonlyMap<string, ProviderInstanceEntry>;
+  /** The logo stands alone at the end of a picture row, a size up from an inline mark. */
+  column?: boolean;
 }) {
   const stack = resolveThreadProviderStack(props.thread);
   const currentInstanceId = stack[stack.length - 1]!;
@@ -616,6 +635,7 @@ function SidebarProviderStack(props: {
   );
   const current = (
     <ProviderInstanceIcon
+      model={props.thread.modelSelection.model}
       driverKind={currentEntry.driverKind}
       displayName={currentEntry.displayName}
       accentColor={currentEntry.accentColor}
@@ -623,7 +643,7 @@ function SidebarProviderStack(props: {
       acpRegistryIconUrl={currentEntry.acpRegistryIconUrl}
       showBadge={showInstanceBadge}
       // Glyph dims, badge stays saturated; offset matches the composer trigger.
-      iconClassName="size-3.5 opacity-60"
+      iconClassName={props.column ? "size-4 opacity-80" : "size-3.5 opacity-60"}
     />
   );
   if (stack.length === 1) {
@@ -641,7 +661,9 @@ function SidebarProviderStack(props: {
             displayName={entry.displayName}
             acpRegistryAgentId={entry.acpRegistryAgentId}
             acpRegistryIconUrl={entry.acpRegistryIconUrl}
-            iconClassName="size-3 opacity-35 grayscale"
+            iconClassName={
+              props.column ? "size-3.5 opacity-35 grayscale" : "size-3 opacity-35 grayscale"
+            }
           />
         );
       })}
@@ -862,6 +884,29 @@ function SidebarThreadMessagePreview({
   );
 }
 
+// Mounted by the open hover card. Long replies can put the timeline timer
+// several screens away, and other running chats need no navigation to check.
+function SidebarWorkDetail({ thread }: { thread: SidebarThreadSummary }) {
+  const now = useNowMinuteMs();
+  // The card can show the whole progress line even when the row only
+  // has room for counts and one time. Keep decisions ahead of progress.
+  const progress =
+    thread.runtime?.activeRunId == null && resolveSidebarThreadStatus(thread) === "waiting"
+      ? waitingChatProgress(thread.pendingBackgroundTasks, now)
+      : null;
+  const lines = progress ? [progress.line] : workStatusLines(thread.source, now);
+  if (!lines.length) return null;
+  return (
+    <div className="space-y-0.5 border-t border-border/60 pt-2 text-xs leading-snug text-muted-foreground">
+      {lines.map((line, index) => (
+        <p key={line} className={index === 0 ? "font-medium text-foreground" : undefined}>
+          {line}
+        </p>
+      ))}
+    </div>
+  );
+}
+
 function SidebarThreadTooltip({
   thread,
   prefetch,
@@ -919,6 +964,7 @@ function SidebarThreadTooltip({
         title={privateLabel("Chat", thread.id, thread.title)}
         footer={
           <>
+            <SidebarWorkDetail thread={thread} />
             <SidebarThreadMessagePreview thread={thread} prefetch={prefetch} />
             {supportsMultiplePullRequests && thread.pullRequests.length > 0 ? (
               <div className="border-t border-border/60 pt-2 pl-0.5 text-xs text-muted-foreground">
@@ -960,6 +1006,7 @@ function SidebarThreadTooltip({
         {driverKind ? (
           <div className="flex min-w-0 items-center gap-2">
             <ProviderInstanceIcon
+              model={thread.modelSelection.model}
               driverKind={driverKind}
               displayName={
                 providerEntry?.displayName ?? thread.runtime?.providerName ?? modelInstanceId
@@ -1794,6 +1841,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // slow silent step. The label says only what is known.
   const lastActivityAt = status === "working" ? resolveLastActivityAt(thread) : null;
   const isQuiet = useQuietTurn(lastActivityAt);
+  // A turn that only waits (a sleep, or other chats) reads as calm as Waiting: no glow or
+  // spinner. Its actions stay those of a working chat.
+  const runWait = status === "working" ? turnWait(thread.source) : null;
   const box =
     props.box === undefined
       ? undefined
@@ -1817,32 +1867,22 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // painted row's statuses are words alone, as in the mock.
   const showsStatusMark = (icon: string) =>
     !props.paint || icon === "working" || icon === "input" || icon === "approval";
-  // Slim rows keep their aura as before; picture rows use `cardDecoration` below.
-  const rowAura =
-    props.aura === undefined || props.sortable?.isDragging || rowLook === "classic" ? null : (
-      <RowAura
-        base={props.aura}
-        seed={thread.id}
-        effectSetting={look.effectSetting}
-        color={look.color}
-        picture={look.picture}
-        live={props.aura.tone === "working" || props.isActive}
-      />
-    );
-  // A picture row draws state, never identity: only the open chat keeps its own effect, and
-  // every other working chat shares one quiet glow. "Chat backgrounds" off draws neither.
-  const cardDecoration =
+  // A row draws state, never identity: only the open chat keeps its own effect, and every
+  // other working chat shares one quiet glow. Settled and snoozed rows follow the same rule, so
+  // the list's tail stays flat. "Chat backgrounds" off draws neither.
+  const rowDecoration =
     props.sortable?.isDragging || rowLook === "classic" ? null : props.isActive ? (
       props.aura === undefined ? null : (
         <RowAura
           base={props.aura}
           seed={thread.id}
           effectSetting={look.effectSetting}
+          tuning={look.tuning}
           color={look.color}
           picture={look.picture}
         />
       )
-    ) : status === "working" && !isQuiet && connectionStatus === null ? (
+    ) : status === "working" && !isQuiet && runWait === null && connectionStatus === null ? (
       <RowWorkingGlow />
     ) : null;
   const isInFlight =
@@ -1881,22 +1921,28 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           className: "text-muted-foreground",
         }
       : status === "working"
-        ? isQuiet
+        ? runWait !== null
           ? {
-              // Grey, not a warning: quiet is a fact, stuck would be a guess.
-              label: "Quiet",
+              label: turnWaitLabel(runWait),
               icon: "waiting" as const,
               className: "text-muted-foreground",
             }
-          : {
-              // A native /goal keeps the agent going across turns until it is met.
-              label: thread.goal?.status === "active" ? "Goal" : "Working",
-              icon: "working" as const,
-              // No shimmer: a label that animates forever is noise in a sidebar
-              // full of them (and repaints every vsync on high-refresh displays).
-              // A step quieter than the info color, so "Needs you" leads the eye.
-              className: "text-info-foreground/80",
-            }
+          : isQuiet
+            ? {
+                // Grey, not a warning: quiet is a fact, stuck would be a guess.
+                label: "Quiet",
+                icon: "waiting" as const,
+                className: "text-muted-foreground",
+              }
+            : {
+                // A native /goal keeps the agent going across turns until it is met.
+                label: thread.goal?.status === "active" ? "Goal" : "Working",
+                icon: "working" as const,
+                // No shimmer: a label that animates forever is noise in a sidebar
+                // full of them (and repaints every vsync on high-refresh displays).
+                // A step quieter than the info color, so "Needs you" leads the eye.
+                className: "text-info-foreground/80",
+              }
         : status === "waiting"
           ? {
               // Waiting is calm background presence (post-settle background
@@ -1932,9 +1978,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                     }
                   : isWoke
                     ? {
+                        // A reminder the owner set, not a request: strong, never amber.
                         label: "Woke",
                         icon: "woke" as const,
-                        className: "text-warning-foreground",
+                        className: "text-foreground",
                       }
                     : null;
   const isWokeStatus = topStatus?.icon === "woke";
@@ -2177,15 +2224,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     (canOperateThread && props.settlementSupported) || showSnoozeButton || hasUnsentDraft;
   // The card row draws its action slot whenever one of these may appear in it.
   const hasRowActions = props.settlementSupported || showSnoozeButton || hasUnsentDraft;
-  // Picture rows carry no pin mark (the Pinned section says it), so Unpin is one of their
-  // hover actions, reachable by keyboard as well.
-  const cardCanUnpin =
-    variant === "card" &&
-    props.isPinned &&
-    props.pinningSupported &&
-    canOperateThread &&
-    !props.sortable?.isDragging;
-  const rowActionsShown = hasRowActions || cardCanUnpin;
+  // Picture rows unpin from the right-click menu or by dragging out of Pinned: a hover
+  // Unpin sat mid-row, where clicks on the title landed on it.
+  const rowActionsShown = hasRowActions;
   // If the thread becomes blocked while the popover is open, the button
   // unmounts without firing onOpenChange(false). Deriving the flag keeps a
   // stale true from permanently hiding the status label / pinning the
@@ -2321,21 +2362,24 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     checkedQuestion.current = questionId;
     refreshRequests();
   }, [questionId, question, requests, readingRequests, refreshRequests]);
-  const progress = useNowMinuteValue((now) => {
-    if (privacy) return "";
-    if (status === "working" || status === "waiting") {
-      const minutes = antigravityCommandWaitMinutes(
-        thread.source.antigravityCommandQuietSince,
-        now,
-      );
-      if (minutes !== null) return `Command quiet for ${minutes} min`;
-    }
-    return (status === "ready" || status === "waiting") &&
-      thread.runtime?.activeRunId == null &&
-      variantAction === "settle"
-      ? (waitingChatProgress(thread.pendingBackgroundTasks, now)?.line ?? "")
-      : "";
-  });
+  const quietSince =
+    !privacy && (status === "working" || status === "waiting")
+      ? thread.source.antigravityCommandQuietSince
+      : undefined;
+  const showBackground =
+    !privacy &&
+    (status === "ready" || status === "waiting") &&
+    thread.runtime?.activeRunId == null &&
+    variantAction === "settle" &&
+    thread.pendingBackgroundTasks.length > 0;
+  const progressAt = useNowMinuteValue((now) => (quietSince || showBackground ? now : 0));
+  const quietMinutes = antigravityCommandWaitMinutes(quietSince, progressAt);
+  const background =
+    showBackground && quietMinutes === null
+      ? waitingChatProgress(thread.pendingBackgroundTasks, progressAt)
+      : null;
+  const progress =
+    quietMinutes !== null ? `Command quiet for ${quietMinutes} min` : (background?.line ?? "");
   const accessibility = resolveSidebarRowAccessibility({
     title: privateLabel("Chat", thread.id, thread.title),
     // The row's label replaces its contents for screen readers, so the
@@ -2380,8 +2424,35 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           replyPreview: thread.source.replyPreview,
         })?.text
       : null;
-  const detailLine = question ?? waitingLine ?? (workflowLead === null ? liveLine : null);
+  // A failed run's own words, as on the phone; the hover card keeps the details.
+  const errorLine =
+    !privacy && rowDetails.preview && (status === "failed" || status === "limited")
+      ? thread.runtime?.lastError || null
+      : null;
+  const detailLine =
+    question ?? errorLine ?? waitingLine ?? (workflowLead === null ? liveLine : null);
+  const leadsWithWorkflow = !question && !errorLine && !progress && workflowLead !== null;
+  // Every card reads the same way: the title, ended by its time; what the chat is doing leads
+  // the line below, so a growing duration never pushes the title out of view and the time and
+  // the marks keep one column each from row to row. One elapsed time at most per row.
+  const placement = resolveSidebarRowStatePlacement({
+    statusIcon: topStatus?.icon ?? null,
+    statusCounts: status === "working" || status === "waiting",
+    progressShown: progress !== "",
+  });
+  const stateBelow = variant === "card" && placement.stateBelow;
+  // A card's time sits under its title, after its state, so the end of the row is the
+  // agent's logo alone: the time never crowds it.
+  const timeBelow = variant === "card" && placement.titleEnd === "time";
+  // A picture row puts the agent's logo in a column of its own at the row's end.
+  const agentColumn = variant === "card" && props.paint !== undefined;
+  // "Watching build" and "2 subagents running" already explain the wait.
+  // Give that progress the whole line, including its own time, without a
+  // second elapsed clock squeezing the important words off a narrow card.
+  const progressAsStatus = stateBelow && topStatus?.icon === "waiting" && progress !== "";
   const wrapsTitle =
+    !stateBelow &&
+    !timeBelow &&
     !detailLine &&
     workflowLead === null &&
     thread.source.comparison == null &&
@@ -2393,8 +2464,25 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     !showsScratchMachine &&
     diff === null &&
     !showsPullRequest;
+  // A lone Settle (28px) fits inside the time's slot (at least 32px), so the title stays whole.
   const settleFitsStatusSlot =
-    topStatus !== null && !props.isPinned && !hasUnsentDraft && !showSnoozeButton;
+    placement.titleEnd === "time" &&
+    !timeBelow &&
+    // Plain pinned rows still add Unpin beside Settle; picture rows no longer do.
+    (variant === "card" || !props.isPinned) &&
+    !hasUnsentDraft &&
+    !showSnoozeButton;
+  // How far the hover actions reach over the title: their own width (Discard 26px, Snooze
+  // and Settle 28px, 2px apart) less the time's slot (at least 32px) they cover first. Snooze plus Settle at the end of a title with no time reach 58px.
+  const hoverActionsWidth =
+    (hasUnsentDraft ? 26 + 2 : 0) +
+    (showSnoozeButton ? 28 + 2 : 0) +
+    (props.settlementSupported ? 28 + 2 : 0) -
+    2;
+  const titleFadeReach = Math.max(
+    28,
+    hoverActionsWidth - (placement.titleEnd === "time" && !timeBelow ? 32 : 0),
+  );
   const renamingInline = isRenaming && canOperateThread && !privacy;
   const titleContent = renamingInline ? (
     <input
@@ -2420,16 +2508,17 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           : "text-foreground",
         // A wrapping title is inline text in a clamped block (see the row below).
         !wrapsTitle && "truncate",
-        // The hover actions lie over the end of the title; it fades out under them. A lone
-        // Settle fits inside a status label's slot, so the title stays whole there. A
-        // wrapping title keeps clear of the slot instead.
+        // The hover actions lie over the end of the title; it fades out under them, clear
+        // for all but the leftmost 1rem of their reach. A lone Settle fits inside a status
+        // label's slot, so the title stays whole there. A wrapping title keeps clear of the
+        // slot instead.
         !wrapsTitle &&
           rowActionsShown &&
           !isWokeStatus &&
           !settleFitsStatusSlot &&
           (snoozeMenuOpen
-            ? "[mask-image:linear-gradient(to_left,transparent_0.75rem,black_2.25rem)]"
-            : "group-any-hover/sidebar-row:[mask-image:linear-gradient(to_left,transparent_0.75rem,black_2.25rem)] group-has-[[data-sidebar-row-actions]_:focus-visible]/sidebar-row:[mask-image:linear-gradient(to_left,transparent_0.75rem,black_2.25rem)]"),
+            ? "[mask-image:linear-gradient(to_left,transparent_calc(var(--title-fade-reach)-1rem),black_calc(var(--title-fade-reach)+0.5rem))]"
+            : "group-any-hover/sidebar-row:[mask-image:linear-gradient(to_left,transparent_calc(var(--title-fade-reach)-1rem),black_calc(var(--title-fade-reach)+0.5rem))] group-has-[[data-sidebar-row-actions]_:focus-visible]/sidebar-row:[mask-image:linear-gradient(to_left,transparent_calc(var(--title-fade-reach)-1rem),black_calc(var(--title-fade-reach)+0.5rem))]"),
         isRegeneratingTitle && "opacity-55",
         // A picture row's title is medium; an unread one is heavier, beside its dot.
         variant === "card" && (isUnread ? "font-semibold" : "font-medium"),
@@ -2438,6 +2527,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           !props.isActive &&
           "redesign:text-foreground/75 redesign:group-hover/sidebar-row:text-foreground redesign:group-focus-visible/sidebar-row:text-foreground",
       )}
+      style={{ "--title-fade-reach": `${titleFadeReach}px` } as CSSProperties}
     >
       {privateLabel("Chat", thread.id, thread.title)}
     </span>
@@ -2496,7 +2586,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   ) : null;
   const processStatusIcons = rowDetails.activity ? (
     <>
-      <ThreadCpuIndicator threadRef={threadRef} />
       <ThreadTerminalStatusButton
         threadRef={threadRef}
         terminalIds={runningTerminalIds}
@@ -2770,7 +2859,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
             }
           >
             {accessibleTitle}
-            {rowAura}
+            {rowDecoration}
             {(paint && !hidesPicture) || comparisonBadge ? (
               <span className="relative shrink-0">
                 {paint ? pictureAt(22) : <HashIcon aria-hidden className="size-5" />}
@@ -2811,7 +2900,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                   ) : variantAction === "unsnooze" && props.snoozeWakeLabelText !== null ? (
                     // Snoozed rows show when they come BACK, not when they were
                     // last touched — the return ticket is the row's whole story.
-                    <span className="text-xs text-info-foreground tabular-nums">
+                    // The clock says paused; blue is kept for work in progress.
+                    <span className="inline-flex items-center gap-1 text-xs tabular-nums">
+                      <ClockIcon aria-hidden className="size-3 shrink-0" />
                       {props.snoozeWakeLabelText}
                     </span>
                   ) : isWoke ? (
@@ -2824,7 +2915,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                             type="button"
                             aria-label="Dismiss Woke notification"
                             onClick={handleAcknowledgeWokeClick}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-sm text-xs font-medium text-warning-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-sm text-xs font-medium text-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                           >
                             <AlarmClockIcon aria-hidden className="size-3" />
                             <span role="status">Woke</span>
@@ -2925,7 +3016,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           />
         </span>
       ) : null}
-      {rowDetails.agent ? (
+      {rowDetails.agent && !agentColumn ? (
         <SidebarProviderStack
           thread={thread}
           providerEntryByInstanceId={props.providerEntryByInstanceId}
@@ -2933,7 +3024,138 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       ) : null}
     </span>
   );
-  // The visible state owns this slot's width: status at rest, actions on hover/keyboard
+  const agentMark =
+    agentColumn && rowDetails.agent ? (
+      <span aria-hidden data-row-agent className="pointer-events-none inline-flex shrink-0">
+        <SidebarProviderStack
+          thread={thread}
+          providerEntryByInstanceId={props.providerEntryByInstanceId}
+          column
+        />
+      </span>
+    ) : null;
+  // The time under the title: after the state ("Failed · 5m"), or leading the line on a quiet
+  // chat ("37m · branch"). A question already says what is needed, so it goes without.
+  // A quiet chat says what its agent last said, as on the phone.
+  const idleReply =
+    timeBelow && !stateBelow && !privacy && rowDetails.preview && !detailLine
+      ? thread.source.replyPreview?.trim() || null
+      : null;
+  const idleDetailFollows =
+    !stateBelow &&
+    ((leadsWithWorkflow && workflowLead !== null) ||
+      Boolean(detailLine) ||
+      Boolean(idleReply) ||
+      Boolean(shownBranch) ||
+      showsScratchMachine);
+  const timeUnderTitle =
+    timeBelow && !question ? (
+      <>
+        {stateBelow && !sortable?.isDragging ? (
+          <span aria-hidden className="shrink-0">
+            ·
+          </span>
+        ) : null}
+        <span data-row-time className="shrink-0 tabular-nums">
+          <SidebarThreadTime timestamp={sidebarSessionActivityAt(thread)} spelled />
+        </span>
+        {idleDetailFollows ? (
+          <span aria-hidden className="shrink-0">
+            ·
+          </span>
+        ) : null}
+      </>
+    ) : null;
+  // A painted row's picture carries no badge; with chat backgrounds on, the states that want
+  // the owner keep their mark (see showsStatusMark).
+  const statusMark = (icon: NonNullable<typeof topStatus>["icon"]) =>
+    !showsStatusMark(icon) ? null : icon === "working" ? (
+      <WorkingStatusIndicator className="size-4 shrink-0" />
+    ) : icon === "waiting" ? (
+      <CircleDotDashedIcon aria-hidden className="size-4 shrink-0" />
+    ) : icon === "input" ? (
+      <MessageCircleQuestionIcon aria-hidden className="size-4 shrink-0" />
+    ) : icon === "approval" ? (
+      <ShieldQuestionIcon aria-hidden className="size-4 shrink-0" />
+    ) : icon === "failed" ? (
+      <CircleAlertIcon aria-hidden className="size-4 shrink-0" />
+    ) : null;
+  // What the chat is doing, at the start of the line under the title.
+  const stateLabel =
+    topStatus === null || isWokeStatus ? null : (
+      <StatusCrossfade
+        // A failure ends the moment a new run starts: that swap is immediate, so two
+        // statuses are never painted at once.
+        key={statusSlotIdentity(topStatus.icon)}
+        scopeKey={thread.id}
+        statusKey={`${topStatus.icon}:${topStatus.label}:${topStatus.className}`}
+        align="start"
+        snapshot={
+          <span
+            data-row-status={topStatus.icon}
+            className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}
+          >
+            {statusMark(topStatus.icon)}
+            <span>{topStatus.label}</span>
+          </span>
+        }
+      >
+        <span
+          data-row-status={topStatus.icon}
+          className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}
+        >
+          {statusMark(topStatus.icon)}
+          {/* The label alone is the live region: a role="status" wrapper around the ticking
+              duration would make screen readers announce every second. */}
+          <span role="status">{topStatus.label}</span>
+          {!placement.stateClock ? null : runWait !== null ? (
+            <span aria-hidden>
+              <TurnWaitClock wait={runWait} />
+            </span>
+          ) : status === "working" ? (
+            <span aria-hidden>
+              {/* Quiet counts from the last sign of life, not the turn's start. */}
+              <WorkingDuration
+                startedAt={isQuiet ? lastActivityAt : resolveWorkingStartedAt(thread)}
+              />
+            </span>
+          ) : status === "waiting" ? (
+            <span aria-hidden>
+              <WorkingDuration startedAt={resolveThreadWaitingStartedAt(thread)} />
+            </span>
+          ) : null}
+        </span>
+      </StatusCrossfade>
+    );
+  // The end of the title's line: when the chat last moved, or the Woke reminder (itself the
+  // dismiss button). Empty while the state below counts its own time.
+  const endLabel =
+    placement.titleEnd === "woke" && topStatus !== null ? (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type="button"
+              aria-label="Dismiss Woke notification"
+              onClick={handleAcknowledgeWokeClick}
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-1 rounded-sm font-medium outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                topStatus.className,
+              )}
+            >
+              <AlarmClockIcon aria-hidden className="size-4 shrink-0" />
+              <span role="status">{topStatus.label}</span>
+            </button>
+          }
+        />
+        <TooltipPopup side="top">Dismiss Woke notification</TooltipPopup>
+      </Tooltip>
+    ) : placement.titleEnd === "time" && !timeBelow ? (
+      <span data-row-time className="font-medium text-muted-foreground/75">
+        <SidebarThreadTime timestamp={sidebarSessionActivityAt(thread)} />
+      </span>
+    ) : null;
+  // The visible state owns this slot's width: time or Woke at rest, actions on hover/keyboard
   // focus or while the popover is open. Keeping the hidden state out of flow lets the
   // project label reclaim space without either state overlapping it.
   const statusSlot = sortable?.isDragging ? (
@@ -2941,7 +3163,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   ) : (
     <span
       className={cn(
-        "group/sidebar-status-slot relative ml-auto flex h-5 min-w-8 shrink-0 items-stretch justify-end text-xs",
+        "group/sidebar-status-slot relative ml-auto flex h-5 shrink-0 items-stretch justify-end text-xs",
+        placement.titleEnd !== null && !timeBelow && "min-w-8",
         props.sweepAction !== null && "hidden",
       )}
     >
@@ -2961,107 +3184,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           snoozeMenuOpen && isWokeStatus && "pointer-events-none absolute right-0 opacity-0",
         )}
       >
-        <StatusCrossfade
-          // A timestamp and a live status share a slot, and a failure ends
-          // the moment a new run starts. Those swaps are immediate, so two
-          // statuses are never painted at once.
-          key={statusSlotIdentity(topStatus?.icon ?? null)}
-          scopeKey={thread.id}
-          statusKey={
-            topStatus ? `${topStatus.icon}:${topStatus.label}:${topStatus.className}` : "idle"
-          }
-          align="end"
-          snapshot={
-            topStatus ? (
-              <span
-                data-row-status={topStatus.icon}
-                className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}
-              >
-                {topStatus.icon === "woke" ? (
-                  <AlarmClockIcon aria-hidden className="size-4 shrink-0" />
-                ) : !showsStatusMark(topStatus.icon) ? null : topStatus.icon === "working" ? (
-                  <WorkingStatusIndicator className="size-4 shrink-0" />
-                ) : topStatus.icon === "waiting" ? (
-                  <CircleDotDashedIcon aria-hidden className="size-4 shrink-0" />
-                ) : topStatus.icon === "input" ? (
-                  <MessageCircleQuestionIcon aria-hidden className="size-4 shrink-0" />
-                ) : topStatus.icon === "approval" ? (
-                  <ShieldQuestionIcon aria-hidden className="size-4 shrink-0" />
-                ) : topStatus.icon === "failed" ? (
-                  <CircleAlertIcon aria-hidden className="size-4 shrink-0" />
-                ) : null}
-                <span>{topStatus.label}</span>
-              </span>
-            ) : (
-              <span data-row-time className="font-medium text-muted-foreground/75">
-                <SidebarThreadTime timestamp={sidebarSessionActivityAt(thread)} />
-              </span>
-            )
-          }
-        >
-          {topStatus ? (
-            isWokeStatus ? (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      aria-label="Dismiss Woke notification"
-                      onClick={handleAcknowledgeWokeClick}
-                      className={cn(
-                        "inline-flex cursor-pointer items-center gap-1 rounded-sm font-medium outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                        topStatus.className,
-                      )}
-                    >
-                      <AlarmClockIcon aria-hidden className="size-4 shrink-0" />
-                      <span role="status">{topStatus.label}</span>
-                    </button>
-                  }
-                />
-                <TooltipPopup side="top">Dismiss Woke notification</TooltipPopup>
-              </Tooltip>
-            ) : (
-              <span
-                data-row-status={topStatus.icon}
-                className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}
-              >
-                {/* A painted row's badge already shows what it is doing; with chat
-                                    backgrounds on, the states that want the owner keep their mark. */}
-                {!showsStatusMark(topStatus.icon) ? null : topStatus.icon === "working" ? (
-                  <WorkingStatusIndicator className="size-4 shrink-0" />
-                ) : topStatus.icon === "waiting" ? (
-                  <CircleDotDashedIcon aria-hidden className="size-4 shrink-0" />
-                ) : topStatus.icon === "input" ? (
-                  <MessageCircleQuestionIcon aria-hidden className="size-4 shrink-0" />
-                ) : topStatus.icon === "approval" ? (
-                  <ShieldQuestionIcon aria-hidden className="size-4 shrink-0" />
-                ) : topStatus.icon === "failed" ? (
-                  <CircleAlertIcon aria-hidden className="size-4 shrink-0" />
-                ) : null}
-                {/* The label alone is the live region: a role="status"
-                              wrapper around the ticking duration would make
-                              screen readers announce every second. */}
-                <span role="status">{topStatus.label}</span>
-                {status === "working" ? (
-                  <span aria-hidden>
-                    {/* Quiet counts from the last sign of life, not the turn's start. */}
-                    <WorkingDuration
-                      startedAt={isQuiet ? lastActivityAt : resolveWorkingStartedAt(thread)}
-                    />
-                  </span>
-                ) : status === "waiting" ? (
-                  <span aria-hidden>
-                    <WorkingDuration startedAt={resolveThreadWaitingStartedAt(thread)} />
-                  </span>
-                ) : null}
-              </span>
-            )
-          ) : (
-            <span data-row-time className="font-medium text-muted-foreground/75">
-              <SidebarThreadTime timestamp={sidebarSessionActivityAt(thread)} />
-            </span>
-          )}
-        </StatusCrossfade>
+        {endLabel}
       </span>
       {rowActionsShown ? (
         <span
@@ -3081,24 +3204,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
             snoozeMenuOpen && isWokeStatus && "static",
           )}
         >
-          {cardCanUnpin ? (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="Unpin chat"
-                    data-testid={`sidebar-unpin-action-${thread.id}`}
-                    onClick={handleUnpinClick}
-                    className="inline-flex h-7 cursor-pointer items-center rounded-md bg-transparent px-1.5 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  />
-                }
-              >
-                <PinOffIcon className="size-3" />
-              </TooltipTrigger>
-              <TooltipPopup side="top">Unpin chat</TooltipPopup>
-            </Tooltip>
-          ) : null}
           {hasUnsentDraft ? (
             <Tooltip>
               <TooltipTrigger
@@ -3195,7 +3300,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           }
         >
           {accessibleTitle}
-          {cardDecoration}
+          {rowDecoration}
           <div
             className={cn(
               "relative z-10 h-13",
@@ -3214,11 +3319,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                     {draftIndicator}
                     {unreadDot}
                   </span>
-                  {/* The status (or the time) and the pin float at the end of the title's first
-                  line in a slot as wide as the widest status, and the icons float at the end of
-                  its second, so a status, a ticking duration or the hover actions never move a
-                  word of the title onto another line. A narrow sidebar gives the title some of
-                  that slot back (see data-row-status-column in index.css). */}
+                  {/* The time (or Woke) floats at the end of the title's first line in a slot
+                  as wide as the widest status, and the icons float at the end of its second, so
+                  the hover actions never move a word of the title onto another line. A narrow
+                  sidebar gives the title some of that slot back (see data-row-status-column in
+                  index.css). */}
                   <div className="line-clamp-2 h-full min-w-0 flex-1 text-sm leading-4.75 break-words">
                     <div>
                       <div
@@ -3266,25 +3371,55 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                       {thread.source.comparison.threadIds.length} models
                     </span>
                   ) : null}
-                  {!question && !progress && workflowLead !== null ? (
+                  {progressAsStatus ? (
+                    <span className="sr-only" role="status">
+                      {topStatus.label}
+                    </span>
+                  ) : stateBelow && !question && !sortable?.isDragging ? (
+                    <span className="flex min-w-0 shrink-0 items-center tabular-nums">
+                      {stateLabel}
+                    </span>
+                  ) : null}
+                  {timeUnderTitle}
+                  {question && topStatus !== null ? (
+                    // The question says what is needed, so it stands in for "Needs you", in the
+                    // same amber, as on the phone.
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={<span />}
+                        className={cn(
+                          "flex min-w-0 flex-1 items-center gap-1",
+                          topStatus.className,
+                        )}
+                      >
+                        {statusMark(topStatus.icon)}
+                        <span role="status" className="min-w-0 truncate">
+                          {question}
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipPopup side="right" className="max-w-72 break-words">
+                        {question}
+                      </TooltipPopup>
+                    </Tooltip>
+                  ) : leadsWithWorkflow && workflowLead !== null ? (
                     <WorkflowLeadLine summary={workflowLead} />
+                  ) : progressAsStatus && background?.taskId === null ? (
+                    <span className="flex min-w-0 flex-1 items-center gap-1">
+                      <span className="min-w-0 truncate">{background.label}</span>
+                      {background.elapsed ? (
+                        <span className="shrink-0 tabular-nums">· {background.elapsed}</span>
+                      ) : null}
+                    </span>
                   ) : detailLine ? (
-                    question ? (
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={<span />}
-                          className="min-w-0 flex-1 truncate text-foreground/85"
-                        >
-                          {detailLine}
-                        </TooltipTrigger>
-                        <TooltipPopup side="right" className="max-w-72 break-words">
-                          {detailLine}
-                        </TooltipPopup>
-                      </Tooltip>
-                    ) : (
-                      <span className="min-w-0 flex-1 truncate">{detailLine}</span>
-                    )
-                  ) : shownBranch ? (
+                    <span className="min-w-0 flex-1 truncate">
+                      {stateBelow && !progressAsStatus ? "· " : null}
+                      {stateBelow && stateLabel !== null && topStatus?.icon === "waiting"
+                        ? waitDetailAfterWaitingState(detailLine)
+                        : detailLine}
+                    </span>
+                  ) : idleReply ? (
+                    <span className="min-w-0 flex-1 truncate">{idleReply}</span>
+                  ) : shownBranch && !stateBelow ? (
                     <>
                       <ThreadWorktreeIndicator thread={checkoutThread} />
                       <span className="flex min-w-0 flex-1 text-muted-foreground/40">
@@ -3294,7 +3429,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                         />
                       </span>
                     </>
-                  ) : showsScratchMachine ? (
+                  ) : showsScratchMachine && !stateBelow ? (
                     <>
                       <EnvironmentMachineIcon
                         aria-hidden
@@ -3324,6 +3459,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 </div>
               )}
             </div>
+            {agentMark}
           </div>
           {props.jumpLabel ? <JumpHintBadge label={props.jumpLabel} /> : null}
         </TooltipTrigger>
@@ -3596,6 +3732,14 @@ function deriveSidebarChatTabCatalogSignature(
     }
   }
   return entries.length === 0 ? "" : JSON.stringify(entries);
+}
+
+/**
+ * Now, read on each snooze wake tick. It takes the tick so the React Compiler re-runs the
+ * snooze split on a wake: it keeps only the dependencies a memo reads, and `void tick` is none.
+ */
+function snoozeClockAt(_wakeTick: number): string {
+  return new Date().toISOString();
 }
 
 function parseSidebarChatTabCatalog(
@@ -4063,9 +4207,10 @@ export default memo(function Sidebar() {
             resolveSidebarThreadStatus(thread),
             presentationById.get(thread.environmentId)?.connection.phase,
           );
+          // A turn that only waits shows no working mark, as a chat waiting after its turn.
           return status === "approval" || status === "input"
             ? "attention"
-            : status === "working"
+            : status === "working" && turnWait(thread.source) === null
               ? "working"
               : null;
         },
@@ -4359,8 +4504,7 @@ export default memo(function Sidebar() {
     // wake times are second-precise and a woken thread must not linger on
     // the shelf for the rest of the minute. snoozeWakeTick re-runs this
     // memo exactly at the next wake boundary.
-    void snoozeWakeTick;
-    const preciseNow = new Date().toISOString();
+    const preciseNow = snoozeClockAt(snoozeWakeTick);
     // Subagent child threads live in the parent's Agents surface, not the
     // sidebar roster (v2 models them as real threads with lineage), in Discord
     // mode too: nested under their parent they read as Discord threads and clutter it.
@@ -4798,7 +4942,10 @@ export default memo(function Sidebar() {
   // Every listed chat's painting: list rows show it at their start, and with boxes on
   // each chat is a small painted square, grouped into what needs you, what is working
   // and the rest, each ranked by the needs-you model.
+  // Pick faces against the full chat set (`v2VisibleThreads`) so switching tabs,
+  // machines, shelves, or "Show more" paging never changes a chat's picture.
   const [sidebarLayout] = useSidebarLayout();
+  const threadFaces = useMemo(() => sessionBoxFacesFor(v2VisibleThreads), [v2VisibleThreads]);
   const boxPresentations = useMemo(() => {
     const listed = [
       ...pinnedThreads,
@@ -4810,7 +4957,6 @@ export default memo(function Sidebar() {
     // Rows are memoized: an unchanged chat gets the same box object back, so boxes
     // don't re-render on every shell update while agents stream.
     const siblingShare = sessionBoxSiblingShare(listed.map((thread) => thread.title));
-    const faces = sessionBoxFacesFor(listed);
     const now = Date.parse(`${nowMinute}:00.000Z`);
     const byKey = new Map<string, SessionBoxPresentation>();
     for (const thread of listed) {
@@ -4825,7 +4971,7 @@ export default memo(function Sidebar() {
           presentSessionBoxCached(thread, {
             now,
             siblingShare,
-            face: faces.get(thread.id),
+            face: threadFaces.get(thread.id),
             compact: true,
             unseen: hasUnseenCompletion({ ...thread, lastVisitedAt }),
           }),
@@ -4841,6 +4987,7 @@ export default memo(function Sidebar() {
     workingThreads,
     visibleSnoozedThreads,
     renderedSettledThreads,
+    threadFaces,
     threadLastVisitedAtById,
     presentationById,
   ]);

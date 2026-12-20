@@ -80,11 +80,8 @@ describe("newSubagentCandidates", () => {
       history: chats("claudeAgent", "claude-fable-5-2", 6),
       now,
     });
-    expect(candidates.map((candidate) => candidate.label)).toEqual([
-      "GPT-6.2 Sol · xhigh",
-      "Fable 5.2",
-    ]);
-    expect(candidates[0]?.options).toEqual([{ id: "reasoningEffort", value: "xhigh" }]);
+    expect(candidates.map((candidate) => candidate.label)).toEqual(["GPT-6.2 Sol", "Fable 5.2"]);
+    expect(candidates[0]?.options).toBeUndefined();
   });
 
   it("leaves out a retired model, a hidden model and a provider that is not ready", () => {
@@ -134,11 +131,7 @@ describe("newSubagentCandidates", () => {
       history: chats("claudeAgent", "claude-fable-5-2", 3),
       now,
     });
-    // The effort it will run with is part of the name.
-    expect(candidates.map((candidate) => candidate.label)).toEqual([
-      "GPT-6.2 Sol · xhigh",
-      "Fable 5.2",
-    ]);
+    expect(candidates.map((candidate) => candidate.label)).toEqual(["GPT-6.2 Sol", "Fable 5.2"]);
   });
 
   it("tells two accounts with the same model apart by the account's name", () => {

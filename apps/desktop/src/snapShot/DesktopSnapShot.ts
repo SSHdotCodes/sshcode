@@ -872,7 +872,8 @@ export const make = Effect.gen(function* () {
       closeLinuxFeedback();
       flash.dispose();
       transition.dispose();
-      yield* fileSystem.makeDirectory(captureDirectory, { recursive: true });
+      yield* fileSystem.makeDirectory(captureDirectory, { recursive: true, mode: 0o700 });
+      yield* fileSystem.chmod(captureDirectory, 0o700).pipe(Effect.ignore);
       yield* emit({ type: "requested", id: id as DesktopSnapShotId });
       const snapshot = yield* Effect.tryPromise({
         try: () =>
@@ -957,13 +958,19 @@ export const make = Effect.gen(function* () {
           ...(appIconDataUrl ? { appIconDataUrl } : {}),
         },
       });
-      if (!imageTempReady) yield* fileSystem.writeFile(imageTempPath, png);
+      if (!imageTempReady) {
+        yield* fileSystem.writeFile(imageTempPath, png, { flag: "wx", mode: 0o600 });
+      }
+      yield* fileSystem.chmod(imageTempPath, 0o600).pipe(Effect.ignore);
       yield* fileSystem.rename(imageTempPath, imagePath);
+      const metadataTempPath = `${metadataPath}.tmp`;
       yield* fileSystem.writeFileString(
-        metadataPath + ".tmp",
+        metadataTempPath,
         yield* encodePendingCaptureJson(pending),
+        { flag: "wx", mode: 0o600 },
       );
-      yield* fileSystem.rename(metadataPath + ".tmp", metadataPath);
+      yield* fileSystem.chmod(metadataTempPath, 0o600).pipe(Effect.ignore);
+      yield* fileSystem.rename(metadataTempPath, metadataPath);
     }).pipe(Effect.mapError((cause) => captureFailure(cause, id)));
   });
 

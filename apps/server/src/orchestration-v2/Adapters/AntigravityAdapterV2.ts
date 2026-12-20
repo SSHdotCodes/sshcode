@@ -20,6 +20,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
+  ANTIGRAVITY_INLINE_MEDIA_BUDGET_BYTES,
   antigravityKeepsPromptOpenForBackgroundWork,
   antigravityMcpDiscoveryInstructions,
   antigravityModelOptions,
@@ -46,12 +47,14 @@ import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityCli
 import {
   antigravityApprovalOptions,
   antigravityCommandOutlivesPrompt,
+  antigravityPromptFailure,
   antigravityPromptStopFailure,
   antigravitySubagentInput,
   antigravitySubagentOutput,
   antigravityToolMayChangeSubagents,
   antigravitySwarmWorker,
   ANTIGRAVITY_IMAGE_GENERATOR_TYPE,
+  ANTIGRAVITY_MEDIA_LIMIT_CODE,
   classifyAntigravitySubagentToolCall,
   extractAntigravityUserInputQuestion,
   isAntigravityOpenCommand,
@@ -295,12 +298,14 @@ export function makeAntigravityAcpAdapterFlavor(
     capabilities: AntigravityProviderCapabilitiesV2,
     mcpDiscoveryInstructions: antigravityMcpDiscoveryInstructions,
     supportsMcpDiscovery: antigravitySupportsMcpDiscovery,
-    buildPrompt: ({ text, attachments, promptCapabilities }) =>
+    inlineMediaBudgetBytes: ANTIGRAVITY_INLINE_MEDIA_BUDGET_BYTES,
+    buildPrompt: ({ text, attachments, promptCapabilities, remainingInlineMediaBytes }) =>
       buildAntigravityPrompt({
         input: text,
         attachments,
         attachmentsDir: options.host.paths.attachmentsDir,
         promptCapabilities,
+        remainingInlineMediaBytes,
         mediaSpawner: options.mediaSpawner,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, options.fileSystem),
@@ -444,8 +449,12 @@ export function makeAntigravityAcpAdapterFlavor(
         }),
     },
     approvalOptions: antigravityApprovalOptions,
+    promptFailure: antigravityPromptFailure,
     promptStopFailure: (input) => Effect.succeed(antigravityPromptStopFailure(input)),
-    invalidatesSession: (failure) => failure.code === "INVALID_THINKING_SIGNATURE",
+    // A rejected thinking signature or an over-budget image history is resent on every request.
+    invalidatesSession: (failure) =>
+      failure.code === "INVALID_THINKING_SIGNATURE" ||
+      failure.code === ANTIGRAVITY_MEDIA_LIMIT_CODE,
     makePromptOutcomeWatcher: () => {
       const watch = makeAntigravityNativeTurnWatcher({
         dataDirectories: options.childWorkDirectories ?? [],

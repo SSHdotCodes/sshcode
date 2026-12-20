@@ -71,3 +71,6 @@ export const ROUTE_SYNCHRONIZATION_TIMEOUT = "75 seconds";
 
 /** Total ceiling even when an initial configuration keeps trickling in. */
 export const INITIAL_SYNCHRONIZATION_MAX_MS = 5 * 60_000;
+
+/** An answering route gives a higher-ranked address this long to catch up. */
+export const ROUTE_PREFERENCE_GRACE_MS = 200;

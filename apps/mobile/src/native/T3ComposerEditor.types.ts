@@ -52,6 +52,11 @@ export interface ComposerEditorProps {
   readonly readOnly?: boolean;
   readonly scrollEnabled?: boolean;
   readonly autoCorrect?: boolean;
+  /**
+   * Fix typos as you type with the shared on-device corrector. Pass
+   * `autoCorrect={false}` once it answers, so the keyboard's does not fight it. iOS only.
+   */
+  readonly fixTypos?: boolean;
   readonly spellCheck?: boolean;
   readonly multiline?: boolean;
   readonly contentInsetVertical?: number;

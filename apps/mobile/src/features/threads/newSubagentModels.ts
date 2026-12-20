@@ -1,3 +1,4 @@
+import { rememberedOptionsForModel } from "@t3tools/shared/harnessDefaults";
 import type { OrchestrationV2Subagent, ServerProvider } from "@t3tools/contracts";
 import type { ContinueOnHistoryEntry } from "@t3tools/shared/continueOnModel";
 import { modelFamilySupersessions, modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
@@ -65,15 +66,19 @@ export function newSubagentCandidates(input: {
   }).flatMap((entry) => {
     const found = resolve(entry);
     if (found === undefined) return [];
+    const options = rememberedOptionsForModel(
+      found.option.capabilities?.optionDescriptors,
+      entry.options,
+    );
     return [
       {
         key: `${entry.instanceId}\0${entry.model}`,
         instanceId: entry.instanceId,
         label: found.option.label,
         account: found.group.providerLabel,
-        usual: usualOptionsLabel(entry.options),
-        selection: entry.options
-          ? { ...found.option.selection, options: [...entry.options] }
+        usual: usualOptionsLabel(options),
+        selection: options?.length
+          ? { ...found.option.selection, options: [...options] }
           : found.option.selection,
       },
     ];

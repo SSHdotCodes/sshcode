@@ -694,6 +694,29 @@ describe("provider icon metadata", () => {
     expect(restoredEntry?.enabled).toBe(true);
   });
 
+  it("keeps the registry agent's branding on a local copy of it", () => {
+    const instanceId = ProviderInstanceId.make("acpRegistry_mistral_vibe");
+    const driver = ProviderDriverKind.make("acpRegistry");
+    const iconUrl = "https://cdn.agentclientprotocol.com/registry/v1/latest/mistral-vibe.svg";
+    const snapshots = deriveProviderInstanceEntries([provider({ provider: driver, instanceId })]);
+    const copy = {
+      source: "local",
+      agentId: "mistral-vibe",
+      registryIconUrl: iconUrl,
+      copyOfRegistryAgent: true,
+      commandPath: "/home/alex/.local/share/sshcode/providers/mistral-vibe-py/bin/vibe",
+    };
+    const [entry] = applyProviderInstanceSettings(
+      snapshots,
+      {
+        providerInstances: { [instanceId]: { driver, enabled: true, config: copy } },
+        projectSettingsOverrides: {},
+      },
+      null,
+    );
+    expect(entry?.acpRegistryAgentId).toBe("mistral-vibe");
+    expect(entry?.acpRegistryIconUrl).toBe(iconUrl);
+  });
   it("retains server-published registry icons without local settings", () => {
     const iconUrl = "https://cdn.agentclientprotocol.com/registry/icons/swe-agent.svg";
     const [entry] = deriveProviderInstanceEntries([

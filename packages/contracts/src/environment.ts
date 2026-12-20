@@ -179,8 +179,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Server streams quota from configured usage-limit sources. Same
       version-skew contract as environmentThemes. */
   usageLimitSources: Schema.optionalKey(Schema.Boolean),
+  usageContributors: Schema.optionalKey(Schema.Boolean),
+  threadCatchUp: Schema.optionalKey(Schema.Boolean),
   terminalHandoff: Schema.optionalKey(Schema.Boolean),
   claudeRemoteControl: Schema.optionalKey(Schema.Boolean),
+  /** The server persists account tip dismissal in thread metadata. */
+  threadAccountTipDismissal: Schema.optionalKey(Schema.Boolean),
   /** Server persists custom model rates and applies them to usage summaries. */
   usagePriceOverrides: Schema.optionalKey(Schema.Boolean),
   /** Server persists model mappings and folds mapped usage into the target model. */
@@ -212,7 +216,6 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadPullRequestLinking: Schema.optionalKey(Schema.Boolean),
   threadLinks: Schema.optionalKey(Schema.Boolean),
   /** Server accepts threadLinks.remote and projects remote link state on thread shells. */
-  threadAccountTipDismissal: Schema.optionalKey(Schema.Boolean),
   threadLinksRemote: Schema.optionalKey(Schema.Boolean),
   /** Can grant write access and undo edits made through Link. */
   threadLinksWrite: Schema.optionalKey(Schema.Boolean),
@@ -267,6 +270,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       "server"`) and streams them over `/api/preview-stream`. Clients
       without a local browser runtime open server tabs here. */
   serverBrowser: Schema.optionalKey(Schema.Boolean),
+  /** This connection may do owner-only actions such as releasing saved keys (a direct owner
+      connection, not T3 Connect or an encrypted link). Absent on older servers. */
+  directOwnerConnection: Schema.optionalKey(Schema.Boolean),
   /** Server keeps its host awake while runs are active (`keepAwakeWhileAgentsWork`). Absent on
       desktop-hosted servers, whose app keeps the computer awake itself. */
   serverKeepAwake: Schema.optionalKey(Schema.Boolean),

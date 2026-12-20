@@ -19,6 +19,7 @@ import {
   NodeId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSetupError,
@@ -28,6 +29,9 @@ import {
   ThreadId,
   ProjectId,
   type OrchestrationV2ThreadProjection,
+  type ModelSelection,
+  type HarnessDefaultsState,
+  type ServerProvider,
   OrchestrationV2DomainEvent,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -35,6 +39,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -50,10 +55,16 @@ import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
+import { compileClaudeModelSelection } from "../claudeModelOptions.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { resolveTurnModelSelection } from "../provider/harnessDefaults.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import {
+  buildCodexTurnStartParams,
+  CodexProviderCapabilitiesV2,
+} from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -114,6 +125,7 @@ it("does not commit running state when inherited background routing cannot be re
   const pruneWorktrees = vi.fn(() => Effect.void);
   const createWorktree = vi.fn(() => Effect.succeed({} as never));
   const layer = ProviderTurnStart.layer.pipe(
+    Layer.provide(BackgroundCompactionService.layer),
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
@@ -207,11 +219,20 @@ it("does not commit running state when inherited background routing cannot be re
 function makeLocalCommandHarness(input: {
   readonly text: string;
   readonly overview?: boolean;
+  readonly selection?: ModelSelection;
+  readonly driver?: ProviderDriverKind;
   readonly chatControls?: ChatControls.ChatControls["Service"];
   readonly worktreesDir?: string;
   readonly worktreePath?: string;
   readonly fileSystem?: FileSystem.FileSystem;
   readonly previousNativeSession?: boolean;
+  readonly background?: {
+    entries: BackgroundCompactionService.BackgroundCompactions["Service"];
+    enabled: boolean;
+    busy: boolean;
+    /** Where the live session compacts, as the adapter reports it; unknown when undefined. */
+    liveThreshold?: number;
+  };
   readonly previousMessages?: ReadonlyArray<string>;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -240,7 +261,8 @@ function makeLocalCommandHarness(input: {
   const providerSessionId = ProviderSessionId.make("new-provider-session");
   const oldProviderThreadId = ProviderThreadId.make("existing-native-provider-thread");
   const oldInstanceId = ProviderInstanceId.make("antigravity-personal");
-  const newInstanceId = ProviderInstanceId.make("codex-personal");
+  const newInstanceId =
+    input.selection?.instanceId ?? ProviderInstanceId.make("codex-personal");
   const checkpointScopeId = CheckpointScopeId.make("scope-native-account-command");
   const messageId = MessageId.make("message-native-account-command");
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
@@ -248,7 +270,7 @@ function makeLocalCommandHarness(input: {
     threadId,
     ordinal: 2,
     providerInstanceId: newInstanceId,
-    modelSelection: { instanceId: newInstanceId, model: "gpt-5.4" },
+    modelSelection: input.selection ?? { instanceId: newInstanceId, model: "gpt-5.4" },
     providerThreadId,
     userMessageId: messageId,
     rootNodeId,
@@ -262,7 +284,7 @@ function makeLocalCommandHarness(input: {
   };
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
-    driver: ProviderDriverKind.make("codex"),
+    driver: input.driver ?? ProviderDriverKind.make("codex"),
     providerInstanceId: newInstanceId,
     providerSessionId,
     appThreadId: threadId,
@@ -524,6 +546,33 @@ function makeLocalCommandHarness(input: {
                       updatedAt: now,
                       lastError: null,
                     },
+                    ...(input.background === undefined
+                      ? {}
+                      : {
+                          applyPreparedCompaction: ({
+                            providerThread: current,
+                          }: {
+                            providerThread: typeof providerThread;
+                          }) =>
+                            Effect.succeed(
+                              input.background?.busy
+                                ? null
+                                : {
+                                    ...current,
+                                    nativeThreadRef: {
+                                      ...current.nativeThreadRef!,
+                                      nativeId: "after",
+                                    },
+                                  },
+                            ),
+                          resumeThread: ({
+                            providerThread: current,
+                          }: {
+                            providerThread: typeof providerThread;
+                          }) => Effect.succeed(current),
+                          compactionThreshold: () =>
+                            Effect.succeed(input.background?.liveThreshold),
+                        }),
                     ensureThread: input.overview
                       ? ensureFreshThread
                       : () => Effect.succeed(providerThread),
@@ -546,15 +595,17 @@ function makeLocalCommandHarness(input: {
       : Effect.void,
   );
   const tryHandlePromptCommand = vi.fn(() =>
-    input.logoutFailure === undefined
-      ? Effect.succeed(true)
-      : Effect.fail(
-          new ProviderSetupError({
-            instanceId: oldInstanceId,
-            operation: "logout",
-            detail: input.logoutFailure,
-          }),
-        ),
+    input.background !== undefined
+      ? Effect.succeed(false)
+      : input.logoutFailure === undefined
+        ? Effect.succeed(true)
+        : Effect.fail(
+            new ProviderSetupError({
+              instanceId: oldInstanceId,
+              operation: "logout",
+              detail: input.logoutFailure,
+            }),
+          ),
   );
   const writeIfRunCurrent = vi.fn(({ events: incoming, activeAttemptId, expectedStatus }) =>
     "writeFailure" in input
@@ -610,6 +661,17 @@ function makeLocalCommandHarness(input: {
   );
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
+      input.background
+        ? Layer.merge(
+            Layer.succeed(
+              BackgroundCompactionService.BackgroundCompactions,
+              input.background.entries,
+            ),
+            ServerSettings.layerTest({ backgroundCompactionEnabled: input.background.enabled }),
+          )
+        : BackgroundCompactionService.layer,
+    ),
+    Layer.provide(
       input.worktreesDir === undefined
         ? Layer.empty
         : layerThreadWorktreeRestore.pipe(
@@ -650,6 +712,17 @@ function makeLocalCommandHarness(input: {
             failReadIfRunning.pipe(
               Effect.map(() => projection.runs.find((run) => run.id === runId)),
             ),
+          getRunModel: (_threadId, runId) =>
+            Effect.sync(() => {
+              const run = projection.runs.find((candidate) => candidate.id === runId);
+              return (
+                run && {
+                  status: run.status,
+                  providerInstanceId: run.providerInstanceId,
+                  model: run.modelSelection.model,
+                }
+              );
+            }),
           getTurnStartHistory: () =>
             Effect.fail(
               new ProjectionStore.ProjectionStoreReadError({
@@ -714,6 +787,273 @@ function makeLocalCommandHarness(input: {
     }).pipe(Effect.provide(layer)),
   };
 }
+
+// Claude with the 512K window reports its trigger at 479k. The copy was cut at 390k.
+effectIt.effect.each(["manual", "auto", "early", "unknown-point", "busy", "off"] as const)(
+  "hands off a prepared summary at turn start exactly once, never before the live point (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const entries = yield* BackgroundCompactionService.BackgroundCompactions;
+      const harness = makeLocalCommandHarness({
+        text: mode === "manual" ? "/compact" : "Continue",
+        previousMessages: ["hello"],
+        failReadsAfterRunning: true,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        background: {
+          entries,
+          enabled: mode !== "off",
+          busy: mode === "busy",
+          ...(mode === "unknown-point" ? {} : { liveThreshold: 479_000 }),
+        },
+      });
+      const projection = harness.projection();
+      const pt = projection.providerThreads[0]!;
+      const current = projection.runs.at(-1)!;
+      const earlier = [0, 1].map((index) => ({
+        ...current,
+        id: RunId.make("earlier-" + index),
+        ordinal: index + 1,
+        activeAttemptId: RunAttemptId.make("attempt-" + index),
+        status: "completed" as const,
+        startedAt: current.requestedAt,
+        completedAt: current.requestedAt,
+      }));
+      const attempts = earlier.map((prev) => ({
+        ...projection.attempts[0]!,
+        id: prev.activeAttemptId,
+        runId: prev.id,
+        status: "completed" as const,
+        nativeThreadId: "before",
+      }));
+      harness.setProjection({
+        ...projection,
+        providerThreads: [
+          {
+            ...pt,
+            status: "idle",
+            nativeThreadRef: { driver: pt.driver, nativeId: "before", strength: "strong" },
+          },
+        ],
+        runs: [...earlier, { ...current, ordinal: 3 }],
+        attempts: [...attempts, ...projection.attempts],
+        providerTurns: attempts.map((old, i) => ({
+          id: ProviderTurnId.make("source-turn-" + i),
+          providerThreadId: pt.id,
+          runAttemptId: old.id,
+          nodeId: old.rootNodeId,
+          nativeTurnRef: null,
+          ordinal: i + 1,
+          status: "completed",
+          startedAt: current.requestedAt,
+          completedAt: current.requestedAt,
+          tokenUsage: {
+            // 460k grew 70k, so a forecast reached 479k; the session itself had not.
+            usedTokens: i === 0 ? 390_000 : mode === "early" ? 460_000 : 480_000,
+            maxTokens: 512_000,
+            autoCompactThreshold: 479_000,
+            updatedAt: DateTime.formatIso(current.requestedAt),
+          },
+        })),
+      });
+      const source = {
+        appThreadId: projection.thread.id,
+        providerThreadId: pt.id,
+        providerSessionId: pt.providerSessionId!,
+        providerInstanceId: current.providerInstanceId,
+        sourceNativeThreadId: "before",
+        modelSelection: current.modelSelection,
+        requiresUnpinnedHead: true,
+        usedTokensAtCut: 390_000,
+      };
+      expect(yield* entries.reserve(source)).toBe(true);
+      expect(yield* entries.begin(source, source)).toBe(true);
+      expect(
+        yield* entries.finish(
+          source,
+          {
+            nativeThreadId: "after",
+            sourceNativeThreadId: "before",
+            cutPoint: "test",
+            afterTokenCount: 30_000,
+          },
+          {},
+        ),
+      ).toBe(true);
+      yield* harness.start;
+      const applied = mode === "manual" || mode === "auto";
+      expect(harness.projection().providerThreads[0]?.nativeThreadRef?.nativeId).toBe(
+        applied ? "after" : "before",
+      );
+      expect(
+        harness.events.filter(
+          (event) => event.type === "turn-item.updated" && event.payload.type === "compaction",
+        ),
+      ).toHaveLength(applied ? 1 : 0);
+      expect(harness.startRootRun).toHaveBeenCalledTimes(mode === "manual" ? 0 : 1);
+      expect(harness.projection().runs.at(-1)?.status).toBe(
+        mode === "manual" ? "completed" : "running",
+      );
+      expect(harness.getTurnStartContext).toHaveBeenCalledTimes(mode === "auto" ? 2 : 1);
+      // A copy that is not due yet stays for a later turn; Claude compacts as before otherwise.
+      expect(yield* entries.has(pt.id)).toBe(mode === "early" || mode === "unknown-point");
+    }).pipe(Effect.provide(BackgroundCompactionService.layer)),
+);
+
+function startEffortTurn(
+  selection: ModelSelection,
+  driver: ProviderDriverKind,
+  defaults: HarnessDefaultsState,
+) {
+  return Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      failReadsAfterRunning: true,
+      selection,
+      driver,
+    });
+    const provider: ServerProvider = {
+      driver,
+      instanceId: selection.instanceId,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-12-14T00:00:00Z",
+      slashCommands: [],
+      skills: [],
+      models: [
+        {
+          slug: selection.model,
+          name: selection.model,
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id:
+                  driver === "codex"
+                    ? "reasoningEffort"
+                    : driver === "antigravity"
+                      ? "thought_level"
+                      : "effort",
+                label: "Effort",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low", isDefault: true },
+                  { id: "high", label: "High" },
+                  { id: "xhigh", label: "Extra High" },
+                  ...(driver === "codex"
+                    ? [{ id: "persistent", label: "Persistent" }]
+                    : [{ id: "max", label: "Max" }]),
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    yield* harness.start.pipe(
+      Effect.provide(
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          resolveTurnModelSelection: (input) =>
+            Effect.succeed(resolveTurnModelSelection(input, [provider], defaults)),
+        }),
+      ),
+    );
+    expect(harness.projection().runs[0]?.modelSelection).toEqual(selection);
+    return harness.startRootRun.mock.calls[0]![0].modelSelection;
+  });
+}
+
+effectIt.effect(
+  "resolves omitted Neon effort each time a run starts and leaves explicit child choices untouched",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const driver = ProviderDriverKind.make("antigravity");
+      const model = "gemini-4-neon",
+        speed = { id: "fastMode", value: true };
+      const selection = { instanceId, model, options: [speed] };
+      const defaults = {
+        harnesses: { [instanceId]: { options: { thought_level: "xhigh" } } },
+        modelEfforts: { [model]: { value: "high", pickedAt: 1 } },
+      };
+      expect((yield* startEffortTurn(selection, driver, defaults)).options).toEqual([
+        speed,
+        { id: "thought_level", value: "high" },
+      ]);
+      const explicit = { ...selection, options: [speed, { id: "thought_level", value: "xhigh" }] };
+      expect(yield* startEffortTurn(explicit, driver, defaults)).toEqual(explicit);
+      expect((yield* startEffortTurn(selection, driver, defaults)).options).toEqual([
+        speed,
+        { id: "thought_level", value: "high" },
+      ]);
+      expect(
+        (yield* startEffortTurn(selection, driver, { harnesses: defaults.harnesses })).options,
+      ).toEqual(explicit.options);
+    }),
+);
+
+effectIt.effect(
+  "sends the instance's harness effort on a Default Astra turn without storing it",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex_work");
+      const selection = { instanceId, model: "gpt-6.3-astra" };
+      const driver = ProviderDriverKind.make("codex");
+      const defaults = { harnesses: { [instanceId]: { options: { reasoningEffort: "xhigh" } } } };
+      const params = yield* buildCodexTurnStartParams({
+        nativeThreadId: "astra",
+        codexInput: [{ type: "text", text: "Continue" }],
+        runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        modelSelection: yield* startEffortTurn(selection, driver, defaults),
+        hasT3Mcp: true,
+      });
+      expect(params.effort).toBe("xhigh");
+      expect(params.collaborationMode?.settings.reasoning_effort).toBe("xhigh");
+      expect(selection).not.toHaveProperty("options");
+      const explicit = { ...selection, options: [{ id: "reasoningEffort", value: "persistent" }] };
+      expect(yield* startEffortTurn(explicit, driver, defaults)).toEqual(explicit);
+      for (const other of [
+        { harnesses: {} },
+        {
+          harnesses: {
+            [ProviderInstanceId.make("codex")]: { options: { reasoningEffort: "xhigh" } },
+          },
+        },
+        { harnesses: { [instanceId]: { options: { reasoningEffort: "retired" } } } },
+      ])
+        expect(yield* startEffortTurn(selection, driver, other)).toEqual(selection);
+    }),
+);
+
+effectIt.effect(
+  "Default Claude turns follow changes on their own account and keep other options",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("claudeAgent_work");
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const selection = {
+        instanceId,
+        model: "claude-opus-5-5",
+        options: [{ id: "fastMode", value: true }],
+      };
+      const unsupported = { harnesses: { [instanceId]: { options: { effort: "retired" } } } };
+      expect(
+        compileClaudeModelSelection(yield* startEffortTurn(selection, driver, unsupported)).effort,
+      ).toBe("low");
+      for (const effort of ["xhigh", "low"]) {
+        const defaults = { harnesses: { [instanceId]: { options: { effort } } } };
+        const sent = yield* startEffortTurn(selection, driver, defaults);
+        expect(compileClaudeModelSelection(sent)).toMatchObject({
+          effort,
+          settings: { fastMode: true },
+        });
+        const explicit = { ...selection, options: [{ id: "effort", value: "max" }] };
+        expect(yield* startEffortTurn(explicit, driver, defaults)).toEqual(explicit);
+      }
+    }),
+);
 
 effectIt.effect("starts an Overview question without the native session or its full history", () =>
   Effect.gen(function* () {
@@ -1666,6 +2006,7 @@ effectIt.effect.each(["handing-off", "in-terminal"] as const)(
       Layer.mock(RuntimePolicy.RuntimePolicyV2)({}),
     );
     const layer = ProviderTurnStart.layer.pipe(
+      Layer.provide(BackgroundCompactionService.layer),
       Layer.provideMerge(dependencies),
       Layer.provide(NodeServices.layer),
     );

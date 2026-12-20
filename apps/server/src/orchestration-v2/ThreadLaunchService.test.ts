@@ -1,3 +1,4 @@
+import { isPersonalPickerThread } from "@t3tools/shared/harnessDefaults";
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import * as ScheduledTaskStateTest from "../scheduledTasks/ScheduledTaskState.testkit.ts";
 import { expandDebugCommand } from "@t3tools/shared/debugCommand";
@@ -669,6 +670,8 @@ it.effect.each(
       assert.equal(wire.messages[0]?.text, task.prompt);
       assert.equal(wire.messages[0]?.scheduledTaskId, task.id);
       assert.equal(wire.messages[0]?.createdBy, createdBy);
+      assert.equal(wire.messages[0]?.creationSource, createdBy === "agent" ? "mcp" : "web");
+      assert.equal(isPersonalPickerThread(projection.thread), target === "existing");
       const turnItem = wire.turnItems.find(
         (item): item is Extract<typeof item, { type: "user_message" }> =>
           item.type === "user_message",
@@ -4789,10 +4792,13 @@ it.effect.each(
         };
         if (failResolve) {
           if (repositoryPath === undefined) {
-            // Nothing to isolate: the child shares the parent's folder and says so.
-            const delegated = yield* service.delegateTask(scope, input);
-            assert.include(delegated.notice ?? "", "No worktree");
-            assert.include(delegated.notice ?? "", parentWorktree ?? "/repo");
+            // Nothing to isolate. Sharing the folder instead would be a silent surprise.
+            const error = yield* service.delegateTask(scope, input).pipe(Effect.flip);
+            assert.equal(error.code, "invalid_request");
+            assert.include(error.message, "No worktree");
+            assert.include(error.message, parentWorktree ?? "/repo");
+            assert.include(error.message, "repositoryPath");
+            assert.isEmpty((yield* threads.getThreadProjection(parentThreadId)).subagents);
           } else {
             const error = yield* service.delegateTask(scope, input).pipe(Effect.flip);
             assert.equal(error.code, "invalid_request");

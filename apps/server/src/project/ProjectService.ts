@@ -419,6 +419,7 @@ export const make = Effect.gen(function* () {
       "runs",
       "attempts",
       "nodes",
+      "providerTurns",
       "runtimeRequests",
       "subagents",
       "providerSessions",

@@ -105,6 +105,15 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       label: "environment-data:orchestration:stop-workflow",
       tag: ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
     }),
+    // "Take over subagents": read when the menu opens, so no list is kept up to date.
+    subagentTakeoverSources: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:subagent-takeover-sources",
+      tag: ORCHESTRATION_V2_WS_METHODS.subagentTakeoverSources,
+    }),
+    takeOverSubagents: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:take-over-subagents",
+      tag: ORCHESTRATION_V2_WS_METHODS.takeOverSubagents,
+    }),
     backgroundToolCall: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:orchestration:background-tool-call",
       tag: ORCHESTRATION_V2_WS_METHODS.backgroundToolCall,

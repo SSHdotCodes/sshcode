@@ -45,6 +45,7 @@ export function rowAuraBase(
 export interface RowAuraLook {
   /** The chat's stored background ("auto", "none" or an effect id); absent = auto. */
   readonly effectSetting?: string | null | undefined;
+  readonly tuning?: string | undefined;
   /** A picked or picture color; falls back to the box hue. */
   readonly color?: string | null | undefined;
   /** The chat's own picture URL (a found logo or an upload). */
@@ -82,7 +83,9 @@ export function resolveRowAura(
 export function auraLookProps(appearance: {
   readonly picture: { readonly kind: string };
   readonly background: { readonly color: string };
+  readonly suggestedBackground?: { readonly color: string } | null;
   readonly rowAuraProps: {
+    readonly tuning?: string | undefined;
     readonly effectSetting: string;
     readonly color: string | null | undefined;
     readonly picture: string | null;
@@ -91,8 +94,12 @@ export function auraLookProps(appearance: {
   const { effectSetting, color, picture } = appearance.rowAuraProps;
   return {
     effectSetting,
+    ...(appearance.rowAuraProps.tuning ? { tuning: appearance.rowAuraProps.tuning } : {}),
     picture,
-    color: color && appearance.background.color === "auto" ? glowColor(color) : color,
+    color:
+      color && !appearance.suggestedBackground && appearance.background.color === "auto"
+        ? glowColor(color)
+        : color,
     showEmblem: appearance.picture.kind !== "none",
   };
 }

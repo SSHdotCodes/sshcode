@@ -49,6 +49,7 @@ import {
   type RequestHead,
   type EncryptedStreamSession,
   type StreamClock,
+  type StreamSessionEvent,
   type StreamSessionClose,
 } from "@t3tools/shared/e2e/streams";
 import * as Clock from "effect/Clock";
@@ -188,6 +189,8 @@ export type ChannelTarget =
 
 /** One live view grant, as a channel socket opened under it sees it. */
 export interface ChannelGrant {
+  /** Present only on a preview grant minted by an owner phone. */
+  readonly login?: SessionLogin;
   readonly deviceId: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly channelTarget: "preview" | "device";
@@ -223,6 +226,7 @@ export class E2eChannelGrants extends Context.Service<
     readonly request: (
       context: E2eSessionContext,
       message: ControlMessage,
+      login?: SessionLogin,
     ) => Effect.Effect<ControlMessage | undefined>;
     /** A main session ended; grants it minted stay usable for a while (A-E15a.4). */
     readonly sessionClosed: (socketId: string) => Effect.Effect<void>;
@@ -412,7 +416,17 @@ export class HalfOpenTables {
 
 // --- One socket -------------------------------------------------------------
 
+export interface PreviewChannel {
+  readonly path: string;
+  readonly stream: EncryptedStream;
+  readonly messages: Queue.Dequeue<Extract<StreamSessionEvent, { type: "message" }>>;
+  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+}
+
 export interface E2eSocketOptions<R> {
+  readonly servePreview?: (
+    channel: PreviewChannel,
+  ) => Effect.Effect<void, never, R | E2eRequestSession>;
   readonly tables: HalfOpenTables;
   /** Runs the RPC server over `socket` for an open main session; ends when it ends. */
   readonly serveRpc: (
@@ -576,12 +590,14 @@ type Authorized =
       readonly device: Devices.Device;
       readonly client: E2eClient;
     }
-  | {
+  | ({
       readonly kind: "channel";
-      readonly device: Devices.Device;
       readonly client: E2eClient;
       readonly grant: ChannelGrant;
-    }
+    } & (
+      | { readonly device: Devices.Device }
+      | { readonly login: SessionLogin; readonly key: Uint8Array }
+    ))
   | {
       readonly kind: "session";
       readonly login: SessionLogin;
@@ -851,14 +867,21 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
               const opened = yield* grants.open(key);
               if (opened.kind === "refused") return { kind: "refuse", reason: opened.reason };
               const grant = opened.grant;
-              const device = state.document.devices.find((entry) => entry.id === grant.deviceId);
+              const device = grant.login
+                ? undefined
+                : state.document.devices.find((entry) => entry.id === grant.deviceId);
+              const holder = grant.login
+                ? { login: grant.login, key }
+                : device
+                  ? { device }
+                  : undefined;
+              if (!holder) return { kind: "refuse", reason: "device-unknown" };
               const decoded = Option.getOrUndefined(decodeReconnectPayload(parsed));
-              if (!device) return { kind: "refuse", reason: "device-unknown" };
               if (!decoded || decoded.op !== ORCHESTRATION_PROTOCOL_VERSION) {
                 return { kind: "refuse", reason: "protocol-incompatible" };
               }
               if (versionBroken(decoded)) return { kind: "violation" };
-              return { kind: "channel", device, client: decoded.client, grant };
+              return { kind: "channel", ...holder, client: decoded.client, grant };
             }
             const device = yield* store.findDevice(key).pipe(Effect.orElseSucceed(() => null));
             if (device === null) return { kind: "refuse", reason: "server-error" };
@@ -1044,21 +1067,33 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         let inner: ReturnType<typeof innerRpcSocket> | undefined;
         let innerHttp: ReturnType<typeof makeInnerHttp> | undefined;
         const channelGrant = authorized.kind === "channel" ? authorized.grant : undefined;
-        // A channel's one stream must be a request its grant's target allows;
-        // anything else closes the socket (A-E15a.2). Serving it is E15b's: until
-        // then an allowed request is answered 404, as before.
+        // Only the phone's preview channel has a viewer. Other grants retain their
+        // existing behavior. Never route an upgrade through main-session HTTP.
+        const preview =
+          channelGrant?.login && channelGrant.channelTarget === "preview" && options.servePreview
+            ? {
+                request: yield* Deferred.make<PreviewChannel>(),
+                messages:
+                  yield* Queue.bounded<Extract<StreamSessionEvent, { type: "message" }>>(256),
+                serve: options.servePreview,
+              }
+            : undefined;
         const checkChannelRequest = (stream: EncryptedStream, head: RequestHead) => {
           if (!channelGrant || !runInner) return;
           runInner(
-            channelGrant
-              .allows(head)
-              .pipe(
-                Effect.flatMap((allowed) =>
-                  allowed
-                    ? Effect.promise(() => stream.respond({ s: 404 }, true).catch(() => undefined))
-                    : Effect.sync(() => session.close()),
-                ),
-              ),
+            Effect.gen(function* () {
+              if (!(yield* channelGrant.allows(head))) return session.close();
+              if (preview && head.ws) {
+                yield* Deferred.succeed(preview.request, {
+                  stream,
+                  path: head.p,
+                  messages: preview.messages,
+                  scopes: channelGrant.scopes,
+                });
+                return;
+              }
+              yield* Effect.promise(() => stream.respond({ s: 404 }, true).catch(() => undefined));
+            }),
           );
         };
         const session: EncryptedStreamSession = createStreamSession({
@@ -1100,7 +1135,11 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
               case "body":
                 innerHttp?.body(event.stream, event.bytes, event.fin);
                 return;
+              case "message":
+                if (preview && !Queue.offerUnsafe(preview.messages, event)) overloaded();
+                return;
               case "stream-end":
+                if (preview) session.close();
                 innerHttp?.end(event.stream, event.end);
                 return;
               default:
@@ -1134,20 +1173,20 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         slot.release();
 
         const { client } = authorized;
-        // Session mode has a login and no enrolled device; every other socket has a device.
-        const login = authorized.kind === "session" ? authorized.login : undefined;
-        const device = authorized.kind === "session" ? undefined : authorized.device;
+        const login = "login" in authorized ? authorized.login : undefined;
+        const device = "device" in authorized ? authorized.device : undefined;
         const socketId = Buffer.from(nodeNoisePrimitives.randomBytes(12)).toString("base64url");
         const connectedAt = yield* DateTime.now;
         const context: E2eSessionContext =
-          authorized.kind === "session"
+          "login" in authorized
             ? {
                 deviceId: authorized.login.session.sessionId,
                 devicePublicKey: authorized.key,
                 session: authorized.login.session,
                 socketId,
                 subject: authorized.login.session.subject,
-                scopes: authorized.login.session.scopes,
+                scopes: channelGrant?.scopes ?? authorized.login.session.scopes,
+                ...(channelGrant ? { channelTarget: channelGrant.channelTarget } : {}),
                 connectedAt,
                 client,
               }
@@ -1157,20 +1196,15 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                 device: authorized.device,
                 socketId,
                 subject: `e2e-device:${authorized.device.id}`,
-                scopes:
-                  authorized.kind === "channel"
-                    ? authorized.grant.scopes
-                    : AuthStandardClientScopes,
+                scopes: channelGrant?.scopes ?? AuthStandardClientScopes,
                 connectedAt,
                 client,
-                ...(authorized.kind === "channel"
-                  ? { channelTarget: authorized.grant.channelTarget }
-                  : {}),
+                ...(channelGrant ? { channelTarget: channelGrant.channelTarget } : {}),
               };
         /** Carries RPC and inner HTTP: an enrolled device's main session, or a login's. */
         const carriesRpc = authorized.kind !== "channel";
         // Grants this session mints outlive it for a while (A-E15a.4).
-        if (authorized.kind === "main") {
+        if (carriesRpc) {
           yield* Effect.addFinalizer(() => grants.sessionClosed(context.socketId));
         }
         // Subscribe before `ready`, so no change after it is missed.
@@ -1288,10 +1322,8 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                   : Effect.void;
               }
               if (message.t === "channel" || message.t === "channel-end") {
-                // A channel socket is authorized against an enrolled device, which a login
-                // is not: refuse here instead of minting a grant nothing can open.
-                return (device ? grants : noGrants)
-                  .request(context, message)
+                return grants
+                  .request(context, message, login)
                   .pipe(Effect.flatMap((reply) => (reply ? control(reply) : Effect.void)));
               }
               return Effect.void;
@@ -1338,10 +1370,19 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
           ? options.serveRpc(context, rpcSocket.socket).pipe(
               Effect.provideService(SessionInvalidation.SessionInvalidation, invalidation),
               // URLs minted over RPC carry the session flag (§8.5).
-              Effect.provideService(E2eRequestSession, { session: toRpcSession(context) }),
+              Effect.provideService(E2eRequestSession, {
+                session: toRpcSession(context),
+                devicePublicKey: context.devicePublicKey,
+              }),
               Effect.as(undefined),
             )
-          : Effect.never;
+          : preview
+            ? Deferred.await(preview.request).pipe(
+                Effect.flatMap(preview.serve),
+                Effect.provideService(E2eRequestSession, { session: toRpcSession(context) }),
+                Effect.as(undefined),
+              )
+            : Effect.never;
         const outcome = yield* Effect.raceAll([
           Deferred.await(sessionClosed).pipe(Effect.as(undefined)),
           Deferred.await(gone).pipe(Effect.as(undefined)),

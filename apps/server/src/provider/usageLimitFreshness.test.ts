@@ -50,6 +50,8 @@ const last: ServerProviderUsageLimits = {
       id: "3p-weekly",
       kind: "weekly",
       label: "Claude & GPT (shared) · Weekly",
+      recentUsageFlat: true,
+      recentPaceComparison: { previous: 6, latest: 0 },
       usedPercent: 0,
       windowDurationMins: 7 * 24 * 60,
     },
@@ -66,6 +68,8 @@ describe("withLastUsageReading", () => {
     expect(served.windows[0]?.usedPercent).toBe(52);
     // A pace from hours ago must not raise run-out warnings, nor an old credit offer a redeem.
     expect(served.windows[0]?.recentPercentPerHour).toBeUndefined();
+    expect(served.windows[1]?.recentUsageFlat).toBeUndefined();
+    expect(served.windows[1]?.recentPaceComparison).toBeUndefined();
     expect(served.resetCredits).toBeUndefined();
     expect(served.credentialFingerprint).toBe("google-account");
   });

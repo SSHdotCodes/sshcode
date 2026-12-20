@@ -37,6 +37,24 @@ export const findStepCodeBinary = Effect.fn("findStepCodeBinary")(function* (
   return yield* resolveCommandPath(STEP_CODE_FLAVOR.command, { env: environment });
 });
 
+/**
+ * Where Step Code keeps its sign-in: `STEPCODE_AUTH_PATH`, else beside the agent folder
+ * (`STEP_CODING_AGENT_DIR`'s parent), else `~/.stepcode`.
+ */
+export function stepCodeAuthPath(
+  environment: Readonly<Record<string, string | undefined>>,
+  home: string,
+  path: Path.Path,
+): string {
+  const explicit = environment.STEPCODE_AUTH_PATH?.trim();
+  if (explicit) return explicit;
+  const agent = environment[STEP_CODE_FLAVOR.agentDirectoryEnv]?.trim();
+  return path.join(
+    agent ? path.dirname(path.resolve(agent)) : path.join(home, ".stepcode"),
+    "auth.json",
+  );
+}
+
 /** The standalone Step Code build honors these without rewriting config.toml. */
 export function stepCodeQuietEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {

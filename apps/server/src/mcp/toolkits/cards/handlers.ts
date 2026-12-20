@@ -2,6 +2,7 @@ import {
   isProviderSendTurnSupportedImageMimeType,
   OrchestratorMcpFailure,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { validateAndNormalizeCardInput } from "@t3tools/shared/cards";
@@ -13,13 +14,21 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Mime from "effect/http/Mime";
 
-import { openMediaFile } from "../../../assets/MediaFile.ts";
-import { attachmentFileExtension } from "../../../attachmentStore.ts";
+import {
+  checkAttachmentSourceAccess,
+  makeAttachmentAccessLoader,
+  type ResolvedAttachmentAccess,
+} from "../../../assets/LocalFileAttachments.ts";
+import { directoryIdentity, openMediaFile } from "../../../assets/MediaFile.ts";
+import {
+  attachmentFileExtension,
+  toSafeThreadAttachmentSegment,
+} from "../../../attachmentStore.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { loadCaller, unavailable } from "../../threadAccess.ts";
+import { callerAttachmentAccess, loadCaller, unavailable } from "../../threadAccess.ts";
 import { CardToolkit } from "./tools.ts";
 
 function containsPath(path: Path.Path, root: string, candidate: string): boolean {
@@ -32,15 +41,17 @@ function containsPath(path: Path.Path, root: string, candidate: string): boolean
   );
 }
 
-/** Validates a card image block path with the same containment and image checks as attachments. */
+/** Validates a card image block path with the same containment and thread-tree checks as attachments. */
 const validateCardImagePath = Effect.fn("CardToolkit.validateCardImagePath")(function* (
   field: string,
   requested: string,
   workspaceRoot: string | undefined,
+  callerThreadId: ThreadId,
+  loadAccess: Effect.Effect<ResolvedAttachmentAccess>,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+  const { attachmentsDir, secretsDir, stateDir } = yield* ServerConfig.ServerConfig;
   const home = Option.getOrElse(
     yield* Effect.serviceOption(HostProcess.HomeDirectory),
     () => process.env.HOME ?? "",
@@ -52,10 +63,20 @@ const validateCardImagePath = Effect.fn("CardToolkit.validateCardImagePath")(fun
     });
 
   const store = yield* fs.realPath(attachmentsDir).pipe(Effect.option);
+  const storeIdentity = yield* directoryIdentity(attachmentsDir);
+  const privateFolders = new Set(
+    [
+      storeIdentity,
+      yield* directoryIdentity(stateDir),
+      yield* directoryIdentity(secretsDir),
+    ].filter((id): id is string => id !== null),
+  );
   const workspaceReal =
     workspaceRoot !== undefined
       ? yield* fs.realPath(workspaceRoot).pipe(Effect.option)
       : Option.none();
+  const workspaceIdentity =
+    workspaceRoot !== undefined ? yield* directoryIdentity(workspaceRoot) : null;
   const canonicalRoots = [
     ...(Option.isSome(workspaceReal) ? [workspaceReal.value] : []),
     ...(Option.isSome(store) ? [store.value] : []),
@@ -85,6 +106,27 @@ const validateCardImagePath = Effect.fn("CardToolkit.validateCardImagePath")(fun
     .pipe(Effect.mapError(() => badPath("image file does not exist or cannot be read.")));
   if (!canonicalRoots.some((root) => containsPath(path, root, source))) {
     return yield* badPath("image must be inside your workspace or the attachments directory.");
+  }
+
+  const decision = yield* checkAttachmentSourceAccess({
+    path,
+    source,
+    storeIdentity,
+    workspaceIdentity,
+    privateFolders,
+    callerSegment: toSafeThreadAttachmentSegment(callerThreadId),
+    loadAccess,
+  }).pipe(Effect.mapError(() => badPath("image file does not exist or cannot be read.")));
+  if (decision === "outside") {
+    return yield* badPath("image must be inside your workspace or the attachments directory.");
+  }
+  if (decision === "private") {
+    return yield* badPath("image belongs to another chat or to SSHCode's private files.");
+  }
+  if (decision === "shared_only_own") {
+    return yield* badPath(
+      "a shared or linked chat shows images only from its workspace or its own attachments.",
+    );
   }
 
   yield* Effect.scoped(
@@ -126,6 +168,13 @@ const handlers = {
       );
       if (imageBlocks.length > 0) {
         const caller = yield* loadCaller();
+        const callerThreadId = scope.thread?.threadId;
+        if (callerThreadId === undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "show_card requires a calling thread.",
+          });
+        }
         let workspaceRoot: string | undefined;
         if (caller.caller !== undefined) {
           const projects = yield* ProjectService.ProjectService;
@@ -136,11 +185,17 @@ const handlers = {
             caller.caller.worktreePath ??
             (Option.isSome(project) ? project.value.workspaceRoot : undefined);
         }
+        const loadAccess = makeAttachmentAccessLoader({
+          ownerThreadId: callerThreadId,
+          attachmentAccess: callerAttachmentAccess(caller.threads, caller.caller),
+        });
         for (const image of imageBlocks) {
           yield* validateCardImagePath(
             `blocks[${image.index}].image.path`,
             image.path,
             workspaceRoot,
+            callerThreadId,
+            loadAccess,
           );
         }
       }

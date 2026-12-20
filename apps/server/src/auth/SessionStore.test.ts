@@ -959,4 +959,87 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
       expect((yield* readRow)[0]).toEqual({ surface: "mobile", appVersion: "1.3.0" });
     }).pipe(Effect.provide(Layer.mergeAll(layerSessionStore(), SqlitePersistence.layerMemory))),
   );
+
+  it.effect("rejects DPoP sessions without a proof key thumbprint on issue and verify", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const secretStore = yield* ServerSecretStore.ServerSecretStore;
+      const issueMissing = yield* Effect.flip(
+        sessions.issue({
+          subject: "cloud-connect",
+          method: "dpop-access-token",
+        }),
+      );
+      expect(issueMissing._tag).toBe("SessionCredentialIssueError");
+
+      const issueBlank = yield* Effect.flip(
+        sessions.issue({
+          subject: "cloud-connect",
+          method: "dpop-access-token",
+          proofKeyThumbprint: "   ",
+        }),
+      );
+      expect(issueBlank._tag).toBe("SessionCredentialIssueError");
+
+      const valid = yield* sessions.issue(relaySessionInput);
+      const signingKey = Option.getOrThrow(yield* secretStore.get("server-signing-key"));
+      const decoded = JSON.parse(base64UrlDecodeUtf8(valid.token.split(".")[0]!)) as Record<
+        string,
+        unknown
+      >;
+      delete decoded.jkt;
+      const encoded = base64UrlEncode(JSON.stringify(decoded));
+      const tamperedToken = `${encoded}.${signPayload(encoded, signingKey)}`;
+
+      const verifyError = yield* Effect.flip(sessions.verify(tamperedToken));
+      expect(verifyError._tag).toBe("InvalidSessionTokenPayloadError");
+    }).pipe(
+      Effect.provide(
+        SessionStore.layer.pipe(
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+          Layer.provideMerge(ServerSecretStore.layer),
+          Layer.provide(layerServerEnvironment(EnvironmentId.make("test-dpop-jkt"))),
+          Layer.provide(layerServerConfig()),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("rejects sessions when persisted subject/method or expiry disagrees with claims", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const issued = yield* sessions.issue({
+        subject: "one-time-token",
+        method: "bearer-access-token",
+        ttl: Duration.hours(1),
+      });
+
+      yield* sql`
+        UPDATE auth_sessions
+        SET subject = ${"guest:tampered"}
+        WHERE session_id = ${issued.sessionId}
+      `;
+      const subjectMismatch = yield* Effect.flip(sessions.verify(issued.token));
+      expect(subjectMismatch._tag).toBe("UnknownSessionTokenError");
+
+      yield* sql`
+        UPDATE auth_sessions
+        SET subject = ${"one-time-token"},
+            expires_at = ${"1970-01-01T00:00:00.000Z"}
+        WHERE session_id = ${issued.sessionId}
+      `;
+      const dbExpired = yield* Effect.flip(sessions.verify(issued.token));
+      expect(dbExpired._tag).toBe("SessionTokenExpiredError");
+    }).pipe(
+      Effect.provide(
+        SessionStore.layer.pipe(
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(layerServerEnvironment(EnvironmentId.make("test-db-consistency"))),
+          Layer.provide(layerServerConfig()),
+        ),
+      ),
+    ),
+  );
 });

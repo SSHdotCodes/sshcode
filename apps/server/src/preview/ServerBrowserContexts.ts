@@ -1,13 +1,27 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off - Owns Playwright resources outside the Effect runtime.
-import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts";
+import type {
+  BrowserPeer,
+  BrowserProfilePort,
+  BrowserProfileBinding,
+  MacBrowserImports,
+} from "@t3tools/shared/browserPeer";
 import { constVoid } from "effect/Function";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
 import type { Browser, BrowserContext, CDPSession } from "playwright-core";
 
 import { sandboxDisabled } from "./PreviewBrowserHost.ts";
+import {
+  discoverLegacyProfileOrigins,
+  isPersistentOwnerProfileId,
+  legacyProfileDirectoryPath,
+  OwnerProfileStorageError,
+  sanitizeSealedProfileStateWithReport,
+  type SealedOwnerProfileStore,
+  type SealedProfileCookie,
+  type SealedProfileState,
+} from "./SealedOwnerProfileStore.ts";
 
 // Playwright needs its files on disk. createRequire also resolves it from a Node SEA executable.
 const requirePlaywright = NodeModule.createRequire(import.meta.url);
@@ -15,9 +29,81 @@ const loadPlaywright = () =>
   requirePlaywright("playwright-core") as typeof import("playwright-core");
 
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_COOKIE_DEBOUNCE_MS = 1_000;
+const MAX_LEGACY_TOTAL_ORIGINS = 64;
+
+// Chromium treats an expired replacement as an exact deletion. Never use a
+// broad clear here; two accounts can have the same name at different paths.
+export const persistentProfilePort = (context: BrowserContext): BrowserProfilePort => ({
+  batch: true,
+  read: () => context.cookies(),
+  apply: (remove, put) =>
+    context.addCookies([...remove.map((cookie) => ({ ...cookie, value: "", expires: 1 })), ...put]),
+});
+
+interface SealedContextSession {
+  readonly profileId: string;
+  readonly flushCookies: (force?: boolean) => Promise<void>;
+  readonly flushSnapshot: (force?: boolean) => Promise<void>;
+  readonly scheduleCookiePersist: () => void;
+  readonly markDiscarding: () => Promise<void>;
+  readonly cancelTimer: () => void;
+}
+
+export interface StorageWarningDetails {
+  readonly profileId: string;
+  readonly code: string;
+}
+
+const captureContextCookies = async (
+  context: BrowserContext,
+): Promise<ReadonlyArray<SealedProfileCookie> | null> => {
+  if (typeof context.cookies !== "function") return [];
+  try {
+    return (await context.cookies()) as ReadonlyArray<SealedProfileCookie>;
+  } catch {
+    return null;
+  }
+};
+
+const captureContextStorageState = async (
+  context: BrowserContext,
+): Promise<{ readonly state: SealedProfileState; readonly degradedIndexedDb: boolean } | null> => {
+  if (typeof context.storageState !== "function") {
+    const cookies = await captureContextCookies(context);
+    return cookies ? { state: { cookies, origins: [] }, degradedIndexedDb: false } : null;
+  }
+  try {
+    return {
+      state: (await context.storageState({ indexedDB: true })) as SealedProfileState,
+      degradedIndexedDb: false,
+    };
+  } catch (error) {
+    // If Chromium throws during IndexedDB collection, still preserve cookies and localStorage.
+    if (/IndexedDB/i.test(String(error))) {
+      try {
+        return {
+          state: (await context.storageState({ indexedDB: false })) as SealedProfileState,
+          degradedIndexedDb: true,
+        };
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+};
 
 interface Options {
   readonly profilesDir: string;
+  readonly peer?: Pick<BrowserPeer, "attach" | "update">;
+  readonly browserImports?: Pick<MacBrowserImports, "attach" | "clear">;
+  /** Authenticated encrypted-at-rest storage for persistent owner profiles. */
+  readonly sealedProfiles?: SealedOwnerProfileStore;
+  /** Debounce interval for persisting cookie/sign-out deltas during active browsing. */
+  readonly persistDebounceMs?: number;
+  /** Safe, sanitized storage warning hook (never receives cookie values or secrets). */
+  readonly onStorageWarning?: (message: string, details: StorageWarningDetails) => void;
   /** The shared headless browser's executable, installing it on first use. */
   readonly executable: () => Promise<string>;
   /** Replaces a failed launch's error with the host setup it is missing, if any. */
@@ -91,6 +177,14 @@ export const presentAsChrome = async (
 export class ServerBrowserContexts {
   private readonly options: Options;
   private readonly idleTimeoutMs: number;
+  private readonly persistDebounceMs: number;
+  private readonly bindings = new WeakMap<BrowserContext, BrowserProfileBinding>();
+  private readonly pairedProfiles = new WeakMap<BrowserContext, string>();
+  private readonly sealedSessions = new WeakMap<BrowserContext, SealedContextSession>();
+  /** Each sealed owner profile runs in its own isolated Browser process for crash isolation. */
+  private readonly ownerBrowsers = new WeakMap<BrowserContext, Browser>();
+  private readonly liveOwnerBrowsers = new Set<Browser>();
+  private readonly emittedWarnings = new Set<string>();
   private readonly contexts = new Map<string, Promise<BrowserContext>>();
   /** Profile clears or idle closes in progress; a context for that key opens after close finishes. */
   private readonly clearing = new Map<string, Promise<void>>();
@@ -104,6 +198,14 @@ export class ServerBrowserContexts {
   constructor(options: Options) {
     this.options = options;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.persistDebounceMs = options.persistDebounceMs ?? DEFAULT_COOKIE_DEBOUNCE_MS;
+  }
+
+  private warnOnce(profileId: string, code: string, message: string) {
+    const key = `${profileId}\0${code}`;
+    if (this.emittedWarnings.has(key)) return;
+    this.emittedWarnings.add(key);
+    this.options.onStorageWarning?.(message, { profileId, code });
   }
 
   private cancelContextIdle(key: string) {
@@ -121,6 +223,20 @@ export class ServerBrowserContexts {
     }
   }
 
+  private async closeOwnedContext(context: BrowserContext, flushBeforeClose: boolean) {
+    const sealed = this.sealedSessions.get(context);
+    if (sealed && flushBeforeClose) {
+      await sealed.flushSnapshot(false).catch(constVoid);
+    }
+    await context.close().catch(constVoid);
+    const dedicated = this.ownerBrowsers.get(context);
+    if (dedicated) {
+      this.ownerBrowsers.delete(context);
+      this.liveOwnerBrowsers.delete(dedicated);
+      await dedicated.close().catch(constVoid);
+    }
+  }
+
   private scheduleContextIdle(
     key: string,
     pending: Promise<BrowserContext>,
@@ -135,7 +251,7 @@ export class ServerBrowserContexts {
       if (this.closing || this.contexts.get(key) !== pending) return;
       if (context.pages().length > 0) return;
       this.contexts.delete(key);
-      const closingContext = context.close().catch(constVoid);
+      const closingContext = this.closeOwnedContext(context, true);
       const previous = this.clearing.get(key);
       const chained = previous
         ? previous.catch(constVoid).then(() => closingContext)
@@ -228,16 +344,289 @@ export class ServerBrowserContexts {
     return this.browser;
   }
 
+  private attachSealedSession(
+    profileId: string,
+    context: BrowserContext,
+    sealedProfiles: SealedOwnerProfileStore,
+    initialState: SealedProfileState,
+    initialSeq: number,
+  ): SealedContextSession {
+    let seq = initialSeq;
+    let lastCookieDigest = sealedProfiles.cookieDigest(initialState.cookies);
+    let lastFullDigest = sealedProfiles.stateDigest(initialState);
+    let cookieDeltaPending = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let discarding = false;
+    let closed = false;
+    let queue = Promise.resolve();
+
+    const cancelTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    const reportSaveError = (code: string, cause: unknown) => {
+      const reason = cause instanceof OwnerProfileStorageError ? cause.code : code;
+      this.warnOnce(
+        profileId,
+        reason,
+        `Could not persist sealed owner browser profile state (${reason}).`,
+      );
+    };
+
+    const runCookieSave = async (force: boolean) => {
+      if (discarding || closed) return;
+      const cookies = await captureContextCookies(context);
+      if (!cookies || discarding || closed) {
+        if (force) throw new Error("Cannot save browser profile changes.");
+        return;
+      }
+      const nextCookieDigest = sealedProfiles.cookieDigest(cookies);
+      if (!force && nextCookieDigest === lastCookieDigest) return;
+      seq += 1;
+      try {
+        await sealedProfiles.saveCookies(profileId, cookies, seq);
+        lastCookieDigest = nextCookieDigest;
+        cookieDeltaPending = true;
+      } catch (cause) {
+        reportSaveError("cookie_save_failed", cause);
+        throw cause;
+      }
+    };
+
+    const runSnapshotSave = async (force: boolean) => {
+      if (discarding || closed) return;
+      const captured = await captureContextStorageState(context);
+      if (!captured || discarding || closed) return;
+      if (captured.degradedIndexedDb) {
+        this.warnOnce(
+          profileId,
+          "indexeddb_collection_failed",
+          "Could not read IndexedDB for an owner browser profile; cookies and localStorage were preserved.",
+        );
+      }
+      const nextFullDigest = sealedProfiles.stateDigest(captured.state);
+      if (!force && !cookieDeltaPending && nextFullDigest === lastFullDigest) return;
+      seq += 1;
+      try {
+        const result = await sealedProfiles.save(profileId, captured.state, seq);
+        lastFullDigest = nextFullDigest;
+        lastCookieDigest = sealedProfiles.cookieDigest(captured.state.cookies);
+        cookieDeltaPending = false;
+        if (result.omittedLossyIndexedDbCount > 0) {
+          this.warnOnce(
+            profileId,
+            "lossy_indexeddb_omitted",
+            "Omitted one or more IndexedDB databases containing non-serializable values (such as CryptoKey, Blob, Map, or Set) to avoid restoring corrupted data.",
+          );
+        }
+        if (result.droppedIndexedDbCount > 0 || result.droppedLocalStorageOriginCount > 0) {
+          this.warnOnce(
+            profileId,
+            "size_cap_degraded",
+            "Owner browser profile exceeded storage limit; omitted largest site data so persistent cookies and sign-outs remain durable.",
+          );
+        }
+      } catch (cause) {
+        reportSaveError("snapshot_save_failed", cause);
+        // Best-effort safety net: still persist persistent cookies/sign-outs even if full snapshot failed.
+        try {
+          seq += 1;
+          await sealedProfiles.saveCookies(profileId, captured.state.cookies, seq);
+          lastCookieDigest = sealedProfiles.cookieDigest(captured.state.cookies);
+          cookieDeltaPending = true;
+        } catch (cookieCause) {
+          reportSaveError("cookie_save_failed", cookieCause);
+        }
+        throw cause;
+      }
+    };
+
+    const flushCookies = (force = false) => {
+      cancelTimer();
+      if (discarding || closed) return queue;
+      const next = queue.catch(constVoid).then(() => runCookieSave(force));
+      queue = next;
+      return next;
+    };
+
+    const flushSnapshot = (force = false) => {
+      cancelTimer();
+      if (discarding || closed) return queue;
+      const next = queue.catch(constVoid).then(() => runSnapshotSave(force));
+      queue = next;
+      return next;
+    };
+
+    const scheduleCookiePersist = () => {
+      if (discarding || closed || timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void flushCookies(false).catch(constVoid);
+      }, this.persistDebounceMs);
+      if (typeof timer === "object" && timer !== null && "unref" in timer) timer.unref();
+    };
+
+    const markDiscarding = async () => {
+      discarding = true;
+      cancelTimer();
+      await queue.catch(constVoid);
+    };
+
+    // Hot path: only check cheap cookie deltas on debounced responses; never run full storageState on fetch.
+    context.on("response", (response) => {
+      const type = response.request().resourceType();
+      if (
+        type === "document" ||
+        type === "fetch" ||
+        type === "xhr" ||
+        "set-cookie" in response.headers()
+      ) {
+        scheduleCookiePersist();
+      }
+    });
+    context.on("page", (page) => {
+      page.once("close", () => {
+        if (discarding || closed) return;
+        // Full snapshot on orderly last-page close; cheap cookie check while other tabs remain open.
+        if (context.pages().length === 0) void flushSnapshot(false).catch(constVoid);
+        else scheduleCookiePersist();
+      });
+    });
+    context.on("close", () => {
+      closed = true;
+      cancelTimer();
+    });
+
+    const session: SealedContextSession = {
+      profileId,
+      flushCookies,
+      flushSnapshot,
+      scheduleCookiePersist,
+      markDiscarding,
+      cancelTimer,
+    };
+    this.sealedSessions.set(context, session);
+    return session;
+  }
+
+  private async migrateLegacyProfile(
+    profileId: string,
+    legacyDir: string,
+    sealedProfiles: SealedOwnerProfileStore,
+    contextOptions: {
+      readonly viewport: { readonly width: number; readonly height: number };
+      readonly deviceScaleFactor: number;
+    },
+  ): Promise<{ readonly state: SealedProfileState; readonly seq: number }> {
+    const entries = await NodeFSP.readdir(legacyDir);
+    if (entries.length === 0) {
+      const empty: SealedProfileState = { cookies: [], origins: [] };
+      await sealedProfiles.save(profileId, empty, 1);
+      await sealedProfiles.removeLegacyDirectory(profileId);
+      return { state: empty, seq: 1 };
+    }
+    const discovery = await discoverLegacyProfileOrigins(legacyDir);
+    const options = await this.launchOptions();
+    const { chromium } = loadPlaywright();
+    const legacyContext = await this.launch(options, () =>
+      chromium.launchPersistentContext(legacyDir, { ...options, ...contextOptions }),
+    );
+    let exported: SealedProfileState;
+    let omittedLossyCount = 0;
+    let degradedIndexedDb = false;
+    let cookieOriginCapHit = false;
+    try {
+      const candidateOrigins = new Set<string>(discovery.origins);
+      const legacyCookies = await legacyContext.cookies().catch(() => []);
+      for (const cookie of legacyCookies) {
+        const host = cookie.domain.replace(/^\./, "");
+        if (!host) continue;
+        try {
+          const origin = new URL(`${cookie.secure ? "https" : "http"}://${host}`).origin;
+          if (!candidateOrigins.has(origin)) {
+            if (candidateOrigins.size >= MAX_LEGACY_TOTAL_ORIGINS) {
+              cookieOriginCapHit = true;
+              break;
+            }
+            candidateOrigins.add(origin);
+          }
+        } catch {
+          // Ignore malformed cookie domains.
+        }
+      }
+      if (candidateOrigins.size > 0) {
+        const page = await legacyContext.newPage();
+        try {
+          await page.route("**/*", (route) =>
+            route
+              .fulfill({ status: 200, contentType: "text/html", body: "<html></html>" })
+              .catch(constVoid),
+          );
+          for (const origin of candidateOrigins) {
+            await page
+              .goto(origin, { waitUntil: "domcontentloaded", timeout: 3_000 })
+              .catch(constVoid);
+          }
+        } finally {
+          await page.close().catch(constVoid);
+        }
+      }
+      const captured = await captureContextStorageState(legacyContext);
+      if (!captured) {
+        throw new Error("Could not export legacy browser profile state.");
+      }
+      degradedIndexedDb = captured.degradedIndexedDb;
+      const sanitized = sanitizeSealedProfileStateWithReport(captured.state);
+      exported = sanitized.state;
+      omittedLossyCount = sanitized.omittedLossyIndexedDbCount;
+    } finally {
+      await legacyContext.close().catch(constVoid);
+    }
+    const saveReport = await sealedProfiles.save(profileId, exported, 1);
+    const incomplete =
+      discovery.incomplete ||
+      cookieOriginCapHit ||
+      degradedIndexedDb ||
+      omittedLossyCount > 0 ||
+      saveReport.omittedLossyIndexedDbCount > 0 ||
+      saveReport.droppedIndexedDbCount > 0 ||
+      saveReport.droppedLocalStorageOriginCount > 0;
+    if (this.options.browserImports) {
+      // Retain the pre-upgrade Mac agent profile. It may hold state Chromium
+      // cannot export, and receives none of the newly imported sign-ins.
+      await sealedProfiles.quarantineLegacyDirectory(profileId);
+    } else if (incomplete) {
+      // Never delete a legacy profile whose migration may have skipped compacted or oversized data.
+      await sealedProfiles.quarantineLegacyDirectory(profileId);
+      this.warnOnce(
+        profileId,
+        "legacy_migration_quarantined",
+        "Legacy owner browser profile had compacted, non-serializable, or oversized site data; preserved a private 0700 backup until Clear Profile is run.",
+      );
+    } else {
+      await sealedProfiles.removeLegacyDirectory(profileId);
+    }
+    return { state: exported, seq: 1 };
+  }
+
+  async refreshProfile(context: BrowserContext) {
+    await this.bindings.get(context)?.refresh?.();
+  }
+
   contextFor(profileId: string, isolationKey?: string): Promise<BrowserContext> {
     if (this.closing) return Promise.reject(new Error("The preview browser is closed."));
     const key = JSON.stringify([profileId, isolationKey ?? null]);
     this.cancelContextIdle(key);
     const cached = this.contexts.get(key);
     if (cached) {
-      void cached
-        .then((context) => this.scheduleContextIdle(key, cached, context))
-        .catch(constVoid);
-      return cached;
+      return cached.then(async (context) => {
+        await this.refreshProfile(context);
+        this.scheduleContextIdle(key, cached, context);
+        return context;
+      });
     }
     const cleared = this.clearing.get(key)?.catch(constVoid) ?? Promise.resolve();
     const pending = cleared
@@ -246,6 +635,12 @@ export class ServerBrowserContexts {
         context.on("close", () => {
           this.cancelContextIdle(key);
           if (this.contexts.get(key) === pending) this.contexts.delete(key);
+          const dedicated = this.ownerBrowsers.get(context);
+          if (dedicated) {
+            this.ownerBrowsers.delete(context);
+            this.liveOwnerBrowsers.delete(dedicated);
+            void dedicated.close().catch(constVoid);
+          }
           this.options.onContextClose?.(context);
         });
         context.on("page", (page) => {
@@ -256,7 +651,8 @@ export class ServerBrowserContexts {
         });
         for (const page of context.pages()) await page.close().catch(constVoid);
         if (this.closing) {
-          await context.close().catch(constVoid);
+          await this.sealedSessions.get(context)?.markDiscarding();
+          await this.closeOwnedContext(context, false);
           throw new Error("The preview browser is closed.");
         }
         this.scheduleContextIdle(key, pending, context);
@@ -272,7 +668,7 @@ export class ServerBrowserContexts {
 
   private async createContext(profileId: string, isolationKey?: string) {
     const contextOptions = { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
-    if (isolationKey !== undefined || profileId === INCOGNITO_BROWSER_PROFILE_ID) {
+    if (isolationKey !== undefined || !isPersistentOwnerProfileId(profileId)) {
       this.cancelBrowserIdle();
       this.pendingSharedContexts += 1;
       try {
@@ -285,21 +681,154 @@ export class ServerBrowserContexts {
         this.scheduleBrowserIdle();
       }
     }
+
+    const sealedProfiles = this.options.sealedProfiles;
+    if (sealedProfiles) {
+      const loaded = await sealedProfiles.load(profileId);
+      let restoredState = loaded.state;
+      let restoredSeq = loaded.seq;
+      if (!loaded.sealedExists && loaded.legacyExists) {
+        const migrated = await this.migrateLegacyProfile(
+          profileId,
+          loaded.legacyDirectory,
+          sealedProfiles,
+          contextOptions,
+        );
+        restoredState = migrated.state;
+        restoredSeq = migrated.seq;
+      } else if (loaded.sealedExists && loaded.legacyExists) {
+        // Sealed profile authenticated cleanly; quarantine or clean up leftover legacy directory.
+        const discovery = await discoverLegacyProfileOrigins(loaded.legacyDirectory);
+        if (this.options.browserImports || discovery.incomplete) {
+          await sealedProfiles.quarantineLegacyDirectory(profileId);
+          this.warnOnce(
+            profileId,
+            "legacy_migration_quarantined",
+            "Preserved the original browser profile in a private backup until Clear Profile is run.",
+          );
+        } else {
+          await sealedProfiles.removeLegacyDirectory(profileId);
+        }
+      }
+
+      const hasState = restoredState.cookies.length > 0 || restoredState.origins.length > 0;
+      const options = await this.launchOptions();
+      const { chromium } = loadPlaywright();
+      const dedicatedBrowser = await this.launch(options, () => chromium.launch(options));
+      this.liveOwnerBrowsers.add(dedicatedBrowser);
+      dedicatedBrowser.on("disconnected", () => {
+        this.liveOwnerBrowsers.delete(dedicatedBrowser);
+      });
+      let context: BrowserContext;
+      try {
+        const newContextOptions: NonNullable<Parameters<Browser["newContext"]>[0]> = hasState
+          ? {
+              ...contextOptions,
+              storageState: {
+                cookies: restoredState.cookies.map((cookie) => ({ ...cookie })),
+                origins: restoredState.origins.map((origin) => ({
+                  ...origin,
+                  localStorage: origin.localStorage.map((entry) => ({ ...entry })),
+                })),
+              },
+            }
+          : contextOptions;
+        context = await dedicatedBrowser.newContext(newContextOptions);
+      } catch (cause) {
+        this.liveOwnerBrowsers.delete(dedicatedBrowser);
+        await dedicatedBrowser.close().catch(constVoid);
+        throw cause;
+      }
+      this.ownerBrowsers.set(context, dedicatedBrowser);
+
+      const sealedSession = this.attachSealedSession(
+        profileId,
+        context,
+        sealedProfiles,
+        restoredState,
+        restoredSeq,
+      );
+      const { peer, browserImports } = this.options;
+      if (peer || browserImports) {
+        try {
+          const basePort = persistentProfilePort(context);
+          let dirty = false;
+          const flush = async () => {
+            if (!dirty) return;
+            await sealedSession.flushCookies(true);
+            dirty = false;
+          };
+          const port: BrowserProfilePort = {
+            ...basePort,
+            flush,
+            read: async () => {
+              await flush();
+              return basePort.read();
+            },
+            apply: async (remove, put) => {
+              await basePort.apply(remove, put);
+              dirty = true;
+            },
+          };
+          const binding = peer
+            ? peer.attach(profileId, port)
+            : browserImports!.attach(profileId, port, () =>
+                this.warnOnce(
+                  profileId,
+                  "browser_import_failed",
+                  "Some imported sign-ins could not be applied to the agent browser. SSHCode will try again on the next navigation.",
+                ),
+              );
+          this.trackBinding(context, profileId, binding);
+          if (peer) {
+            context.on("response", (response) => {
+              const type = response.request().resourceType();
+              if (
+                type === "document" ||
+                type === "fetch" ||
+                type === "xhr" ||
+                "set-cookie" in response.headers()
+              )
+                binding.changed();
+            });
+            context.on("page", (page) => page.once("close", binding.changed));
+          }
+          await binding.ready;
+        } catch (cause) {
+          await sealedSession.markDiscarding();
+          await this.closeOwnedContext(context, false);
+          throw cause;
+        }
+      }
+      return context;
+    }
+
+    // Never silently downgrade a paired owner profile to Chromium's unsealed persistent profile storage.
+    if (this.options.peer || this.options.browserImports) {
+      throw new Error("Paired owner browser profiles require sealed profile storage.");
+    }
+
     const directory = this.profileDirectory(profileId);
     const options = await this.launchOptions();
     const { chromium } = loadPlaywright();
     await NodeFSP.mkdir(directory, { recursive: true });
-    return this.launch(options, () =>
+    return await this.launch(options, () =>
       chromium.launchPersistentContext(directory, { ...options, ...contextOptions }),
     );
   }
 
+  private trackBinding(context: BrowserContext, profileId: string, binding: BrowserProfileBinding) {
+    this.pairedProfiles.set(context, profileId);
+    this.bindings.set(context, binding);
+    context.on("close", () => {
+      this.pairedProfiles.delete(context);
+      this.bindings.delete(context);
+      binding.close();
+    });
+  }
+
   private profileDirectory(profileId: string) {
-    const encoded = encodeURIComponent(profileId);
-    return NodePath.join(
-      this.options.profilesDir,
-      profileId === "." || profileId === ".." ? encoded.replaceAll(".", "%2E") : encoded,
-    );
+    return legacyProfileDirectoryPath(this.options.profilesDir, profileId);
   }
 
   /** A throwaway page in the shared browser, for work that must not touch a tab's own storage. */
@@ -339,9 +868,28 @@ export class ServerBrowserContexts {
     return { browser, page };
   }
 
+  /** The tab menu can clear an open profile independently of Settings. */
+  async clearedCookies(context: BrowserContext) {
+    const sealed = this.sealedSessions.get(context);
+    const profile = this.pairedProfiles.get(context);
+    let flushError: unknown;
+    if (sealed) {
+      try {
+        await sealed.flushCookies(true);
+      } catch (cause) {
+        flushError = cause;
+      }
+    }
+    if (profile) {
+      await this.options.peer?.update(profile, null);
+      await this.options.browserImports?.clear(profile);
+    }
+    if (flushError !== undefined) throw flushError;
+  }
+
   /** Closes a human profile's persistent context, ending its tabs, then deletes its storage. */
   async clearProfile(profileId: string) {
-    if (profileId === INCOGNITO_BROWSER_PROFILE_ID) return;
+    if (!isPersistentOwnerProfileId(profileId)) return;
     const key = JSON.stringify([profileId, null]);
     this.cancelContextIdle(key);
     const previous = this.clearing.get(key);
@@ -351,9 +899,24 @@ export class ServerBrowserContexts {
       if (pending) {
         this.contexts.delete(key);
         const context = await pending.catch(() => undefined);
-        await context?.close();
+        if (context) {
+          await this.sealedSessions.get(context)?.markDiscarding();
+          await this.closeOwnedContext(context, false);
+        }
       }
-      await NodeFSP.rm(this.profileDirectory(profileId), { recursive: true, force: true });
+      let clearError: unknown;
+      try {
+        if (this.options.sealedProfiles) {
+          await this.options.sealedProfiles.clear(profileId);
+        } else {
+          await NodeFSP.rm(this.profileDirectory(profileId), { recursive: true, force: true });
+        }
+      } catch (cause) {
+        clearError = cause;
+      }
+      await this.options.peer?.update(profileId, null);
+      await this.options.browserImports?.clear(profileId);
+      if (clearError !== undefined) throw clearError;
     })();
     this.clearing.set(key, clearing);
     try {
@@ -373,11 +936,17 @@ export class ServerBrowserContexts {
     for (const timer of this.contextIdleTimers.values()) clearTimeout(timer);
     this.contextIdleTimers.clear();
     await Promise.allSettled(
-      [...this.contexts.values()].map(async (pending) => (await pending).close()),
+      [...this.contexts.values()].map(async (pending) => {
+        const context = await pending;
+        await this.closeOwnedContext(context, true);
+      }),
     );
     await Promise.allSettled(this.clearing.values());
-    const browser = await this.browser?.catch(() => undefined);
-    await browser?.close().catch(constVoid);
+    const shared = await this.browser?.catch(() => undefined);
+    await shared?.close().catch(constVoid);
+    await Promise.allSettled([...this.liveOwnerBrowsers].map((owner) => owner.close()));
+    this.liveOwnerBrowsers.clear();
+    this.options.sealedProfiles?.dispose();
     this.contexts.clear();
     this.sharedContexts.clear();
   }

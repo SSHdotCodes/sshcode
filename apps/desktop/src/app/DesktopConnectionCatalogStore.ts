@@ -236,7 +236,7 @@ const writeDocument = Effect.fn("desktop.connectionCatalogStore.writeDocument")(
         }),
     ),
   );
-  yield* input.fileSystem.makeDirectory(directory, { recursive: true }).pipe(
+  yield* input.fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 }).pipe(
     Effect.mapError(
       (cause) =>
         new DesktopConnectionCatalogStoreWriteError({
@@ -247,16 +247,19 @@ const writeDocument = Effect.fn("desktop.connectionCatalogStore.writeDocument")(
     ),
   );
   yield* Effect.gen(function* () {
-    yield* input.fileSystem.writeFileString(tempPath, `${encoded}\n`).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreWriteError({
-            operation: "write-temporary-file",
-            path: tempPath,
-            cause,
-          }),
-      ),
-    );
+    yield* input.fileSystem
+      .writeFileString(tempPath, `${encoded}\n`, { flag: "wx", mode: 0o600 })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new DesktopConnectionCatalogStoreWriteError({
+              operation: "write-temporary-file",
+              path: tempPath,
+              cause,
+            }),
+        ),
+      );
+    yield* input.fileSystem.chmod(tempPath, 0o600).pipe(Effect.ignore);
     yield* input.fileSystem.rename(tempPath, input.catalogPath).pipe(
       Effect.mapError(
         (cause) =>

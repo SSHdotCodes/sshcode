@@ -41,7 +41,7 @@ vi.mock("react-native", () => ({
 }));
 
 import { useCoarseNow } from "../../lib/useCoarseNow";
-import { useVisibleSecondClock } from "./use-visible-second-clock";
+import { useVisibleSecondClock, useWorkingRowClock } from "./use-visible-second-clock";
 
 const START_MS = Date.UTC(2026, 9, 3, 12, 0, 0);
 let root: Root | null = null;
@@ -88,6 +88,34 @@ afterEach(() => {
 });
 
 describe("useVisibleSecondClock", () => {
+  it("commits once a minute for an hours-old working row and changes clocks exactly at Quiet", () => {
+    const start = START_MS - 38 * 3_600_000 - 18_000;
+    const activity = START_MS - 14 * 60_000;
+    function Timer() {
+      const shown = useWorkingRowClock(
+        true,
+        new Date(start).toISOString(),
+        new Date(activity).toISOString(),
+      );
+      useEffect(() => {
+        renders.push(shown);
+      });
+      return null;
+    }
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    root = createRoot(document.createElement("div"));
+    act(() => root!.render(<Timer />));
+    const before = renders.length;
+    advance(41_000);
+    expect(renders.length).toBe(before);
+    advance(1_000);
+    expect(latest()).toBe(START_MS + 42_000);
+    advance(18_000);
+    expect(latest()).toBe(START_MS + 60_000);
+    advance(60_000);
+    expect(renders.length - before).toBe(3);
+    expect(latest()).toBe(START_MS + 120_000);
+  });
   it("ticks once a second while enabled, focused and active", () => {
     mount(true);
     const before = renders.length;

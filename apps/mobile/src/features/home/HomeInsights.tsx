@@ -7,7 +7,7 @@
  */
 import { useWithoutBotThreads } from "../bots/state";
 import { useAtomValue } from "@effect/atom-react";
-import { useNavigation } from "@react-navigation/native";
+import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { PROVIDER_DISPLAY_NAMES, type UsageProviderKind } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -78,7 +78,7 @@ import { PROVIDER_LABEL } from "../usage/usageProviders";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { mosaicGap, snapToDots } from "./dither";
 import { DitherHeatmap, DitherLayers, DitherPaceChart, useReveal } from "./ditherViews";
-import { useArrived } from "./insightsViewport";
+import { useArrived, useNearInsightsViewport } from "./insightsViewport";
 import { skyLayers, type SkyTone } from "./skyField";
 import {
   HEATMAP_WEEKS,
@@ -1008,6 +1008,27 @@ function topModels(
     .slice(0, 3);
 }
 
+// Work is the last card. Opening Chats or the top of Insights should not
+// start a transcript scan on each connected computer.
+const WorkCardSlot = memo(function WorkCardSlot(props: { onOpen: () => void; today: number }) {
+  const ref = useRef<ViewInstance>(null);
+  const near = useNearInsightsViewport(ref, useIsFocused());
+  const [height, setHeight] = useState(260);
+  return (
+    <View
+      ref={ref}
+      testID="work-card-slot"
+      collapsable={false}
+      onLayout={(event) => {
+        if (near && event.nativeEvent.layout.height > 0) setHeight(event.nativeEvent.layout.height);
+      }}
+      style={near ? undefined : { height }}
+    >
+      {near ? <WorkCard {...props} /> : null}
+    </View>
+  );
+});
+
 const WorkCard = memo(function WorkCard({
   onOpen,
   today,
@@ -1020,8 +1041,6 @@ const WorkCard = memo(function WorkCard({
   const theme = useUniwindTheme();
   const quiet = String(theme["--color-foreground-tertiary"]);
   // The Usage page's own 30-day window, so the two share one answer from the server.
-  // Fetch when Insights reveals rather than on viewport arrival so data is ready on arrival
-  // and the card never swaps a placeholder height under the user's scroll.
   const window = useMemo(() => makeWindow(30), [today]);
   const { merged, isPending } = useUsage(window);
   const height = 78;
@@ -1138,6 +1157,7 @@ const WorkCard = memo(function WorkCard({
             <Stagger key={`${model.provider}:${model.model}`} index={index + 2} arrived={arrived}>
               <View style={styles.legendRow}>
                 <ProviderIcon
+                  model={model.model}
                   provider={model.provider === "claude" ? "claudeAgent" : model.provider}
                   size={14}
                 />
@@ -1292,7 +1312,7 @@ const HomeInsightsBody = memo(function HomeInsightsBody() {
           <HoursCard insights={insights} tint={tint} />
         </View>
         <LimitsCard onOpen={openLimits} />
-        <WorkCard onOpen={openUsage} today={today} />
+        <WorkCardSlot onOpen={openUsage} today={today} />
         <Text
           className="text-foreground-tertiary"
           style={[styles.small, { textAlign: "center", marginTop: 6 }]}

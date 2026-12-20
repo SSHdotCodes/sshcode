@@ -1,37 +1,92 @@
 import {
   ApiKeyError,
   ApiKeyMetadata,
+  assignedProjectKey,
+  MODAL_ID,
   ApiKeyName,
+  requestedKeyProvider,
   type ApiKeyManageInput,
+  type ApiKeyConnection,
+  type ApiKeyPublicOptions,
   type ApiKeyScope,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  active,
+  metadata,
+  revised,
+  sameConnectionSlot,
+  StoredKey,
+  VALID_KEY_ID,
+  validateConnection,
+  type Peer,
+  type Writer,
+} from "./ApiKeyLedger.ts";
+import { allowsKeyOrigin } from "./ApiKeyProvider.ts";
+import { editModal } from "./ModalKeys.ts";
+import { assignProjectKey, projectChoice, projectTarget, modalPartner } from "./ProjectKeys.ts";
+import { makeProjectCommands, type ProjectCommands } from "./ProjectCommands.ts";
+import { makeToolGate, type ToolGate } from "./ToolGate.ts";
+import { pinConnection } from "./ToolDestination.ts";
+import { makeMirror, type Mirror } from "./ApiKeyMirror.ts";
+import { replica } from "./ApiKeyReplica.ts";
 import * as Clock from "effect/Clock";
+import * as Equal from "effect/Equal";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ApiKeyVault from "./ApiKeyVault.ts";
+import { BrowserPeer, MacBrowserImports, browserPeerAccount } from "@t3tools/shared/browserPeer";
+import { onChatPrivacyChange, privateToolChat } from "../bots/botsRuntime.ts";
 
+import { makeProjectKeyUsage, type ProjectIdentity } from "./ProjectKeyUsage.ts";
 export class ApiKeyStore extends Context.Service<
   ApiKeyStore,
   {
+    /** Private replication interface. Never registered as an RPC. */
+    readonly peer?: Peer;
+    readonly mirror?: Mirror;
+    readonly browserPeer?: BrowserPeer;
+    readonly browserImports?: MacBrowserImports;
+    readonly gate?: ToolGate | undefined;
+    readonly projectCommands?: ProjectCommands | undefined;
+    readonly resolveTool?: (
+      name: string,
+      binding: ApiKeyConnection,
+    ) => Effect.Effect<Redacted.Redacted<string> | undefined, ApiKeyError>;
+    readonly propose?: (
+      id: string,
+      connection: Omit<ApiKeyConnection, "argsDigest" | "optionsDigest">,
+      args: readonly string[],
+      publicOptions?: ApiKeyPublicOptions,
+    ) => Effect.Effect<ApiKeyConnection, ApiKeyError>;
     readonly manage: (
       input: ApiKeyManageInput,
     ) => Effect.Effect<ReadonlyArray<ApiKeyMetadata>, ApiKeyError>;
     readonly save: (input: {
       readonly name: string;
+      /** The provider shown on the owner's request card. */
+      readonly provider?: string | undefined;
       readonly label: string;
       readonly scope: ApiKeyScope;
-      readonly threadId: ThreadId;
+      readonly threadId: ThreadId | null;
+      readonly expectedId?: string | null;
+      readonly assignment?: Pick<
+        Extract<ApiKeyManageInput, { action: "add-project" }>,
+        "projectKey" | "replaceId"
+      >;
       readonly expiresAt: number | null;
       readonly value: Redacted.Redacted<string>;
       /** A request-bound save keeps previous credentials until finalize. */
@@ -42,6 +97,12 @@ export class ApiKeyStore extends Context.Service<
       threadId?: ThreadId,
       options?: { readonly includeShared?: boolean },
     ) => Effect.Effect<ReadonlyArray<ApiKeyMetadata>, ApiKeyError>;
+    /** Verify the alias, current scope, vault entry and expiry without issuing a ticket. */
+    readonly canUseProjectKey?: (
+      name: string,
+      id: string,
+      threadId: ThreadId,
+    ) => Effect.Effect<boolean, ApiKeyError>;
     readonly updateExpiry: (input: {
       readonly id: string;
       readonly expiresAt: number | null;
@@ -51,7 +112,11 @@ export class ApiKeyStore extends Context.Service<
     readonly prepare: (
       name: string,
       threadId: ThreadId,
-      options?: { readonly includeShared?: boolean },
+      options?: {
+        readonly includeShared?: boolean;
+        readonly project?: ProjectIdentity | undefined;
+        readonly expectedId?: string | undefined;
+      },
     ) => Effect.Effect<string, ApiKeyError>;
     /**
      * A key saved for all sessions, for the server's own features. Never return
@@ -59,14 +124,32 @@ export class ApiKeyStore extends Context.Service<
      */
     readonly shared: (
       name: string,
+      options?: { readonly forProvider: boolean },
     ) => Effect.Effect<Redacted.Redacted<string> | undefined, ApiKeyError>;
-    /** `sshcode secret run` as an agent's shell can invoke it, even without `sshcode` on PATH. */
+    /** `t3 secret run` as an agent's shell can invoke it, even without `t3` on PATH. */
     readonly secretRunCommand: Effect.Effect<string>;
-    /** Only the local CLI transport redeems a ticket. Never expose this as an MCP or client RPC. */
-    readonly redeem: (
+    /** The CLI receives a one-request, provider-bound loopback handle. */
+    readonly exchange: (
       ticket: string,
     ) => Effect.Effect<
-      { readonly name: string; readonly value: Redacted.Redacted<string> },
+      { readonly name: string; readonly base: string; readonly token: string },
+      ApiKeyError
+    >;
+    /** Internal validation only. Never serialize its result. */
+    readonly redeem: (
+      ticket: string,
+      allowed?: (threadId: ThreadId) => boolean,
+    ) => Effect.Effect<
+      {
+        readonly name: string;
+        readonly value: Redacted.Redacted<string>;
+        readonly item: ApiKeyMetadata;
+        readonly threadId: ThreadId;
+        readonly until: number;
+        readonly partnerId?: string | undefined;
+        readonly includeShared: boolean;
+        readonly project?: ProjectIdentity | undefined;
+      },
       ApiKeyError
     >;
   }
@@ -74,225 +157,943 @@ export class ApiKeyStore extends Context.Service<
 
 const isApiKeyName = Schema.is(ApiKeyName);
 
-const make = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const config = yield* ServerConfig.ServerConfig;
-  const crypto = yield* Crypto.Crypto;
-  const vault = yield* ApiKeyVault.ApiKeyVault;
-  const lock = yield* Semaphore.make(1);
-  const metadataPath = path.join(config.stateDir, "sshcode-api-keys.json");
-  const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(ApiKeyMetadata)));
-  const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(ApiKeyMetadata)));
-  const storageError = () => new ApiKeyError({ reason: "storage" });
-  const load = fs.readFileString(metadataPath).pipe(
-    Effect.catch((error) =>
-      error.reason._tag === "NotFound" ? Effect.succeed("[]") : Effect.fail(storageError()),
-    ),
-    Effect.flatMap(decode),
-    Effect.mapError(storageError),
-  );
-  const persist = (items: ReadonlyArray<ApiKeyMetadata>) =>
-    Effect.gen(function* () {
-      const text = yield* encode(items).pipe(Effect.mapError(storageError));
-      const temporaryPath = `${metadataPath}.tmp`;
-      yield* fs
-        .writeFileString(temporaryPath, text, { mode: 0o600 })
-        .pipe(Effect.mapError(storageError));
-      yield* fs.chmod(temporaryPath, 0o600).pipe(Effect.mapError(storageError));
-      yield* fs.rename(temporaryPath, metadataPath).pipe(Effect.mapError(storageError));
-    });
-  const expired = (item: ApiKeyMetadata, now: number) =>
-    item.expiresAt !== null && item.expiresAt <= now;
-  const validateExpiry = (expiresAt: number | null) =>
-    Clock.currentTimeMillis.pipe(
-      Effect.flatMap((now) =>
-        expiresAt === null || (Number.isFinite(expiresAt) && expiresAt > now)
-          ? Effect.void
-          : Effect.fail(new ApiKeyError({ reason: "invalid_expiry" })),
-      ),
-    );
-  const sweepUnlocked = Effect.gen(function* () {
-    const items = yield* load;
-    const now = yield* Clock.currentTimeMillis;
-    const live: ApiKeyMetadata[] = [];
-    for (const item of items) {
-      if (expired(item, now)) yield* vault.remove(item.id);
-      else live.push(item);
-    }
-    if (live.length !== items.length) yield* persist(live);
-    return live;
-  });
-  const removeUnlocked = (id: string) =>
-    Effect.gen(function* () {
-      const items = yield* load;
-      if (!items.some((item) => item.id === id)) return;
-      // Delete the credential first. If metadata persistence fails, reads fail closed.
-      yield* vault.remove(id);
-      yield* persist(items.filter((item) => item.id !== id));
-    });
-  const finalizeUnlocked = (id: string) =>
-    Effect.gen(function* () {
-      const items = yield* load;
-      const item = items.find((candidate) => candidate.id === id);
-      if (item === undefined || (yield* vault.get(id)) === undefined)
-        return yield* new ApiKeyError({ reason: "unavailable" });
-      for (const previous of items) {
-        if (
-          previous.id !== id &&
-          previous.name === item.name &&
-          previous.scope === item.scope &&
-          previous.threadId === item.threadId
-        )
-          yield* removeUnlocked(previous.id);
-      }
-    });
-  const visible = (item: ApiKeyMetadata, threadId: ThreadId, includeShared = true) =>
-    item.scope === "all" ? includeShared : item.threadId === threadId;
-  const find = (name: string, threadId: ThreadId, includeShared = true) =>
-    Effect.gen(function* () {
-      const items = (yield* sweepUnlocked).filter(
-        (item) => item.name === name && visible(item, threadId, includeShared),
-      );
-      const item = items.find((item) => item.scope === "chat") ?? items[0];
-      if (item === undefined) return yield* new ApiKeyError({ reason: "unavailable" });
-      const value = yield* vault.get(item.id);
-      if (value === undefined) return yield* new ApiKeyError({ reason: "unavailable" });
-      // Unlocking the credential vault may have taken past the deadline.
-      if (expired(item, yield* Clock.currentTimeMillis)) {
-        yield* removeUnlocked(item.id);
-        return yield* new ApiKeyError({ reason: "unavailable" });
-      }
-      return { item, value };
-    });
-  // Tickets are deliberately memory-only, bound to a key id and the authenticated MCP thread.
-  const spent = new Map<string, number>();
-  const SPENT_KEEP_MS = 10 * 60_000;
-  const tickets = new Map<
-    string,
-    { id: string; name: string; threadId: ThreadId; includeShared: boolean; expiresAt: number }
-  >();
-  const sweep = sweepUnlocked.pipe(Effect.asVoid, lock.withPermits(1));
-  const store: ApiKeyStore["Service"] = ApiKeyStore.of({
-    manage: (input) =>
-      Effect.gen(function* () {
-        if (input.action === "update") yield* store.updateExpiry(input);
-        if (input.action === "delete") yield* store.remove(input.id);
-        return yield* store.list();
-      }),
-    save: (input) =>
-      Effect.gen(function* () {
-        yield* validateExpiry(input.expiresAt);
-        const raw = Redacted.value(input.value);
-        if (!isApiKeyName(input.name) || !raw.trim() || raw.includes("\0") || raw.length > 16_384) {
-          return yield* new ApiKeyError({ reason: "invalid_key" });
-        }
-        const items = yield* sweepUnlocked;
-        const id =
-          input.requestId ?? (yield* crypto.randomUUIDv4().pipe(Effect.mapError(storageError)));
-        const existing = items.find((item) => item.id === id);
-        if (existing !== undefined) {
-          // A retry must finish the same save, never replace its value.
-          if ((yield* vault.get(id)) === undefined) yield* vault.set(id, input.value);
-          return existing;
-        }
-        const item: ApiKeyMetadata = {
-          id,
-          name: input.name,
-          label: input.label,
-          scope: input.scope,
-          threadId: input.scope === "chat" ? input.threadId : null,
-          createdAt: yield* Clock.currentTimeMillis,
-          expiresAt: input.expiresAt,
-        };
-        // Metadata first means a crash can never leave an untracked credential behind.
-        yield* persist([...items, item]);
-        yield* vault
-          .set(item.id, input.value)
-          .pipe(Effect.tapError(() => persist(items).pipe(Effect.ignore)));
-        if (input.requestId === undefined) yield* finalizeUnlocked(item.id);
-        return item;
-      }).pipe(lock.withPermits(1)),
-    finalize: (id) => finalizeUnlocked(id).pipe(lock.withPermits(1)),
-    list: (threadId, options) =>
-      sweepUnlocked.pipe(
-        Effect.map((items) =>
-          threadId === undefined
-            ? items
-            : items.filter((item) => visible(item, threadId, options?.includeShared)),
-        ),
-        lock.withPermits(1),
-      ),
-    updateExpiry: (input) =>
-      Effect.gen(function* () {
-        yield* validateExpiry(input.expiresAt);
-        const items = yield* sweepUnlocked;
-        if (!items.some((item) => item.id === input.id))
-          return yield* new ApiKeyError({ reason: "unavailable" });
-        yield* persist(
-          items.map((item) =>
-            item.id === input.id ? { ...item, expiresAt: input.expiresAt } : item,
-          ),
-        );
-      }).pipe(lock.withPermits(1)),
-    remove: (id) => removeUnlocked(id).pipe(lock.withPermits(1)),
-    sweep,
-    secretRunCommand: resolveHostCliCommand("secret run", true).pipe(
-      Effect.map(({ command }) => command),
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-    ),
-    shared: (name) =>
-      Effect.gen(function* () {
-        const item = (yield* sweepUnlocked).find(
-          (candidate) => candidate.name === name && candidate.scope === "all",
-        );
-        return item === undefined ? undefined : yield* vault.get(item.id);
-      }).pipe(lock.withPermits(1)),
-    prepare: (name, threadId, options) =>
-      Effect.gen(function* () {
-        const includeShared = options?.includeShared ?? true;
-        const { item } = yield* find(name, threadId, includeShared);
-        const now = yield* Clock.currentTimeMillis;
-        for (const [token, record] of tickets) if (record.expiresAt <= now) tickets.delete(token);
-        // The letter keeps a ticket from starting with "-", which the CLI reads as a flag.
-        const token = `t${Buffer.from(
-          yield* crypto.randomBytes(32).pipe(Effect.mapError(storageError)),
-        ).toString("base64url")}`;
-        tickets.set(token, { id: item.id, name, threadId, includeShared, expiresAt: now + 60_000 });
-        return token;
-      }).pipe(lock.withPermits(1)),
-    redeem: (token) =>
-      Effect.gen(function* () {
-        const ticket = tickets.get(token);
-        tickets.delete(token);
-        const at = yield* Clock.currentTimeMillis;
-        for (const [used, until] of spent) if (until <= at) spent.delete(used);
-        if (ticket === undefined && spent.has(token))
-          return yield* new ApiKeyError({ reason: "invalid_ticket", used: true });
-        if (ticket === undefined || ticket.expiresAt <= at)
-          return yield* new ApiKeyError({ reason: "invalid_ticket" });
-        if (spent.size >= 256) spent.delete(spent.keys().next().value!);
-        spent.set(token, at + SPENT_KEEP_MS);
-        const { item, value } = yield* find(ticket.name, ticket.threadId, ticket.includeShared);
-        // A vault unlock can outlast the ticket, even when the key itself never expires.
-        if (ticket.expiresAt <= (yield* Clock.currentTimeMillis))
-          return yield* new ApiKeyError({ reason: "invalid_ticket" });
-        if (item.id !== ticket.id) return yield* new ApiKeyError({ reason: "unavailable" });
-        return { name: item.name, value };
-      }).pipe(lock.withPermits(1)),
-  });
-  const sweepSafely = sweep.pipe(
-    Effect.catch(() => Effect.logWarning("Could not sweep expired API keys")),
-  );
-  yield* sweepSafely;
-  yield* Effect.sleep("1 minute").pipe(
-    Effect.andThen(sweepSafely),
-    Effect.forever,
-    Effect.forkScoped({ startImmediately: true }),
-  );
-  return store;
-});
+/**
+ * Pre-upgrade metadata consumed only during a rolling upgrade. The remote host removes
+ * these files when it has committed the authenticated handoff.
+ */
+export const COPIED_API_KEYS_SECRET = "mac-api-keys";
+/**
+ * Secret-store name of a copied key's value; the Mac sends it with the value. The expiry is part
+ * of it, so the sweep of an expired copy never deletes the value a newer copy wrote for the same
+ * key with a later expiry.
+ */
+export const copiedApiKeySecretName = (item: Pick<ApiKeyMetadata, "id" | "expiresAt">) =>
+  `mac-api-key-${Buffer.from(item.id, "utf8").toString("base64url")}-${item.expiresAt === null ? "never" : String(item.expiresAt)}`;
+/** A value is at most 16,384 characters (`save`), each up to 4 bytes of UTF-8. */
+const COPIED_VALUE_MAX_BYTES = 4 * 16_384;
+/** Far above 1,000 keys' metadata. */
+const COPIED_LIST_MAX_BYTES = 1024 * 1024;
 
-export const layer = Layer.effect(ApiKeyStore, make);
+const make = (machine?: Writer) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = yield* ServerConfig.ServerConfig;
+    const crypto = yield* Crypto.Crypto;
+    const vault = yield* ApiKeyVault.ApiKeyVault;
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    const lock = yield* Semaphore.make(1);
+    const gate = makeToolGate();
+    const metadataPath = path.join(config.stateDir, "sshcode-api-keys.json");
+    const usage = makeProjectKeyUsage(
+      path.join(config.stateDir, "project-key-usage.json"),
+      machine,
+    );
+    const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(ApiKeyMetadata)));
+    const stored = Schema.fromJsonString(Schema.Array(StoredKey));
+    const decodeStored = Schema.decodeUnknownEffect(stored);
+    const encode = Schema.encodeEffect(stored);
+    const storageError = () => new ApiKeyError({ reason: "storage" });
+    const load = fs.readFileString(metadataPath).pipe(
+      Effect.catch((error) =>
+        error.reason._tag === "NotFound" ? Effect.succeed("[]") : Effect.fail(storageError()),
+      ),
+      Effect.flatMap(decodeStored),
+      Effect.mapError(storageError),
+    );
+    const persist = (items: ReadonlyArray<StoredKey>) =>
+      Effect.gen(function* () {
+        const text = yield* encode(items).pipe(Effect.mapError(storageError));
+        const random = yield* crypto.randomUUIDv4().pipe(Effect.mapError(storageError));
+        const temporaryPath = `${metadataPath}.${random}.tmp`;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const file = yield* fs.open(temporaryPath, { flag: "wx", mode: 0o600 });
+            yield* file.writeAll(new TextEncoder().encode(text));
+            yield* file.sync;
+          }),
+        ).pipe(
+          Effect.andThen(fs.rename(temporaryPath, metadataPath)),
+          Effect.tap(() => Effect.sync(() => gate.changed(items.filter(active)))),
+          Effect.onError(() => fs.remove(temporaryPath).pipe(Effect.ignore)),
+          Effect.mapError(storageError),
+        );
+      });
+    const expired = (item: ApiKeyMetadata, now: number) =>
+      item.expiresAt !== null && item.expiresAt <= now;
+    const textDecoder = new TextDecoder("utf-8", { fatal: true });
+    /**
+     * Keys copied from the Mac: read on each use, so a new copy reaches agents at once. The Mac
+     * owns them (its Settings change them), so they are never written here. Read like a value
+     * (an owner-only regular file, size-capped). A missing or unreadable list counts as none and
+     * never hides this server's own keys.
+     */
+    const loadCopied: Effect.Effect<ReadonlyArray<ApiKeyMetadata>> =
+      machine === "Mac"
+        ? Effect.succeed([])
+        : secrets.get(COPIED_API_KEYS_SECRET, { privateMaxBytes: COPIED_LIST_MAX_BYTES }).pipe(
+            Effect.flatMap((bytes) =>
+              Option.isNone(bytes)
+                ? Effect.succeed([])
+                : Effect.try(() => textDecoder.decode(bytes.value)).pipe(Effect.flatMap(decode)),
+            ),
+            Effect.map((items) =>
+              items.flatMap((item): ApiKeyMetadata[] =>
+                item.scope === "all" && item.threadId === null && VALID_KEY_ID.test(item.id)
+                  ? [
+                      {
+                        id: item.id,
+                        name: item.name,
+                        label: item.label,
+                        scope: "all",
+                        threadId: null,
+                        createdAt: item.createdAt,
+                        expiresAt: item.expiresAt,
+                      },
+                    ]
+                  : [],
+              ),
+            ),
+            Effect.catch(() =>
+              Effect.logWarning("Could not read API keys copied from the Mac").pipe(Effect.as([])),
+            ),
+          );
+    const liveCopied = Effect.gen(function* () {
+      const legacy = yield* loadCopied;
+      if (!legacy.length) return [];
+      const now = yield* Clock.currentTimeMillis;
+      const owned = machine
+        ? new Set((yield* load).filter((x) => x.revision).map((x) => x.name))
+        : undefined;
+      return legacy.filter((item) => !expired(item, now) && !owned?.has(item.name));
+    });
+    /** A copied key's value, only from an owner-only file in the secret store. */
+    const copiedValue = (item: ApiKeyMetadata) =>
+      secrets.get(copiedApiKeySecretName(item), { privateMaxBytes: COPIED_VALUE_MAX_BYTES }).pipe(
+        Effect.mapError(storageError),
+        Effect.flatMap((bytes) => {
+          if (Option.isNone(bytes)) return Effect.succeed(undefined);
+          return Effect.try({
+            try: () => {
+              const raw = textDecoder.decode(bytes.value);
+              if (!raw.trim() || raw.includes("\0") || raw.length > 16_384) throw new Error();
+              return Redacted.make(raw);
+            },
+            catch: storageError,
+          });
+        }),
+      );
+    /** Values of copied keys past their expiry leave the disk even while the Mac is away. */
+    const sweepCopied = Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      for (const item of yield* loadCopied)
+        if (expired(item, now))
+          yield* secrets.remove(copiedApiKeySecretName(item)).pipe(Effect.mapError(storageError));
+    });
+    const validateExpiry = (expiresAt: number | null) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) =>
+          expiresAt === null || (Number.isFinite(expiresAt) && expiresAt > now)
+            ? Effect.void
+            : Effect.fail(new ApiKeyError({ reason: "invalid_expiry" })),
+        ),
+      );
+    const finish = (items: readonly StoredKey[]) =>
+      Effect.gen(function* () {
+        if (!items.some((item) => item.retired?.length)) return items;
+        const cleaned: StoredKey[] = [];
+        for (const item of items) {
+          for (const id of item.retired ?? []) {
+            if (!items.some((other) => other.id === id && active(other))) yield* vault.remove(id);
+          }
+          const { retired: _, ...rest } = item;
+          cleaned.push(rest);
+        }
+        yield* persist(cleaned);
+        return cleaned;
+      });
+    const discard = (item: StoredKey, now: number) =>
+      Effect.gen(function* () {
+        if (machine && item.revision) {
+          if (item.revision.deleted) return item;
+          if (machine === "Remote" && item.macManaged) {
+            yield* vault.remove(item.id);
+            return undefined;
+          }
+          return { ...revised(item, machine, now, true), retired: [item.id] };
+        }
+        yield* vault.remove(item.id);
+        return undefined;
+      });
+    const sweepUnlocked = Effect.gen(function* () {
+      const items = yield* load;
+      const now = yield* Clock.currentTimeMillis;
+      const live: StoredKey[] = [];
+      let dirty = false;
+      for (const item of items) {
+        if (expired(item, now) || (item.staged && now - item.createdAt >= 86400000)) {
+          const marker = yield* discard(item, now);
+          if (marker) live.push(marker);
+          dirty = true;
+        } else if (machine === "Mac" && item.scope === "all" && !item.revision && !item.staged) {
+          // Legacy copies remain managed on the Mac. The selected key
+          // joins two-way sync and retains its existing expiry.
+          live.push(
+            revised(
+              item.name === "GEMINI_API_KEY_ULTRA" ? item : { ...item, macManaged: true },
+              machine,
+              now,
+            ),
+          );
+          dirty = true;
+        } else live.push(item);
+      }
+      if (dirty) yield* persist(live);
+      return yield* finish(live);
+    });
+    // An agent may prefill a destination for the owner. That suggestion
+    // lives in memory on this machine and cannot change future launches.
+    type Suggestion = {
+      id: string;
+      connection: ApiKeyConnection;
+      args: readonly string[];
+      publicOptions: ApiKeyPublicOptions | undefined;
+      until: number;
+    };
+    const suggestions = new Map<string, Suggestion>();
+    const suggestionKey = (id: string, c: ApiKeyConnection) =>
+      [id, c.device, c.kind, c.tool, c.variable].join("\0");
+    const dropSuggestions = (id: string) => {
+      for (const [key, s] of suggestions) if (s.id === id) suggestions.delete(key);
+    };
+    const removeUnlocked = (id: string) =>
+      Effect.gen(function* () {
+        const items = yield* sweepUnlocked;
+        const item = items.find((row) => row.id === id);
+        if (machine === "Remote" && item?.macManaged)
+          return yield* new ApiKeyError({ reason: "owner_required" });
+        if (!item || item.revision?.deleted) return;
+        const marker = yield* discard(item, yield* Clock.currentTimeMillis);
+        const next = items.filter((row) => row !== item);
+        if (marker) next.push(marker);
+        yield* persist(next);
+        yield* finish(next);
+        dropSuggestions(item.id);
+      });
+    const finalizeUnlocked = (id: string) =>
+      Effect.gen(function* () {
+        const items = yield* finish(yield* load);
+        const item = items.find((candidate) => candidate.id === id);
+        if (item === undefined || item.revision?.deleted || (yield* vault.get(id)) === undefined)
+          return yield* new ApiKeyError({ reason: "unavailable" });
+        const previous = items.filter(
+          (old) =>
+            old.id !== id &&
+            old.name === item.name &&
+            old.scope === item.scope &&
+            old.threadId === item.threadId &&
+            !old.staged,
+        );
+        if (machine && item.scope === "all") {
+          if (item.revision) return;
+          if (machine === "Remote" && previous.some((row) => row.macManaged))
+            return yield* new ApiKeyError({ reason: "owner_required" });
+          const prior = previous[0];
+          // A replacement from Settings keeps the provider, as it keeps connections.
+          const provider = item.provider ?? (prior && active(prior) ? prior.provider : undefined);
+          const kept = provider === undefined ? {} : { provider };
+          // A previously local remote entry remains local when rotated.
+          const accepted =
+            machine === "Remote" && prior && !prior.revision
+              ? {
+                  ...metadata(item),
+                  ...kept,
+                  connections: prior.connections,
+                  projectKey: prior.projectKey,
+                }
+              : revised(
+                  {
+                    ...item,
+                    ...kept,
+                    revision: prior?.revision,
+                    connections: prior?.connections,
+                    projectKey: prior && active(prior) ? prior.projectKey : undefined,
+                    projectPermissions:
+                      prior && active(prior) && !prior.projectKey?.pairId
+                        ? prior.projectPermissions
+                        : undefined,
+                    ...(prior?.macManaged ? { macManaged: true as const } : {}),
+                  },
+                  machine,
+                  yield* Clock.currentTimeMillis,
+                );
+          const next = [
+            ...items.filter((row) => row !== item && !previous.includes(row)),
+            { ...accepted, retired: previous.filter(active).map((row) => row.id) },
+          ];
+          yield* persist(next);
+          yield* finish(next);
+          for (const old of previous) dropSuggestions(old.id);
+        } else for (const old of previous) yield* removeUnlocked(old.id);
+      });
+    const propose: NonNullable<ApiKeyStore["Service"]["propose"]> = (
+      id,
+      proposal,
+      args,
+      publicOptions,
+    ) =>
+      Effect.gen(function* () {
+        const row = (yield* sweepUnlocked).find(
+          (item) => active(item) && item.id === id && item.scope === "all",
+        );
+        // The server marks custom origins. An agent cannot activate or
+        // suppress this warning. The exact proposal is shown to the owner.
+        const { providerProxy: _, ...cleanProposal } = proposal;
+        const custom =
+          row &&
+          cleanProposal.target.startsWith("https:") &&
+          !allowsKeyOrigin(row, cleanProposal.target);
+        const connection = pinConnection(
+          custom ? { ...cleanProposal, providerProxy: true } : cleanProposal,
+          args,
+          publicOptions,
+        );
+        if (
+          !machine ||
+          !row ||
+          !connection ||
+          !validateConnection(connection, row) ||
+          (connection.kind === "harness" && !!assignedProjectKey(row)) ||
+          (connection.kind === "api" && !!row.projectKey?.pairId) ||
+          (!row.revision && connection.device !== machine) ||
+          (row.macManaged && machine === "Remote")
+        ) {
+          return yield* new ApiKeyError({ reason: "invalid_connection" });
+        }
+        const now = yield* Clock.currentTimeMillis;
+        for (const [key, s] of suggestions) if (s.until <= now) suggestions.delete(key);
+        const key = suggestionKey(id, connection);
+        if (!suggestions.has(key) && suggestions.size >= 64)
+          return yield* new ApiKeyError({ reason: "invalid_connection" });
+        suggestions.set(key, {
+          id,
+          connection,
+          args,
+          publicOptions,
+          until: now + 86_400_000,
+        });
+        return connection;
+      }).pipe(lock.withPermits(1));
+    const connect = (id: string, binding: ApiKeyConnection, add: boolean) =>
+      Effect.gen(function* () {
+        const items = yield* sweepUnlocked;
+        const item = items.find((row) => row.id === id && active(row));
+        if (!item) return yield* new ApiKeyError({ reason: "unavailable" });
+        if (
+          item.scope !== "all" ||
+          (item.macManaged && machine === "Remote") ||
+          (!item.revision && binding.device !== machine) ||
+          (add && binding.kind === "harness" && !!assignedProjectKey(item)) ||
+          (add && binding.kind === "api" && !!item.projectKey?.pairId) ||
+          !validateConnection(binding, item)
+        )
+          return yield* new ApiKeyError({ reason: "invalid_connection" });
+        const matches = (c: ApiKeyConnection) => sameConnectionSlot(c, binding);
+        if (
+          add &&
+          binding.kind !== "api" &&
+          items.some((row) => row !== item && active(row) && row.connections?.some(matches))
+        )
+          return yield* new ApiKeyError({ reason: "invalid_connection" });
+        const existing = item.connections ?? [];
+        const connections = existing.filter((c) => !matches(c));
+        if (!add && connections.length === existing.length) return;
+        if (add) connections.push(binding);
+        if (connections.length > 256)
+          return yield* new ApiKeyError({ reason: "invalid_connection" });
+        const updated = {
+          ...item,
+          connections,
+          // Choosing or removing an API proxy changes the approved recipient.
+          ...(binding.kind === "api" ? { projectPermissions: undefined } : {}),
+        };
+        const next =
+          item.revision && machine
+            ? revised(updated, machine, yield* Clock.currentTimeMillis)
+            : updated;
+        yield* persist(items.map((row) => (row === item ? next : row)));
+      }).pipe(lock.withPermits(1));
+    const visible = (item: ApiKeyMetadata, threadId: ThreadId, includeShared = true) =>
+      (includeShared && item.scope === "all") || item.threadId === threadId;
+    const find = (name: string, threadId: ThreadId, includeShared = true) =>
+      Effect.gen(function* () {
+        const own = (yield* sweepUnlocked).filter(
+          (item) => active(item) && visible(item, threadId, includeShared),
+        );
+        const copies = includeShared
+          ? (yield* liveCopied)
+              .filter((item) => item.name === name)
+              .map((row) => ({ ...row, originalMacCopy: true as const }))
+          : [];
+        const item = projectChoice([...own, ...copies], name);
+        if (item === undefined) return yield* new ApiKeyError({ reason: "unavailable" });
+        const copied = item.originalMacCopy === true;
+        const value = copied ? yield* copiedValue(item) : yield* vault.get(item.id);
+        if (value === undefined) return yield* new ApiKeyError({ reason: "unavailable" });
+        // Unlocking the credential vault may have taken past the deadline.
+        if (expired(item, yield* Clock.currentTimeMillis)) {
+          if (!copied) yield* removeUnlocked(item.id);
+          return yield* new ApiKeyError({ reason: "unavailable" });
+        }
+        const partner = item.projectKey?.pairId ? modalPartner(own, item) : undefined;
+        const second = partner ? yield* vault.get(partner.id) : undefined;
+        if (
+          item.projectKey?.pairId &&
+          (!partner ||
+            !second ||
+            expired(partner, yield* Clock.currentTimeMillis) ||
+            expired(item, yield* Clock.currentTimeMillis))
+        )
+          return yield* new ApiKeyError({ reason: "unavailable" });
+        return { item, value, second, partnerId: partner?.id };
+      });
+    // Tickets are deliberately memory-only, bound to a key id and the authenticated MCP thread.
+    const tickets = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        threadId: ThreadId;
+        includeShared: boolean;
+        expiresAt: number;
+        project: ProjectIdentity | undefined;
+        binding: ApiKeyMetadata["projectKey"];
+        partnerId: string | undefined;
+        target: string | undefined;
+      }
+    >();
+    // Tickets redeemed in the last few minutes, so a second use says so plainly.
+    const spent = new Map<string, number>();
+    const SPENT_KEEP_MS = 10 * 60_000;
+    const sweep = sweepUnlocked.pipe(
+      Effect.andThen(sweepCopied),
+      Effect.asVoid,
+      lock.withPermits(1),
+    );
+    const peer = machine
+      ? replica({ machine, lock, sweep: sweepUnlocked, vault, persist, finish })
+      : undefined;
+    // Retire the raw pre-upgrade files only after an authenticated packet
+    // has committed here. A locally owned name wins a collision. It cannot
+    // acknowledge a different id, but its hidden legacy file can still go.
+    const retirePrevious = (incoming: readonly import("./ApiKeyLedger.ts").Change[]) =>
+      Effect.gen(function* () {
+        const legacy = yield* loadCopied;
+        if (!legacy.length) return;
+        const committed = yield* sweepUnlocked;
+        const now = yield* Clock.currentTimeMillis;
+        const rowCovered = (row: ApiKeyMetadata) =>
+          expired(row, now) ||
+          (incoming.some(({ item }) => item.name === row.name) &&
+            (committed.some(
+              (local) =>
+                local.name === row.name &&
+                local.scope === "all" &&
+                !local.staged &&
+                (active(local) || local.revision?.deleted),
+            ) ||
+              incoming.some(({ item }) => item.name === row.name && expired(item, now))));
+        let allCovered = true;
+        for (const row of legacy) {
+          if (rowCovered(row))
+            yield* secrets.remove(copiedApiKeySecretName(row)).pipe(Effect.mapError(storageError));
+          else allCovered = false;
+        }
+        if (allCovered)
+          yield* secrets.remove(COPIED_API_KEYS_SECRET).pipe(Effect.mapError(storageError));
+      }).pipe(lock.withPermits(1));
+    const stopPrivacyWatch = onChatPrivacyChange(() => {
+      for (const [token, ticket] of tickets)
+        if (!privateToolChat(ticket.threadId)) tickets.delete(token);
+    });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        stopPrivacyWatch();
+        gate.close();
+      }),
+    );
+    const launch = Effect.runPromiseWith(yield* Effect.context<never>());
+    const loadBrowserKey = async () => {
+      const key = await launch(vault.get(browserPeerAccount));
+      return key ? Redacted.value(key) : undefined;
+    };
+    const projectCommands = machine
+      ? makeProjectCommands({
+          machine,
+          lock,
+          sweep: sweepUnlocked,
+          persist,
+          gate,
+          vault,
+          usage,
+          run: launch,
+        })
+      : undefined;
+    const store: ApiKeyStore["Service"] = ApiKeyStore.of({
+      ...(projectCommands ? { projectCommands } : {}),
+      ...(machine === "Remote"
+        ? { browserPeer: new BrowserPeer(config.stateDir, machine, loadBrowserKey) }
+        : machine === "Mac"
+          ? { browserImports: new MacBrowserImports(config.stateDir, loadBrowserKey) }
+          : {}),
+      ...(peer ? { peer, mirror: makeMirror(peer, vault, secrets, crypto, retirePrevious) } : {}),
+      gate,
+      resolveTool: (name, binding) =>
+        Effect.gen(function* () {
+          if (!machine || binding.device !== machine || !validateConnection(binding, name)) return;
+          const row = (yield* sweepUnlocked).find(
+            (item) =>
+              active(item) &&
+              item.scope === "all" &&
+              item.name === name &&
+              item.connections?.some(
+                (c) =>
+                  c.kind === binding.kind &&
+                  c.tool === binding.tool &&
+                  c.variable === binding.variable &&
+                  c.device === binding.device &&
+                  c.target === binding.target &&
+                  c.argsDigest === binding.argsDigest &&
+                  c.optionsDigest === binding.optionsDigest &&
+                  c.delivery === binding.delivery &&
+                  c.fileTemplate === binding.fileTemplate &&
+                  c.providerProxy === binding.providerProxy &&
+                  c.baseVariable === binding.baseVariable,
+              ),
+          );
+          if (!row) return;
+          const value = yield* vault.get(row.id);
+          if (expired(row, yield* Clock.currentTimeMillis)) {
+            yield* removeUnlocked(row.id);
+            return undefined;
+          }
+          return value;
+        }).pipe(lock.withPermits(1)),
+      propose,
+      manage: (input) =>
+        Effect.gen(function* () {
+          if (input.action === "revoke-project") {
+            if (!projectCommands) return yield* new ApiKeyError({ reason: "invalid_project" });
+            yield* projectCommands.revoke(input.approvalId);
+          }
+          if (input.action === "modal-default") {
+            yield* Effect.gen(function* () {
+              const rows = yield* sweepUnlocked;
+              yield* editModal(input, {
+                rows,
+                machine,
+                vault,
+                persist,
+                uuid: crypto.randomUUIDv4().pipe(Effect.mapError(storageError)),
+              });
+            }).pipe(lock.withPermits(1));
+          }
+          if (input.action === "assign")
+            yield* Effect.gen(function* () {
+              const rows = yield* sweepUnlocked;
+              if (input.expiry) yield* validateExpiry(input.expiry.expiresAt);
+              const next = assignProjectKey(rows, input, machine, yield* Clock.currentTimeMillis);
+              if (!next) return yield* new ApiKeyError({ reason: "invalid_project" });
+              yield* persist(next);
+              dropSuggestions(input.id);
+            }).pipe(lock.withPermits(1));
+          if (input.action === "save" || input.action === "add-project")
+            yield* store.save({
+              name: input.name,
+              label: input.name,
+              value: input.secret,
+              threadId: null,
+              scope: "all",
+              expiresAt: input.action === "add-project" ? input.expiresAt : null,
+              ...(input.action === "add-project"
+                ? {
+                    expectedId: null,
+                    assignment: { projectKey: input.projectKey, replaceId: input.replaceId },
+                  }
+                : { expectedId: input.replaceId }),
+            });
+          if (input.action === "connect" || input.action === "disconnect")
+            yield* connect(input.id, input.connection, input.action === "connect");
+          if (input.action === "dismiss" || input.action === "connect")
+            suggestions.delete(suggestionKey(input.id, input.connection));
+          if (input.action === "update") yield* store.updateExpiry(input);
+          if (input.action === "delete") yield* store.remove(input.id);
+          const listed = yield* store.list();
+          const own = yield* Effect.promise(() => usage.withUsage(listed));
+          if (!machine) return own;
+          const now = yield* Clock.currentTimeMillis;
+          const pending = (item: ApiKeyMetadata) => {
+            const proposals = [...suggestions.values()]
+              .filter((s) => s.id === item.id && s.until > now)
+              .map(({ connection, args, publicOptions }) => ({
+                connection,
+                args,
+                ...(publicOptions?.length ? { publicOptions } : {}),
+              }));
+            return proposals.length ? { proposals } : {};
+          };
+          const mirrored =
+            machine === "Remote"
+              ? (yield* liveCopied).filter(
+                  (item) => !own.some((local) => local.scope === "all" && local.name === item.name),
+                )
+              : [];
+          return [
+            ...own.map((item) => ({
+              ...item,
+              ...pending(item),
+              storedOn: machine,
+              ...(item.macManaged && machine === "Remote" ? { originalMacCopy: true as const } : {}),
+            })),
+            ...mirrored.map((item) => ({
+              ...item,
+              storedOn: machine,
+              originalMacCopy: true as const,
+            })),
+          ];
+        }),
+      save: (input) =>
+        Effect.gen(function* () {
+          yield* validateExpiry(input.expiresAt);
+          const raw = Redacted.value(input.value);
+          const trimmedLabel = input.label.trim();
+          if (
+            !isApiKeyName(input.name) ||
+            (input.provider !== undefined && !requestedKeyProvider(input.name, input.provider)) ||
+            (input.scope === "chat" && input.threadId === null) ||
+            (input.requestId !== undefined && !VALID_KEY_ID.test(input.requestId)) ||
+            !trimmedLabel ||
+            trimmedLabel.length > 512 ||
+            !raw.trim() ||
+            raw.includes("\0") ||
+            raw.length > 16_384
+          ) {
+            return yield* new ApiKeyError({ reason: "invalid_key" });
+          }
+          const items = yield* sweepUnlocked;
+          // Compare and replace under the store lock. The client cannot
+          // select a chat key, widen its scope, or reset an existing expiry.
+          const prior =
+            input.expectedId === undefined
+              ? undefined
+              : items.find((row) => row.scope === "all" && row.name === input.name && active(row));
+          if (
+            input.expectedId !== undefined &&
+            (input.scope !== "all" ||
+              input.requestId !== undefined ||
+              (prior?.id ?? null) !== input.expectedId ||
+              items.some((row) => row.scope === "all" && row.name === input.name && row.staged) ||
+              (!prior &&
+                machine === "Remote" &&
+                (yield* liveCopied).some((row) => row.name === input.name)))
+          )
+            return yield* new ApiKeyError({ reason: "unavailable" });
+          const id =
+            input.requestId ?? (yield* crypto.randomUUIDv4().pipe(Effect.mapError(storageError)));
+          if (
+            machine === "Remote" &&
+            input.scope === "all" &&
+            items.some((row) => row.macManaged && row.name === input.name)
+          )
+            return yield* new ApiKeyError({ reason: "owner_required" });
+          const expectedThreadId = input.scope === "chat" ? input.threadId : null;
+          const existing = items.find((item) => item.id === id);
+          if (existing !== undefined) {
+            if (
+              existing.revision?.deleted ||
+              existing.name !== input.name ||
+              existing.provider !== input.provider ||
+              existing.scope !== input.scope ||
+              existing.threadId !== expectedThreadId
+            )
+              return yield* new ApiKeyError({ reason: "unavailable" });
+            // A retry must finish the same save, never replace its value.
+            if ((yield* vault.get(id)) === undefined) yield* vault.set(id, input.value);
+            return metadata(existing);
+          }
+          const item: StoredKey = {
+            ...((machine || input.assignment) && input.scope === "all"
+              ? { staged: true as const }
+              : {}),
+            id,
+            name: input.name,
+            ...(input.provider !== undefined ? { provider: input.provider } : {}),
+            label: prior?.label ?? trimmedLabel,
+            scope: input.scope,
+            threadId: expectedThreadId,
+            createdAt: yield* Clock.currentTimeMillis,
+            expiresAt: prior ? prior.expiresAt : input.expiresAt,
+          };
+          let assigned: readonly StoredKey[] | undefined;
+          if (input.assignment) {
+            const { projectKey, replaceId } = input.assignment;
+            if (
+              input.expectedId !== null ||
+              input.scope !== "all" ||
+              input.requestId !== undefined ||
+              input.name === raw ||
+              projectKey.note?.includes(raw) ||
+              projectKey.custom?.origin.includes(raw) ||
+              projectKey.custom?.title.includes(raw) ||
+              projectKey.account?.includes(raw)
+            )
+              return yield* new ApiKeyError({ reason: "invalid_project" });
+            const tombstone = items.find(
+              (row) => row.name === item.name && row.scope === "all" && row.revision?.deleted,
+            );
+            const fresh = { ...metadata(item), projectKey: null, revision: tombstone?.revision };
+            const next = machine ? revised(fresh, machine, item.createdAt) : fresh;
+            assigned = assignProjectKey(
+              [...items.filter((row) => row !== tombstone), next],
+              { id, action: "assign", previous: null, projectKey, replaceId },
+              machine,
+              item.createdAt,
+            );
+            if (!assigned) return yield* new ApiKeyError({ reason: "invalid_project" });
+          }
+          // Metadata first means a crash can never leave an untracked credential behind.
+          yield* persist([...items, item]);
+          yield* vault
+            .set(item.id, input.value)
+            .pipe(Effect.tapError(() => persist(items).pipe(Effect.ignore)));
+          // Expose the entry and change the default in a single metadata commit.
+          if (assigned)
+            yield* persist(assigned).pipe(
+              Effect.tapError(() =>
+                vault.remove(item.id).pipe(Effect.andThen(persist(items)), Effect.ignore),
+              ),
+            );
+          else if (input.requestId === undefined) yield* finalizeUnlocked(item.id);
+          return metadata(item);
+        }).pipe(lock.withPermits(1)),
+      finalize: (id) => finalizeUnlocked(id).pipe(lock.withPermits(1)),
+      // Settings (no thread) manage this server's own keys; a chat also sees the Mac's copies,
+      // except one this server's own key of the same name hides (as `prepare` does).
+      list: (threadId, options) =>
+        Effect.gen(function* () {
+          const items = yield* sweepUnlocked;
+          if (threadId === undefined) return items.filter(active).map(metadata);
+          const includeShared = options?.includeShared ?? true;
+          const own = items
+            .filter((item) => active(item) && visible(item, threadId, includeShared))
+            .map(metadata);
+          if (!includeShared) return own;
+          const names = new Set(own.map((item) => item.name));
+          return [...own, ...(yield* liveCopied).filter((item) => !names.has(item.name))];
+        }).pipe(lock.withPermits(1)),
+      canUseProjectKey: (name, id, threadId) =>
+        find(name, threadId).pipe(
+          Effect.map(
+            ({ item }) =>
+              item.id === id && !!assignedProjectKey(item) && !!projectTarget(item, machine),
+          ),
+          Effect.catchIf(
+            (e) => e.reason === "unavailable",
+            () => Effect.succeed(false),
+          ),
+          lock.withPermits(1),
+        ),
+      updateExpiry: (input) =>
+        Effect.gen(function* () {
+          yield* validateExpiry(input.expiresAt);
+          const items = yield* sweepUnlocked;
+          if (machine === "Remote" && items.some((item) => item.id === input.id && item.macManaged))
+            return yield* new ApiKeyError({ reason: "owner_required" });
+          if (!items.some((item) => item.id === input.id && active(item)))
+            return yield* new ApiKeyError({ reason: "unavailable" });
+          const now = yield* Clock.currentTimeMillis;
+          yield* persist(
+            items.map((item) => {
+              if (item.id !== input.id || item.expiresAt === input.expiresAt) return item;
+              const next = { ...item, expiresAt: input.expiresAt };
+              return machine && item.revision ? revised(next, machine, now) : next;
+            }),
+          );
+        }).pipe(lock.withPermits(1)),
+      remove: (id) => removeUnlocked(id).pipe(lock.withPermits(1)),
+      sweep,
+      secretRunCommand: resolveHostCliCommand("secret run", true).pipe(
+        Effect.map(({ command }) => command),
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      ),
+      shared: (name, options) =>
+        Effect.gen(function* () {
+          const item = (yield* sweepUnlocked).find(
+            (candidate) =>
+              active(candidate) && candidate.name === name && candidate.scope === "all",
+          );
+          if (item !== undefined) {
+            if (options?.forProvider && item.projectKey !== undefined) return undefined;
+            const value = yield* vault.get(item.id);
+            if (value === undefined) return undefined;
+            if (expired(item, yield* Clock.currentTimeMillis)) {
+              yield* removeUnlocked(item.id);
+              return undefined;
+            }
+            return value;
+          }
+          const copied = (yield* liveCopied).find((candidate) => candidate.name === name);
+          if (copied === undefined) return undefined;
+          const value = yield* copiedValue(copied);
+          return value === undefined || expired(copied, yield* Clock.currentTimeMillis)
+            ? undefined
+            : value;
+        }).pipe(lock.withPermits(1)),
+      prepare: (name, threadId, options) =>
+        Effect.gen(function* () {
+          const includeShared = options?.includeShared ?? true;
+          const { item, partnerId } = yield* find(name, threadId, includeShared);
+          if (options?.expectedId !== undefined && item.id !== options.expectedId)
+            return yield* new ApiKeyError({ reason: "unavailable" });
+          const now = yield* Clock.currentTimeMillis;
+          for (const [token, record] of tickets) if (record.expiresAt <= now) tickets.delete(token);
+          if (tickets.size >= 256) tickets.delete(tickets.keys().next().value!);
+          // The letter keeps a ticket from starting with "-", which the CLI reads as a flag.
+          const token = `t${Buffer.from(
+            yield* crypto.randomBytes(32).pipe(Effect.mapError(storageError)),
+          ).toString("base64url")}`;
+          tickets.set(token, {
+            id: item.id,
+            name,
+            threadId,
+            includeShared,
+            expiresAt: now + 60_000,
+            project: options?.project,
+            binding: assignedProjectKey(item),
+            partnerId,
+            target: projectTarget(item, machine),
+          });
+          return token;
+        }).pipe(lock.withPermits(1)),
+      exchange: (token) =>
+        Effect.gen(function* () {
+          const { name, item, threadId, until, includeShared, project, partnerId } =
+            yield* store.redeem(token, privateToolChat);
+          const target = projectTarget(item, machine);
+          if (!target) return yield* new ApiKeyError({ reason: "invalid_connection" });
+          const ttl = Math.min(until, item.expiresAt ?? until) - (yield* Clock.currentTimeMillis);
+          const matches = (row: ApiKeyMetadata) =>
+            row.id === item.id &&
+            projectTarget(row, machine) === target &&
+            Equal.equals(assignedProjectKey(row), assignedProjectKey(item));
+          const grant = yield* Effect.tryPromise({
+            try: () =>
+              gate.oneRequest(
+                {
+                  thread: threadId,
+                  target,
+                  provider: assignedProjectKey(item)?.provider ?? item.provider,
+                  ...(project ? { project: usage.forRequest(item.id, project) } : {}),
+                  valid: (rows) => {
+                    const current = projectChoice(
+                      rows.filter((r) => visible(r, threadId, includeShared)),
+                      name,
+                    );
+                    return (
+                      current !== undefined &&
+                      matches(current) &&
+                      (!partnerId || modalPartner(rows, current)?.id === partnerId)
+                    );
+                  },
+                  // Recheck on actual use. A rotation, disconnection, expiry or
+                  // change to shared status while a CLI starts revokes the grant.
+                  use: async () => {
+                    const live = await launch(
+                      find(name, threadId, includeShared).pipe(lock.withPermits(1)),
+                    );
+                    if (
+                      live.partnerId !== partnerId ||
+                      !matches(live.item) ||
+                      !privateToolChat(threadId)
+                    )
+                      return;
+                    if (live.second) {
+                      const idFirst = live.item.projectKey?.provider === MODAL_ID;
+                      return {
+                        modalId: Redacted.value(idFirst ? live.value : live.second),
+                        modalSecret: Redacted.value(idFirst ? live.second : live.value),
+                      };
+                    }
+                    return Redacted.value(live.value);
+                  },
+                },
+                ttl,
+              ),
+            catch: () => new ApiKeyError({ reason: "invalid_ticket" }),
+          });
+          return { name, ...grant };
+        }),
+      redeem: (token, allowed) =>
+        Effect.gen(function* () {
+          const ticket = tickets.get(token);
+          tickets.delete(token);
+          const at = yield* Clock.currentTimeMillis;
+          for (const [used, until] of spent) if (until <= at) spent.delete(used);
+          if (ticket === undefined && spent.has(token))
+            return yield* new ApiKeyError({ reason: "invalid_ticket", used: true });
+          if (
+            ticket === undefined ||
+            ticket.expiresAt <= at ||
+            allowed?.(ticket.threadId) === false
+          )
+            return yield* new ApiKeyError({ reason: "invalid_ticket" });
+          if (spent.size >= 256) spent.delete(spent.keys().next().value!);
+          spent.set(token, at + SPENT_KEEP_MS);
+          const { item, value, partnerId } = yield* find(
+            ticket.name,
+            ticket.threadId,
+            ticket.includeShared,
+          );
+          // A vault unlock can outlast the ticket, even when the key itself never expires.
+          if (
+            ticket.expiresAt <= (yield* Clock.currentTimeMillis) ||
+            allowed?.(ticket.threadId) === false
+          )
+            return yield* new ApiKeyError({ reason: "invalid_ticket" });
+          if (
+            item.id !== ticket.id ||
+            partnerId !== ticket.partnerId ||
+            projectTarget(item, machine) !== ticket.target ||
+            !Equal.equals(assignedProjectKey(item), ticket.binding)
+          )
+            return yield* new ApiKeyError({ reason: "unavailable" });
+          return {
+            name: ticket.name,
+            ...(partnerId ? { partnerId } : {}),
+            value,
+            item,
+            threadId: ticket.threadId,
+            project: ticket.project,
+            until: ticket.expiresAt,
+            includeShared: ticket.includeShared,
+          };
+        }).pipe(lock.withPermits(1)),
+    });
+    const sweepSafely = sweep.pipe(
+      Effect.catch(() => Effect.logWarning("Could not sweep expired API keys")),
+    );
+    yield* sweepSafely;
+    yield* Effect.sleep("1 minute").pipe(
+      Effect.andThen(sweepSafely),
+      Effect.forever,
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    return store;
+  });
+
+export const layerForDevice = (machine?: Writer) =>
+  Layer.effect(ApiKeyStore, make(machine)).pipe(Layer.provide(ServerSecretStore.layer));
+export const layer = layerForDevice();
+
 export const layerLive = layer.pipe(Layer.provide(ApiKeyVault.layer));

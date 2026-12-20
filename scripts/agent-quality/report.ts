@@ -26,7 +26,6 @@ async function measure(directory: string) {
       "src/provider/AgentContextBudget.test.ts",
       "src/orchestration-v2/testkit/OrchestratorReplayFixtures.integration.test.ts",
       "src/mcp/OrchestratorMcpService.test.ts",
-      "--testNamePattern=^(?!.*grok_auto_blocked_command)",
       "--reporter=json",
       `--outputFile=${NodePath.join(directory, "tests.json")}`,
     ],
@@ -195,7 +194,7 @@ async function main() {
       generatedAt: new Date().toISOString(),
       methodology:
         "Actual adapter content at replay boundaries; UTF-8 bytes, estimated tokens = ceil(bytes/4). Tool discovery measured separately from live MCP registration. Provider-native tool results are separate from SSHCode sends. Repetition is a candidate, not proof of redundancy. No model quality score is inferred from byte savings.",
-      excluded: ["grok_auto_blocked_command (known hanging replay)"],
+      excluded: [],
       tests: {
         passed: testReport.numPassedTests,
         failed: testReport.numFailedTests,
@@ -279,7 +278,7 @@ async function main() {
       "",
       "## Gate",
       "",
-      `Threshold: 3% per byte/token metric; any increase in failures, calls, turns or repeat counts. Missing baseline coverage fails. Explicitly excluded: ${report.excluded.join(", ")}.`,
+      "Each byte and token metric can grow up to 3%. Missing scenario or baseline coverage and increases in failures, calls, turns or repeats fail the check. All registered replays are required.",
       "",
       ...(regressions.length
         ? regressions.map((change) => `- ${change.path}: ${change.before} -> ${change.after}`)

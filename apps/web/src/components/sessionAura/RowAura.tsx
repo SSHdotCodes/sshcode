@@ -57,6 +57,7 @@ export const RowAura = memo(function RowAura({
   base,
   seed,
   effectSetting,
+  tuning,
   color,
   picture,
   live = true,
@@ -66,6 +67,7 @@ export const RowAura = memo(function RowAura({
   readonly seed: string;
   /** The chat's stored background ("auto", "none" or an effect id); absent = auto. */
   readonly effectSetting?: string | null | undefined;
+  readonly tuning?: string | undefined;
   /** A picked or picture color; falls back to the box hue. */
   readonly color?: string | null | undefined;
   /** The chat's own picture (a found logo or an upload); falls back to its topic icon. */
@@ -79,6 +81,7 @@ export const RowAura = memo(function RowAura({
   return (
     <SessionAura
       effect={effect}
+      tuning={tuning}
       seed={seed}
       tone={base.tone}
       presence={live ? "live" : "rest"}
@@ -94,7 +97,9 @@ export const RowAura = memo(function RowAura({
  */
 export function auraLookProps(appearance: {
   readonly background: { readonly color: string };
+  readonly suggestedBackground?: { readonly color: string } | null;
   readonly rowAuraProps: {
+    readonly tuning?: string | undefined;
     readonly effectSetting: string;
     readonly color: string | null;
     readonly picture: string | null;
@@ -103,8 +108,12 @@ export function auraLookProps(appearance: {
   const { effectSetting, color, picture } = appearance.rowAuraProps;
   return {
     effectSetting,
+    ...(appearance.rowAuraProps.tuning ? { tuning: appearance.rowAuraProps.tuning } : {}),
     picture,
-    color: color && appearance.background.color === "auto" ? glowColor(color) : color,
+    color:
+      color && !appearance.suggestedBackground && appearance.background.color === "auto"
+        ? glowColor(color)
+        : color,
   };
 }
 

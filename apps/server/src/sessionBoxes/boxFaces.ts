@@ -6,6 +6,7 @@
  * box-faces.json in the state dir.
  */
 import type { ThreadTitlePictures } from "@t3tools/provider-core/server/textGeneration";
+import { titleLook } from "@t3tools/shared/titleLook";
 import {
   SESSION_BOX_FACE_COUNTS,
   SESSION_BOX_FACE_PICTURES,
@@ -47,6 +48,32 @@ export function faceFromPick(pick: string): SessionBoxIconId | null {
   const variant = match[2] === undefined ? 1 : Number(match[2]);
   if (variant < 1 || variant > SESSION_BOX_FACE_COUNTS[topic]) return null;
   return sessionBoxFace(topic, variant);
+}
+
+/** Older title models return just an id. Bad decoration must never cost the title or a retry. */
+export function titleAppearance(pick: string | undefined) {
+  const [id, suffix, extra] = (pick ?? "").trim().split("/", 3);
+  const face = faceFromPick(id ?? "");
+  const code = suffix?.trim().toUpperCase();
+  return { face, look: face && extra === undefined && titleLook(code) ? code : undefined };
+}
+
+/** An explicit color or effect (including None) is an owner decision.
+ * Keep the picture independent. A two-character suggestion is still eligible. */
+export function wantsDetailedLook(appearance?: {
+  titleLook?: string | undefined;
+  background?: { color: string; effect: string } | undefined;
+}) {
+  const manual = appearance?.background;
+  return (
+    (!manual || (manual.color === "auto" && manual.effect === "auto")) &&
+    !titleLook(appearance?.titleLook)?.detail
+  );
+}
+
+export function detailedPick(value: string | undefined) {
+  const code = value?.trim().toUpperCase();
+  return titleLook(code)?.detail ? code : undefined;
 }
 
 export class BoxFaces extends Context.Service<BoxFaces, ReturnType<typeof make>["store"]>()(

@@ -6,6 +6,11 @@ import {
   ProviderInstanceId,
   ThreadId,
   RunId,
+  type OrchestrationV2Command,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
   type ServerProvider,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -31,11 +36,26 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 import {
+  ANTIGRAVITY_MEDIA_LIMIT_CODE,
+  antigravityPromptStopFailure,
+} from "../provider/acp/AntigravityProtocol.ts";
+import { nextAutomaticProviderRetry } from "./ProviderRetry.ts";
+import {
   makeSweep,
   MEDIA_LIMIT_MESSAGE,
   compactionCommand,
+  failedOnMediaLimit,
+  freshSessionRecoveryCommand,
+  isExplicitUserRequest,
+  isMediaLimitReply,
+  mediaLimitedSessionCandidate,
+  mediaLimitPromptRecoveryIsSafe,
   mediaLimitRecoveryCommands,
+  strandedMediaLimitWorkCandidate,
 } from "./MediaLimitRecoveryWorker.ts";
+
+const AGY_WARNING =
+  "⚠ agent executor error: generating and executing: resolving message[205] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824";
 
 const provider = (names: ReadonlyArray<string>) =>
   ({ slashCommands: names.map((name) => ({ name })) }) as unknown as ServerProvider;
@@ -150,6 +170,38 @@ effectIt.effect(
     }).pipe(Effect.provide(layerOrchestrator)),
 );
 
+effectIt.effect("a repeated fresh-session continuation starts one run", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const threadId = ThreadId.make("thread:media-limit-fresh");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:media-limit-fresh"),
+      threadId,
+      projectId: ProjectId.make("project:media-limit-recovery"),
+      title: "media limit",
+      modelSelection: { instanceId, model: "gpt-5.1-codex" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const command = freshSessionRecoveryCommand({ threadId, runId: "run:failed:media" });
+    // A second sweep, or one after a restart, replays the same command id.
+    yield* threads.dispatch(command);
+    yield* Effect.result(threads.dispatch(command));
+    const projection = yield* orchestrator.getThreadProjection(threadId);
+    assert.lengthOf(projection.runs, 1);
+    assert.lengthOf(
+      projection.messages.filter((message) => message.id === command.messageId),
+      1,
+    );
+  }).pipe(Effect.provide(layerOrchestrator)),
+);
+
 effectIt.effect.each([
   "unchanged",
   "delegated task",
@@ -244,3 +296,338 @@ effectIt.effect.each([
     assert.lengthOf(dispatched, resumes ? 2 : 0);
   }),
 );
+
+describe("Antigravity media-limit recovery", () => {
+  const nativeId = "agy-session-1";
+  const runId = RunId.make("run:agy:2");
+  const message = (overrides: Record<string, unknown> = {}) =>
+    ({
+      id: "message:agy:2",
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: "Render the frames and compare them",
+      attachments: [],
+      ...overrides,
+    }) as unknown as OrchestrationV2ConversationMessage;
+  const providerThread = (overrides: Record<string, unknown> = {}) =>
+    ({
+      id: "provider-thread:agy",
+      driver: "antigravity",
+      nativeThreadRef: { driver: "antigravity", nativeId, strength: "strong" },
+      nativeMetadata: { invalidatedAcpSessionId: nativeId },
+      ...overrides,
+    }) as unknown as OrchestrationV2ProviderThread;
+  const run = (overrides: Record<string, unknown> = {}) =>
+    ({
+      id: runId,
+      ordinal: 2,
+      status: "failed",
+      userMessageId: "message:agy:2",
+      providerThreadId: "provider-thread:agy",
+      activeAttemptId: "attempt:agy:2",
+      startedAt: DateTime.makeUnsafe("2026-12-15T20:00:00Z"),
+      ...overrides,
+    }) as unknown as OrchestrationV2Run;
+  const attempt = (overrides: Record<string, unknown> = {}) =>
+    ({ id: "attempt:agy:2", runId, nativeThreadId: nativeId, ...overrides }) as never;
+  const item = (type: string, extra: Record<string, unknown> = {}) =>
+    ({ runId, type, ...extra }) as unknown as OrchestrationV2TurnItem;
+  const mediaError = item("error", {
+    failure: { class: "provider_error", code: ANTIGRAVITY_MEDIA_LIMIT_CODE, message: "x" },
+  });
+  const context = (overrides: Record<string, unknown> = {}) => ({
+    runs: [run()],
+    attempts: [attempt()],
+    messages: [message()],
+    providerThreads: [providerThread()],
+    turnItems: [item("user_message"), item("reasoning"), item("assistant_message"), mediaError],
+    ...overrides,
+  });
+
+  it("asks only for what the user typed", () => {
+    expect(isExplicitUserRequest(message())).toBe(true);
+    expect(isExplicitUserRequest(message({ creationSource: "mobile" }))).toBe(true);
+    for (const other of [
+      { createdBy: "agent", creationSource: "provider" },
+      { createdBy: "agent", creationSource: "server" },
+      { creationSource: "mcp" },
+      { scheduledTaskId: "task-1" },
+      { notification: { source: { kind: "background_task" } } },
+      { senderThreadId: "thread:lead" },
+      { text: "/compact" },
+    ]) {
+      expect(isExplicitUserRequest(message(other))).toBe(false);
+    }
+  });
+
+  it("matches only agy's whole warning as a reply", () => {
+    expect(isMediaLimitReply(`\n${AGY_WARNING}\n`)).toBe(true);
+    expect(isMediaLimitReply(`It said: ${AGY_WARNING}`)).toBe(false);
+    expect(isMediaLimitReply(null)).toBe(false);
+  });
+
+  it.each([
+    ["nothing ran before the failure", {}, true],
+    ["a command ran", { turnItems: [item("command_execution"), mediaError] }, false],
+    ["a file changed", { turnItems: [item("file_change"), mediaError] }, false],
+    ["a tool ran", { turnItems: [item("dynamic_tool"), mediaError] }, false],
+    ["a subagent started", { turnItems: [item("subagent"), mediaError] }, false],
+    ["a plan was updated", { turnItems: [item("todo_list"), mediaError] }, false],
+    [
+      "another failure",
+      { turnItems: [item("error", { failure: { code: "NOT_FOUND", message: "x" } })] },
+      false,
+    ],
+    ["a wake", { messages: [message({ createdBy: "agent", creationSource: "provider" })] }, false],
+    ["a scheduled task", { messages: [message({ scheduledTaskId: "task-1" })] }, false],
+    ["a slash command", { messages: [message({ text: "/compact" })] }, false],
+    ["a retry or restart", { attempts: [attempt(), attempt({ id: "attempt:agy:2b" })] }, false],
+    [
+      "a session the adapter did not retire",
+      { providerThreads: [providerThread({ nativeMetadata: undefined })] },
+      false,
+    ],
+    [
+      "a session replaced since",
+      {
+        providerThreads: [
+          providerThread({
+            nativeThreadRef: { driver: "antigravity", nativeId: "agy-session-2" },
+          }),
+        ],
+      },
+      false,
+    ],
+    ["another session's attempt", { attempts: [attempt({ nativeThreadId: "older" })] }, false],
+    ["a completed run", { runs: [run({ status: "completed" })] }, false],
+    ["another provider", { providerThreads: [providerThread({ driver: "codex" })] }, false],
+  ] as const)("recovers a failed prompt by itself only when %s", (_name, overrides, safe) => {
+    expect(mediaLimitPromptRecoveryIsSafe(context(overrides) as never, runId)).toBe(safe);
+  });
+
+  const nextTurn = run({ id: RunId.make("run:agy:3"), ordinal: 3, status: "starting" });
+  const legacy = (overrides: Record<string, unknown> = {}) => ({
+    run: nextTurn,
+    message: message(),
+    providerThread: providerThread({ nativeMetadata: undefined }),
+    runs: [run({ status: "completed" }), nextTurn],
+    attempts: [attempt()],
+    ...overrides,
+  });
+
+  it.each([
+    ["the user's next message", {}, true],
+    ["a failed stop the adapter did not retire", { runs: [run(), nextTurn] }, true],
+    ["a stop the user interrupted", { runs: [run({ status: "interrupted" }), nextTurn] }, false],
+    ["another agent's message", { message: message({ creationSource: "mcp" }) }, false],
+    ["a wake", { message: message({ createdBy: "agent", creationSource: "provider" }) }, false],
+    [
+      "an automatic retry",
+      { run: run({ ...nextTurn, providerRetryContinuationOfRunId: runId }) },
+      false,
+    ],
+    ["a restart", { run: run({ ...nextTurn, restartContinuationOfRunId: runId }) }, false],
+    ["a session already retired", { providerThread: providerThread() }, false],
+    ["a session replaced since", { attempts: [attempt({ nativeThreadId: "older" })] }, false],
+    [
+      "another provider",
+      { providerThread: providerThread({ driver: "codex", nativeMetadata: undefined }) },
+      false,
+    ],
+  ] as const)("reads an old session's last reply for %s", (_name, overrides, candidate) => {
+    expect(mediaLimitedSessionCandidate(legacy(overrides) as never)?.id).toBe(
+      candidate ? runId : undefined,
+    );
+  });
+
+  it.each([
+    ["a wake", { createdBy: "agent", creationSource: "provider" }, true],
+    [
+      "a background update",
+      {
+        createdBy: "agent",
+        creationSource: "server",
+        notification: { source: { kind: "background_task" } },
+      },
+      true,
+    ],
+    ["the user's message", {}, false],
+    [
+      "the guarded recovery",
+      {
+        createdBy: "agent",
+        creationSource: "server",
+        notification: { source: { kind: "system" } },
+      },
+      false,
+    ],
+    [
+      "a delegated task's result",
+      {
+        createdBy: "agent",
+        creationSource: "server",
+        notification: { source: { kind: "delegated_task" } },
+      },
+      false,
+    ],
+  ] as const)("holds back %s from a retired session", (_name, overrides, stranded) => {
+    const input = { ...legacy(), providerThread: providerThread(), runs: [run(), nextTurn] };
+    expect(
+      strandedMediaLimitWorkCandidate({ ...input, message: message(overrides) } as never)?.id,
+    ).toBe(stranded ? runId : undefined);
+    // A thinking-signature retirement is not this failure; the run's errors decide.
+    expect(failedOnMediaLimit([mediaError])).toBe(true);
+    expect(
+      failedOnMediaLimit([item("error", { failure: { code: "INVALID_THINKING_SIGNATURE" } })]),
+    ).toBe(false);
+  });
+
+  it("is never retried automatically on the same session", () => {
+    const failure = antigravityPromptStopFailure({
+      stopReason: "end_turn",
+      replyText: AGY_WARNING,
+      now: DateTime.makeUnsafe("2026-12-15T20:00:00Z"),
+    });
+    expect(failure?.message).toContain(MEDIA_LIMIT_MESSAGE);
+    expect(
+      nextAutomaticProviderRetry(failure!, undefined, DateTime.makeUnsafe("2026-12-15T20:00:00Z")),
+    ).toBeUndefined();
+  });
+
+  it("sends one fresh-session continuation per failed run, never a compaction", () => {
+    const command = freshSessionRecoveryCommand({ threadId: ThreadId.make("t"), runId });
+    expect(command).toMatchObject({
+      type: "message.dispatch",
+      commandId: `media-limit-fresh-session:${runId}`,
+      messageId: `media-limit-fresh-session:${runId}`,
+      createdBy: "agent",
+      creationSource: "server",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+    });
+    expect(command.type === "message.dispatch" && command.text).not.toMatch(/^\//);
+    // The recovery's own failure is never recovered again: it is not the user's request.
+    if (command.type === "message.dispatch")
+      expect(
+        isExplicitUserRequest(message({ createdBy: command.createdBy, creationSource: "server" })),
+      ).toBe(false);
+  });
+
+  const agyInstance = ProviderInstanceId.make("antigravity");
+  const sweepWith = (options: {
+    readonly context: ReturnType<typeof context>;
+    readonly change?: (thread: Record<string, unknown>) => void;
+  }) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const stop = {
+        threadId: ThreadId.make("agy-media"),
+        runId,
+        providerInstanceId: agyInstance,
+        modelSelection: { instanceId: agyInstance, model: "gemini-test" },
+        completedAt: now,
+      };
+      const thread = {
+        id: stop.threadId,
+        lineage: { relationshipToParent: null },
+        creationSource: "web",
+        providerInstanceId: agyInstance,
+        modelSelection: stop.modelSelection,
+        latestRunId: runId,
+        status: "failed",
+        pendingRuntimeRequest: null,
+        settledOverride: null,
+        snoozedUntil: null,
+        archivedAt: null,
+        deletedAt: null,
+      } as Record<string, unknown>;
+      const dispatched: Array<OrchestrationV2Command> = [];
+      const sweep = yield* makeSweep.pipe(
+        Effect.provideService(ProjectionStore.ProjectionStoreV2, {
+          getSignedOutStops: () => Effect.succeed([stop]),
+          getTurnStartContext: () =>
+            Effect.sync(() => {
+              // The chat moves on while the sweep reads it.
+              options.change?.(thread);
+              return options.context;
+            }),
+          getThreadShell: () => Effect.succeed(thread),
+        } as never),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, {
+          dispatch: (command: OrchestrationV2Command) =>
+            Effect.sync(() => void dispatched.push(command)),
+        } as never),
+        Effect.provideService(ProviderRegistry.ProviderRegistry, {
+          getProviders: Effect.succeed([
+            {
+              ...provider(["compact"]),
+              instanceId: agyInstance,
+              driver: ProviderDriverKind.make("antigravity"),
+            },
+          ]),
+        } as never),
+      );
+      yield* sweep();
+      return dispatched;
+    });
+
+  effectIt.effect("continues a safe failure once in a fresh session, without /compact", () =>
+    Effect.gen(function* () {
+      const dispatched = yield* sweepWith({ context: context() });
+      assert.deepEqual(
+        dispatched.map((command) => command.commandId),
+        [`media-limit-fresh-session:${runId}`],
+      );
+    }),
+  );
+
+  effectIt.effect.each([
+    [
+      "work ran before the failure",
+      { context: context({ turnItems: [item("command_execution"), mediaError] }) },
+    ],
+    [
+      "the user sent a message meanwhile",
+      {
+        context: context(),
+        change: (thread: Record<string, unknown>): void => void (thread.latestRunId = "run:agy:3"),
+      },
+    ],
+    [
+      "the user stopped the chat",
+      {
+        context: context(),
+        change: (thread: Record<string, unknown>): void => void (thread.status = "interrupted"),
+      },
+    ],
+    [
+      "the chat was archived",
+      {
+        context: context(),
+        change: (thread: Record<string, unknown>): void => void (thread.archivedAt = "now"),
+      },
+    ],
+    [
+      "the chat was settled",
+      {
+        context: context(),
+        change: (thread: Record<string, unknown>): void =>
+          void (thread.settledOverride = "settled"),
+      },
+    ],
+    [
+      "a lead manages the task",
+      {
+        context: context(),
+        change: (thread: Record<string, unknown>): void =>
+          void ((thread.lineage = { relationshipToParent: "subagent" }),
+          (thread.creationSource = "mcp")),
+      },
+    ],
+  ] as const)("leaves the failure for the user when %s", ([, options]) =>
+    Effect.gen(function* () {
+      assert.lengthOf(yield* sweepWith(options), 0);
+    }),
+  );
+});

@@ -1,6 +1,9 @@
 import type { Notification, NotificationBehavior } from "expo-notifications";
 
-import { extractAgentNotificationDeepLink } from "./notificationPayload";
+import {
+  extractAgentNotificationDeepLink,
+  matchesNotificationAccount,
+} from "./notificationPayload";
 
 const SHOW: NotificationBehavior = {
   shouldShowBanner: true,
@@ -18,14 +21,21 @@ const SUPPRESS: NotificationBehavior = {
 
 /**
  * Decides how a notification that arrives while the app is open is presented.
- * A notification for the thread on screen stays silent once its feed is live.
+ * A notification for another cloud account or for the live thread on screen stays silent.
  * A cached or synchronizing thread may still be missing the event in the alert.
  */
 export function foregroundNotificationBehavior(
   notification: Notification,
   deepLinkOnScreen: string | null,
   hasLiveFeed: (deepLink: string) => boolean,
+  activeAccountId?: string | null,
 ): NotificationBehavior {
+  if (
+    activeAccountId !== undefined &&
+    !matchesNotificationAccount({ notification }, activeAccountId)
+  ) {
+    return SUPPRESS;
+  }
   const target = extractAgentNotificationDeepLink({ notification });
   if (target !== null && target === deepLinkOnScreen && hasLiveFeed(target)) {
     return SUPPRESS;

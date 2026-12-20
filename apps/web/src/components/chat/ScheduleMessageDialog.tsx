@@ -97,9 +97,15 @@ export function ScheduleMessageDialog(props: {
                 delivery waits until it returns. You can close the app.
               </p>
             </div>
-            <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/30 p-3 text-sm">
-              {props.prompt || "Write a message in the composer first."}
-            </div>
+            {props.prompt.trim() ? (
+              <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/30 p-3 text-sm">
+                {props.prompt}
+              </div>
+            ) : !props.disabledReason ? (
+              <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
+                Write a message in the composer first.
+              </div>
+            ) : null}
             {props.disabledReason || error ? (
               <p role="alert" className="text-sm text-destructive">
                 {props.disabledReason ?? error}

@@ -91,6 +91,18 @@ describe("canCloseWizard", () => {
 });
 
 describe("outcomeToStep", () => {
+  it("keeps the Google sign-in hint even when all the imported records were skipped", () => {
+    expect(
+      outcomeToStep({
+        kind: "imported",
+        imported: 0,
+        skipped: 4,
+        skippedDomains: [],
+        googleSignInSkipped: true,
+        targetName: "Work",
+      }),
+    ).toMatchObject({ step: "done", googleSignInSkipped: true });
+  });
   it("lands on done after a successful import", () => {
     expect(
       outcomeToStep({

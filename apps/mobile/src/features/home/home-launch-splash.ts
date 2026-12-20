@@ -139,52 +139,49 @@ export function useLaunchSplashHomeRowsPending(): boolean {
   return useSyncExternalStore(homeRows.subscribe, homeRows.pending);
 }
 
-let nonHomeRoutePainted = false;
-const nonHomeRouteListeners = new Set<() => void>();
+/** A one-way launch fact the splash coordinator subscribes to. */
+function createLaunchFlag() {
+  let set = false;
+  const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+  return {
+    mark: () => {
+      if (set) return;
+      set = true;
+      for (const listener of listeners) listener();
+    },
+    use: () => useSyncExternalStore(subscribe, () => set),
+  };
+}
+
+const nonHomeRoutePainted = createLaunchFlag();
 
 /** Marks that launch navigated directly to a non-Home route. */
-export function markLaunchNonHomeRoutePainted(): void {
-  if (nonHomeRoutePainted) return;
-  nonHomeRoutePainted = true;
-  for (const listener of nonHomeRouteListeners) listener();
-}
+export const markLaunchNonHomeRoutePainted = nonHomeRoutePainted.mark;
+export const useLaunchNonHomeRoutePainted = nonHomeRoutePainted.use;
 
-export function useLaunchNonHomeRoutePainted(): boolean {
-  return useSyncExternalStore(
-    (listener) => {
-      nonHomeRouteListeners.add(listener);
-      return () => {
-        nonHomeRouteListeners.delete(listener);
-      };
-    },
-    () => nonHomeRoutePainted,
-  );
-}
+const homeRoutePainted = createLaunchFlag();
 
-let homeBootSnapshotRowsRendered = false;
-const homeBootSnapshotRowsListeners = new Set<() => void>();
+/**
+ * Marks that the Home route committed its first frame. Navigation reports ready before the
+ * route's screen renders, so until then Home has not had a chance to hold the splash for rows.
+ */
+export const markLaunchHomeRoutePainted = homeRoutePainted.mark;
+export const useLaunchHomeRoutePainted = homeRoutePainted.use;
+
+const homeBootSnapshotRowsRendered = createLaunchFlag();
 
 /**
  * Marks that HomeScreen actually committed rows hydrated from `bootSnapshot.homeFirstScreen`,
  * so the splash coordinator knows Frame-1 Home rows exist (not merely an unread snapshot).
  */
-export function markLaunchSplashHomeBootSnapshotRowsRendered(): void {
-  if (homeBootSnapshotRowsRendered) return;
-  homeBootSnapshotRowsRendered = true;
-  for (const listener of homeBootSnapshotRowsListeners) listener();
-}
-
-export function useLaunchSplashHomeBootSnapshotRowsRendered(): boolean {
-  return useSyncExternalStore(
-    (listener) => {
-      homeBootSnapshotRowsListeners.add(listener);
-      return () => {
-        homeBootSnapshotRowsListeners.delete(listener);
-      };
-    },
-    () => homeBootSnapshotRowsRendered,
-  );
-}
+export const markLaunchSplashHomeBootSnapshotRowsRendered = homeBootSnapshotRowsRendered.mark;
+export const useLaunchSplashHomeBootSnapshotRowsRendered = homeBootSnapshotRowsRendered.use;
 
 /** Flips true once the native launch splash has hidden (or after the short safety fallback). */
 export const postSplashReadyAtom = Atom.make(false).pipe(
@@ -227,13 +224,14 @@ export function usePostLaunchIdleReady(): boolean {
 }
 
 /**
- * Whether the native splash can hide: after preferences settle, and either rendered
- * boot-snapshot rows / a landed non-Home route or cached shells are ready with no Home
- * rows still awaiting layout.
+ * Whether the native splash can hide: after preferences settle and the landed route has
+ * committed, and either rendered boot-snapshot rows / a landed non-Home route or cached
+ * shells are ready with no Home rows still awaiting layout.
  */
 export function splashCanHide(input: {
   readonly preferencesReady: boolean;
   readonly navigationReady?: boolean;
+  readonly routePainted?: boolean;
   readonly shellCachesRead: boolean;
   readonly homeRowsPending: boolean;
   readonly waitEnded: boolean;
@@ -241,6 +239,6 @@ export function splashCanHide(input: {
 }): boolean {
   if (!input.preferencesReady) return false;
   if (input.waitEnded) return true;
-  if (input.navigationReady === false) return false;
+  if (input.navigationReady === false || input.routePainted === false) return false;
   return (input.shellCachesRead || input.bootSnapshotReady === true) && !input.homeRowsPending;
 }

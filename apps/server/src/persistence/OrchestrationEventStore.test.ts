@@ -211,6 +211,7 @@ layer("OrchestrationEventStore", (it) => {
         throughSequence: yield* store.latestApplicationSequence,
         maxEvents: events.length,
       });
+      assert.isNotNull(stats.rawPayloadBytes);
       assert.isAbove(stats.rawPayloadBytes, prompt.length * 6);
       const applicationStats = yield* store.getReplayStats({
         afterSequence,
@@ -567,10 +568,15 @@ layer("OrchestrationEventStore", (it) => {
         rawPayloadBytes: Buffer.byteLength(oversizedPayload),
         hasCreateEvent: false,
       });
-      assert.equal(
-        (yield* store.getAgentReplayStats({ ...range, throughSequence: later, maxEvents: 1 }))
-          .eventCount,
-        2,
+      // A global gap including other threads and V1 events still fits exactly.
+      assert.deepEqual(yield* store.getAgentReplayStats({ ...range, maxEvents: 2 }), {
+        eventCount: 2,
+        rawPayloadBytes: Buffer.byteLength(unicodePayload) + Buffer.byteLength(oversizedPayload),
+        hasCreateEvent: true,
+      });
+      assert.deepEqual(
+        yield* store.getAgentReplayStats({ ...range, throughSequence: later, maxEvents: 1 }),
+        { eventCount: 2, rawPayloadBytes: null, hasCreateEvent: null },
       );
       assert.deepEqual(yield* store.getAgentReplayStats({ ...range, afterSequence: later }), {
         eventCount: 0,

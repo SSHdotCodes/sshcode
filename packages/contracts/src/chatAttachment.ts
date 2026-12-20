@@ -182,6 +182,24 @@ export const ChatImageAttachment = Schema.Struct({
 });
 export type ChatImageAttachment = typeof ChatImageAttachment.Type;
 
+/** At most this many pictures on one ask_user card, counting question and option images. */
+export const USER_INPUT_MAX_IMAGES = 8;
+export const USER_INPUT_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * A picture an agent put on a question or one of its options. The server copied it into the
+ * chat's attachment store when the card was asked, so clients load it like a chat image.
+ */
+export const UserInputImage = Schema.Struct({
+  attachmentId: ChatAttachmentId,
+  /** The source file's name, which agents reading the card see. */
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
+  mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100), Schema.isPattern(/^image\//i)),
+  width: Schema.optional(PositiveInt),
+  height: Schema.optional(PositiveInt),
+});
+export type UserInputImage = typeof UserInputImage.Type;
+
 export const PastedTextAttachmentSource = Schema.TaggedStruct("pasted-text", {});
 export type PastedTextAttachmentSource = typeof PastedTextAttachmentSource.Type;
 

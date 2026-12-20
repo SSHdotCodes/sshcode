@@ -1,11 +1,19 @@
-import { SideStripBackground } from "../../components/SideStripBackground";
 import { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import { useModelMentionCatalog } from "./use-model-mention-catalog";
-import { resolveNewChatLayout, scratchHeroTextHeight } from "./new-chat-layout";
+import { composerDockFill, resolveNewChatLayout, scratchHeroTextHeight } from "./new-chat-layout";
+import {
+  estimatedComposerCardHeight,
+  EXPANDED_COMPOSER_EDITOR_STYLE,
+} from "../../native/composerEditorLayout";
 import { useChatBackdropEnabled, useNewChatDashboardEnabled } from "./useNewChatDashboard";
 import { markCloudSettle } from "./NewChatBackdrop";
 import { NewChatBackdrop, NewChatDashboard } from "./NewChatDashboard";
-import { buildModelOptions, resolveProvidersEnabledForProject } from "../../lib/modelOptions";
+import {
+  buildModelOptions,
+  modelOptionIconSource,
+  resolveProvidersEnabledForProject,
+} from "../../lib/modelOptions";
+import { cn } from "../../lib/cn";
 import {
   flushComposerEditorInput,
   persistScheduledComposerMessage,
@@ -88,7 +96,10 @@ import {
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
 import { MaterialScreenContent } from "../../components/MaterialScreenContent";
 import { ComposerAttachmentButton } from "../../components/ComposerAttachmentButton";
-import { ComposerAttachmentStrip } from "../../components/ComposerAttachmentStrip";
+import {
+  ComposerAttachmentStrip,
+  ComposerAudioInput,
+} from "../../components/ComposerAttachmentStrip";
 import { composerStripAttachments } from "../../lib/composerImages";
 import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSymbol";
 import {
@@ -173,6 +184,7 @@ import {
 import { useNewTaskFlow } from "./new-task-flow-provider";
 import { PlanTip } from "./PlanTip";
 import { autoModelOutcome } from "../autoModel/autoModel.logic";
+import { autoTaskKind } from "@t3tools/shared/autoModel/taskKind";
 import { AutoModelSuggestion } from "../autoModel/AutoModelSuggestion";
 import { useAutoModelEnabled } from "../autoModel/AutoModelToggle";
 import { clearAutoModelDraft, readAutoModelDraft } from "../autoModel/autoModelDraftState";
@@ -269,12 +281,6 @@ type NewTaskDraftScreenProps = {
   readonly incomingShareId?: string;
 };
 
-/**
- * The sheet header's band, where UIKit blurs what lies under it (measured on the folded
- * iPhone Duo, iOS 27). The smoke in a side strip blurs this far down to match.
- */
-const SHEET_HEADER_BAND = 74;
-
 /** The draft's harness look: Claude Code on a model that isn't Claude keeps the user's theme. */
 function draftHarnessDriver(
   flow: ReturnType<typeof useNewTaskFlow>,
@@ -329,7 +335,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   const dashboardRoom = Math.min(440, Math.max(200, windowHeight * 0.46));
   const [dashboardShownHeight, setDashboardShownHeight] = useState<number | null>(null);
   const [composerDockHeight, setComposerDockHeight] = useState<number | null>(null);
-  /** The resting composer's top in this screen, so the horizon's crown sits on it. */
+  /** The resting composer's top in this screen, so the hero fits above it. */
   const [composerTop, setComposerTop] = useState<number | null>(null);
   /** The scratch hero without its mascot, so the mascot can give way when the composer grows. */
   const [heroTextHeight, setHeroTextHeight] = useState<number | null>(null);
@@ -370,7 +376,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   const dashboardHeroClearance =
     dashboardHeight +
     (Platform.OS === "ios"
-      ? (composerDockHeight ?? (layout.compactNewChatLayout ? 110 : 150)) + 12
+      ? (composerDockHeight ?? estimatedComposerCardHeight(layout.composerPaddingTop) + 10) + 12
       : 236);
   const keyboardOpenedOffset = Math.max(0, controlsBottomPadding - 8);
   const { projectScopes, selectedProject, selectedProjectKey, setProject } = flow;
@@ -1586,13 +1592,19 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
       setScheduleOpen(true);
     });
   }, []);
+  const draftModelId = flow.selectedModel?.model;
   const draftModelIconUrl = flow.selectedModelOption?.providerIconUrl;
   const draftModelDriver = flow.selectedModelOption?.providerDriver;
   const renderDraftModelIcon = useCallback(
     (size: number) => (
-      <ProviderIcon iconUrl={draftModelIconUrl} provider={draftModelDriver} size={size} />
+      <ProviderIcon
+        model={modelOptionIconSource(flow.selectedModelOption, draftModelId)}
+        iconUrl={draftModelIconUrl}
+        provider={draftModelDriver}
+        size={size}
+      />
     ),
-    [draftModelDriver, draftModelIconUrl],
+    [draftModelDriver, draftModelIconUrl, draftModelId, flow.selectedModelOption],
   );
   const handlePickDashboardAccount = useCallback(
     (instanceId: string) => {
@@ -1609,10 +1621,9 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
     [flowModelOptions, flowSelectedModel, setSelectedModelKey],
   );
   const draftPromptHint = isClaudeUltrathinkPrompt(flow.prompt) ? "ultrathink" : undefined;
-  const backdropBleed = useMemo(
-    () => ({ left: insets.left, right: insets.right }),
-    [insets.left, insets.right],
-  );
+  // The draft spans the sheet (see its route options) and pads its own content, so the
+  // smoke and UIKit's header blur run under a side strip such as the folded iPhone Duo's.
+  const sideInset = Platform.OS === "ios" ? { left: insets.left, right: insets.right } : null;
 
   const handleNativePasteImages = useCallback(
     async (uris: ReadonlyArray<string>) => {
@@ -2004,6 +2015,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
           input: {
             threadId: ThreadId.make(message.threadId),
             at: message.createdAt,
+            task: autoTaskKind(initialMessageText),
             ...autoModelOutcome(autoModel),
             chosenModel: message.modelSelection,
           },
@@ -2052,7 +2064,6 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   if (!selectedProject || scratchFallback !== null) {
     return (
       <View className="flex-1 bg-sheet" collapsable={false}>
-        <SideStripBackground className="bg-sheet" />
         {Platform.OS === "android" ? (
           <>
             <NativeStackScreenOptions options={{ headerShown: false }} />
@@ -2147,11 +2158,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
         placeholder="Ask anything…"
         singleLineCentered={false}
         contentInsetVertical={0}
-        style={{
-          minHeight: layout.editorMinHeight,
-          maxHeight: 160,
-          paddingVertical: 4,
-        }}
+        style={EXPANDED_COMPOSER_EDITOR_STYLE}
         textStyle={{ ...bodyText, color: foregroundColor, fontFamily: regularFontFamily }}
       />
     </>
@@ -2344,11 +2351,14 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         style={{ flex: 1 }}
-        contentContainerStyle={
-          showsDashboard && layout.heroViewportHeight === null
-            ? { paddingBottom: dashboardHeroClearance }
-            : undefined
-        }
+        contentContainerStyle={{
+          paddingLeft: sideInset?.left,
+          paddingRight: sideInset?.right,
+          paddingBottom:
+            showsDashboard && layout.heroViewportHeight === null
+              ? dashboardHeroClearance
+              : undefined,
+        }}
         testID="new-task-hero-scroll"
         scrollEventThrottle={100}
         onScroll={measureHeroVisibility}
@@ -2402,13 +2412,10 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
           ? ({ nativeEvent }) => setComposerDockHeight(Math.ceil(nativeEvent.layout.height))
           : undefined
       }
-      className={
-        isKeyboardVisible || !showsDashboard
-          ? Platform.OS === "android"
-            ? "bg-sheet-solid px-[12px] pt-1"
-            : "bg-sheet px-[12px] pt-1"
-          : "px-[12px] pt-1"
-      }
+      className={cn(
+        "px-[12px] pt-1",
+        composerDockFill({ platform: Platform.OS, showsBackdrop, showsDashboard }),
+      )}
       style={{ paddingBottom: showsDashboard ? 6 : controlsBottomPadding }}
     >
       {!voiceInput.isBusy && composerMenu.trigger ? (
@@ -2489,6 +2496,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
                   ? (flow.selectedModel.options ?? [])
                   : undefined,
                 true,
+                { model, modelPickedAt: Date.now() },
               );
             }
           }}
@@ -2503,12 +2511,15 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
         opaque={showsBackdrop}
         style={{
           borderRadius: 26,
-          minHeight: layout.composerMinHeight,
           overflow: "hidden",
           paddingBottom: 6,
           paddingTop: layout.composerPaddingTop,
         }}
       >
+        <ComposerAudioInput
+          attachments={flow.attachments}
+          listens={flow.selectedModelOption?.capabilities?.audioInput}
+        />
         {stripAttachments.length > 0 || compressingVideo ? (
           <View className="px-[14px] pb-2.5">
             <ComposerAttachmentStrip
@@ -2765,15 +2776,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
 
   return (
     <View ref={screenRef} className="flex-1 bg-sheet" collapsable={false}>
-      <SideStripBackground className="bg-sheet" />
-      {showsBackdrop ? (
-        <NewChatBackdrop
-          {...heroIdentity}
-          bleed={backdropBleed}
-          stripHeaderBlur={SHEET_HEADER_BAND}
-          {...(composerTop === null ? {} : { crownY: composerTop - 24 })}
-        />
-      ) : null}
+      {showsBackdrop ? <NewChatBackdrop {...heroIdentity} /> : null}
       <NativeStackScreenOptions
         options={{
           headerBackVisible: false,
@@ -2803,7 +2806,12 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
         <Animated.View
           layout={COMPOSER_LAYOUT_TRANSITION}
           pointerEvents="box-none"
-          style={{ position: "absolute", bottom: 0, left: 0, right: 0 }}
+          style={{
+            position: "absolute",
+            bottom: 0,
+            left: sideInset?.left ?? 0,
+            right: sideInset?.right ?? 0,
+          }}
           // The composer dock leads this column, so its top is the composer's top.
           onLayout={(event) => {
             if (isKeyboardVisible) return;

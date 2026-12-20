@@ -471,10 +471,13 @@ export interface AcpAdapterV2Flavor {
     agent: EffectAcpSchema.InitializeResponse,
     model: string,
   ) => boolean;
+  /** Limit on encoded image and audio bytes across all prompts in a native session. */
+  readonly inlineMediaBudgetBytes?: number;
   readonly buildPrompt?: (input: {
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
     readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
+    readonly remainingInlineMediaBytes?: number | undefined;
   }) => Effect.Effect<
     ReadonlyArray<EffectAcpSchema.ContentBlock>,
     EffectAcpErrors.AcpError,
@@ -513,6 +516,11 @@ export interface AcpAdapterV2Flavor {
   readonly normalizeSessionUpdate?: (
     notification: EffectAcpSchema.SessionNotification,
   ) => EffectAcpSchema.SessionNotification;
+  /**
+   * The notice for agent text the harness wrote itself, such as an MCP server
+   * that failed to load. That text is never part of the reply.
+   */
+  readonly harnessNotice?: (text: string) => string | undefined;
   /** Grok attaches its native context occupancy to ordinary notifications. */
   readonly extractContextUsage?: (
     source: Pick<EffectAcpSchema.SessionNotification, "_meta">,
@@ -577,6 +585,8 @@ export interface AcpAdapterV2Flavor {
   readonly resolveModelId?: (selection: ModelSelection) => string | undefined;
   /** Model option ids applied by the flavor rather than generic session configuration. */
   readonly ownedModelOptionIds?: ReadonlyArray<string>;
+  /** An explicit Vibe selection must still be advertised and active before the prompt. */
+  readonly requireAdvertisedModel?: boolean;
   /**
    * Replaces the default model application on session setup. Returns the model
    * the session now runs on. Antigravity resolves its provider-default alias
@@ -1217,7 +1227,9 @@ const BRIDGE_CREDENTIAL_STRIP_ENV: NodeJS.ProcessEnv = {
 /**
  * The user's MCP servers as ACP entries. ACP wants an absolute command, so a bare name
  * like `npx` is looked up on the agent's PATH (sent as typed if not found). Http entries
- * are dropped later for agents that don't advertise http.
+ * are dropped later for agents that don't advertise http. With `httpBridge`, each http
+ * server becomes a stdio `acp-mcp-bridge` process instead, for an agent process that may
+ * not open outside connections itself.
  */
 function acpUserMcpServers(
   servers: ReadonlyArray<ResolvedMcpServer>,
@@ -1225,26 +1237,43 @@ function acpUserMcpServers(
     command: string,
     env: Extract<ResolvedMcpServer["transport"], { type: "stdio" }>["env"],
   ) => string,
+  httpBridge: SelfInvocation | undefined,
 ): ReadonlyArray<EffectAcpSchema.McpServer> {
   return servers.map((server) =>
-    server.transport.type === "stdio"
+    server.transport.type === "http" && httpBridge !== undefined
       ? {
-          // Untyped like T3's own entry: the shape every ACP version accepts.
           name: server.name,
-          command: resolveCommand(server.transport.command, server.transport.env),
-          args: [...server.transport.args],
-          env: Object.entries(mcpServerVariableRecord(server.transport.env)).map(
-            ([name, value]) => ({ name, value }),
-          ),
+          command: httpBridge.command,
+          args: [...selfInvocationArgs(httpBridge, ["acp-mcp-bridge"])],
+          env: [
+            { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+            { name: "T3_ACP_MCP_ENDPOINT", value: server.transport.url },
+            // The user's server gets its own headers, never T3's credential.
+            { name: "T3_ACP_MCP_AUTHORIZATION", value: "" },
+            {
+              name: "T3_ACP_MCP_HEADERS",
+              value: JSON.stringify(mcpServerVariableRecord(server.transport.headers)),
+            },
+          ],
         }
-      : {
-          type: "http" as const,
-          name: server.name,
-          url: server.transport.url,
-          headers: Object.entries(mcpServerVariableRecord(server.transport.headers)).map(
-            ([name, value]) => ({ name, value }),
-          ),
-        },
+      : server.transport.type === "stdio"
+        ? {
+            // Untyped like T3's own entry: the shape every ACP version accepts.
+            name: server.name,
+            command: resolveCommand(server.transport.command, server.transport.env),
+            args: [...server.transport.args],
+            env: Object.entries(mcpServerVariableRecord(server.transport.env)).map(
+              ([name, value]) => ({ name, value }),
+            ),
+          }
+        : {
+            type: "http" as const,
+            name: server.name,
+            url: server.transport.url,
+            headers: Object.entries(mcpServerVariableRecord(server.transport.headers)).map(
+              ([name, value]) => ({ name, value }),
+            ),
+          },
   );
 }
 
@@ -1255,11 +1284,16 @@ function acpMcpContext(
     command: string,
     env: Extract<ResolvedMcpServer["transport"], { type: "stdio" }>["env"],
   ) => string = (command) => command,
+  bridgeHttp = false,
 ): AcpMcpContext {
   if (session === undefined) {
     return { servers: [], acpServers: [] };
   }
-  const userServers = acpUserMcpServers(session.tools?.servers ?? [], resolveCommand);
+  const userServers = acpUserMcpServers(
+    session.tools?.servers ?? [],
+    resolveCommand,
+    bridgeHttp ? self : undefined,
+  );
   // Stdio is ACP's required baseline MCP transport. Agents that advertise
   // optional http support still routinely fail to wire injected http servers
   // through to their backend (codex-acp 1.2.0 and pi-acp both drop them), so
@@ -2412,13 +2446,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
     openSession: Effect.fn("AcpAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const sessionScope = yield* Effect.scope;
-        const tempEnvironment = yield* prepareChatEnvironment({
-          instanceId: options.instanceId,
-          driver,
-          threadId: input.threadId,
-          model: input.modelSelection.model,
-          environment: {},
-        });
+        // The route this process launches on stays its route for as long as it runs.
+        const { environment: tempEnvironment, routeBinding } = ProviderHost.takeRouteBinding(
+          yield* prepareChatEnvironment({
+            instanceId: options.instanceId,
+            driver,
+            threadId: input.threadId,
+            model: input.modelSelection.model,
+            environment: {},
+          }),
+        );
         const readMcpContext = (threadId: ThreadId | null) =>
           readBaseMcpContext(threadId).pipe(
             Effect.map((context) => ({
@@ -8926,6 +8963,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           rawNotification: EffectAcpSchema.SessionNotification,
         ) =>
           Effect.gen(function* () {
+            const chunk = rawNotification.update;
+            const harnessNotice =
+              chunk.sessionUpdate === "agent_message_chunk" && chunk.content.type === "text"
+                ? flavor.harnessNotice?.(chunk.content.text)
+                : undefined;
+            if (harnessNotice !== undefined) {
+              const turn = yield* Ref.get(activeTurn);
+              if (
+                turn !== null &&
+                !turn.interrupted &&
+                turn.nativeThreadId === rawNotification.sessionId &&
+                !sessionUpdateIsReplay(rawNotification)
+              )
+                yield* emitNotice(turn, { title: harnessNotice });
+              else yield* Effect.logInfo("ACP harness notice outside a turn", { harnessNotice });
+              return;
+            }
             // A session/load replay can trail the response into an active turn.
             // It belongs in the snapshot and must not create live work or a wake.
             if (sessionUpdateIsReplay(rawNotification)) {
@@ -10036,23 +10090,43 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         const validateModelSelection = Effect.fn("AcpAdapterV2.validateModelSelection")(function* (
           modelSelection: ModelSelection,
+          beforePrompt = false,
         ) {
           const model = flavor.resolveModelId?.(modelSelection) ?? modelSelection.model;
+          const strict = flavor.requireAdvertisedModel && /^mistral[-.]/i.test(model);
+          if (strict && modelSelection.instanceId !== options.instanceId) {
+            return yield* new AcpModelSelectionError({
+              model,
+              cause: EffectAcpErrors.AcpRequestError.invalidParams(
+                "The selected Vibe route does not match this session.",
+              ),
+            });
+          }
           if (
             flavor.applyModelSelection !== undefined ||
             model.length === 0 ||
             model === "default" ||
             model === "auto" ||
-            flavor.customModels?.includes(model) === true
+            (!strict && flavor.customModels?.includes(model) === true)
           )
             return;
-          const option = findModelConfigOption(yield* runtime.getConfigOptions);
+          const config = yield* runtime.getConfigOptions;
+          const option = findModelConfigOption(config);
           const models = (yield* Ref.get(activeSessionSetup))?.sessionSetupResult.models;
           const available =
             option?.type === "select"
               ? flattenSelectChoices(option.options).some((choice) => choice.value === model)
               : models?.availableModels.some((choice) => choice.modelId === model);
-          if (available === false) {
+          const active = option?.type === "select" ? option.currentValue : models?.currentModelId;
+          if (
+            available === false ||
+            (strict &&
+              (!available ||
+                (beforePrompt && active !== model) ||
+                modelSelection.options?.some(
+                  (entry) => entry.id === option?.id && entry.value !== model,
+                )))
+          ) {
             return yield* new AcpModelSelectionError({
               model: modelSelection.model,
               cause: EffectAcpErrors.AcpRequestError.invalidParams(
@@ -10115,9 +10189,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   (choice) => choice.value === requestedModel,
                 )
               ) {
-                yield* runtime
-                  .setConfigOption(modelOption.id, requestedModel)
-                  .pipe(Effect.mapError(rejectedModel));
+                if (modelOption.currentValue !== requestedModel) {
+                  yield* runtime
+                    .setConfigOption(modelOption.id, requestedModel)
+                    .pipe(Effect.mapError(rejectedModel));
+                }
                 appliedModel = requestedModel;
               }
             } else if (
@@ -10381,7 +10457,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               nativeBuildConfigurationBySessionId.delete(startResult.sessionId);
             }
           }
-          yield* validateModelSelection(modelSelection);
+          yield* validateModelSelection(modelSelection, true);
           yield* (
             flavor.onSessionConfigurationUpdate?.(
               yield* runtime.getConfigOptions,
@@ -10990,7 +11066,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 }
               }
               const status = context.promptSettledStatus ?? "completed";
-              yield* finalizeTurn(context, status, undefined, { endedOnQuiet: true });
+              // A post-settle wake or continuation ends without a prompt stopReason, so still
+              // retire the session if its whole reply was a session-invalidating media-limit notice.
+              const failure =
+                status === "completed" && flavor.invalidatesSession !== undefined
+                  ? yield* stopReasonFailure(context, "end_turn", undefined, false).pipe(
+                      Effect.map((candidate) =>
+                        candidate !== undefined && flavor.invalidatesSession?.(candidate) === true
+                          ? candidate
+                          : undefined,
+                      ),
+                    )
+                  : undefined;
+              if (stale()) return;
+              yield* finalizeTurn(context, failure === undefined ? status : "failed", failure, {
+                endedOnQuiet: true,
+              });
             }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
             yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
           });
@@ -11255,10 +11346,83 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
+        type InlineMedia = OrchestrationV2ProviderThreadNativeMetadata["acpInlineMedia"];
+        const inlineMediaForSession = Effect.fnUntraced(function* (
+          sessionId: string,
+          saved: InlineMedia,
+          nativeThreadHasTurns?: boolean,
+        ) {
+          if (flavor.inlineMediaBudgetBytes === undefined) return undefined;
+          const live = (yield* Ref.get(nativeMetadataBySessionId)).get(sessionId)?.acpInlineMedia;
+          // A turn or steer can arrive with a snapshot from before another prompt went out.
+          if (
+            live?.sessionId === sessionId &&
+            (saved?.sessionId !== sessionId || live.bytes >= saved.bytes)
+          )
+            return live;
+          if (saved?.sessionId === sessionId) return saved;
+          // A replacement can inherit metadata for its predecessor. A resumed session
+          // without a matching count has no known headroom.
+          if (
+            freshNativeSessionIds.has(sessionId) ||
+            (nativeThreadHasTurns === false && saved !== undefined)
+          )
+            return { sessionId, bytes: 0 };
+          return undefined;
+        });
+
+        const remainingInlineMediaBytes = (media: InlineMedia) => {
+          const budget = flavor.inlineMediaBudgetBytes;
+          if (budget === undefined) return undefined;
+          return media === undefined ? 0 : Math.max(0, budget - media.bytes);
+        };
+
+        const promptMediaBytes = (prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>) => {
+          let bytes = 0;
+          for (const block of prompt) {
+            if (block.type === "image" || block.type === "audio") bytes += block.data.length;
+          }
+          return bytes;
+        };
+
+        // Charge the actual outgoing base64, including padding, before dispatch. An
+        // interrupted prompt can already be part of native history.
+        const rememberInlineMedia = Effect.fnUntraced(function* (
+          prior: InlineMedia,
+          prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>,
+          context: ActiveAcpTurn | null,
+          base?: OrchestrationV2ProviderThreadNativeMetadata | null,
+        ) {
+          if (prior === undefined) return;
+          const bytes = prior.bytes + promptMediaBytes(prompt);
+          const sessionId = prior.sessionId;
+          const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
+            const live = current.get(sessionId);
+            // Keep a known zero even when a replacement starts with text alone.
+            if (
+              live?.acpInlineMedia?.sessionId === sessionId &&
+              live.acpInlineMedia.bytes === bytes
+            )
+              return [live, current] as const;
+            const merged = {
+              ...(context?.nativeMetadata ?? base),
+              ...live,
+              acpInlineMedia: { sessionId, bytes },
+            };
+            return [merged, new Map(current).set(sessionId, merged)] as const;
+          });
+          // A normal turn publishes this in its initial provider_thread.updated.
+          if (context !== null && context.nativeMetadata !== metadata) {
+            context.nativeMetadata = metadata;
+            yield* publishSessionState(sessionId, context, false);
+          }
+        });
+
         /** A message's prompt blocks: its text and images, or the flavor's own build. */
         const promptContentBlocks = Effect.fnUntraced(function* (
           text: string,
           attachments: ProviderAdapter.ProviderAdapterV2TurnInput["message"]["attachments"],
+          inlineMedia?: InlineMedia,
         ) {
           const prompt: Array<EffectAcpSchema.ContentBlock> =
             text.length > 0 ? [{ type: "text", text }] : [];
@@ -11274,6 +11438,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 text,
                 attachments,
                 promptCapabilities: setup?.initializeResult.agentCapabilities?.promptCapabilities,
+                remainingInlineMediaBytes: remainingInlineMediaBytes(inlineMedia),
               })
               .pipe(
                 Effect.provideService(Scope.Scope, sessionScope),
@@ -11439,13 +11604,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? {}
               : { previousState: previousInstructionState }),
           });
-          const prompt = yield* promptContentBlocks(text, turnInput.message.attachments);
+          const inlineMedia = yield* inlineMediaForSession(
+            sessionId,
+            turnInput.providerThread.nativeMetadata?.acpInlineMedia,
+            turnInput.nativeThreadHasTurns,
+          );
+          const prompt = yield* promptContentBlocks(
+            text,
+            turnInput.message.attachments,
+            inlineMedia,
+          );
           if (prompt.length === 0) {
             return yield* new ProviderAdapter.ProviderAdapterProtocolError({
               driver,
               detail: "ACP turn requires non-empty text or attachments",
             });
           }
+          yield* rememberInlineMedia(
+            inlineMedia,
+            prompt,
+            null,
+            turnInput.providerThread.nativeMetadata,
+          );
           return {
             prompt,
             instructionState: text === messageText ? undefined : instructionState,
@@ -12051,7 +12231,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 });
               }
             }
-            yield* validateModelSelection(turnInput.modelSelection);
+            yield* validateModelSelection(turnInput.modelSelection, true);
             yield* Ref.set(lastTurnRoute, {
               threadId: turnInput.threadId,
               providerThreadId: turnInput.providerThread.id,
@@ -12441,17 +12621,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             providerThreadId: turnInput.providerThread.id,
           });
           const sessionId = yield* nativeThreadId(driver, turnInput.providerThread);
-          const prompt =
+          const text =
             internalNote === undefined
-              ? yield* promptContentBlocks(
-                  dispatchAcpSkillMention(
-                    yield* promptMessageText(turnInput.message),
-                    (yield* Ref.get(sessionSkillNames)).get(sessionId) ?? new Set(),
-                  ),
-                  turnInput.message.attachments,
+              ? dispatchAcpSkillMention(
+                  yield* promptMessageText(turnInput.message),
+                  (yield* Ref.get(sessionSkillNames)).get(sessionId) ?? new Set(),
                 )
-              : [{ type: "text" as const, text: internalNote }];
-          if (prompt.length === 0) {
+              : internalNote;
+          const prepare = (media: InlineMedia) =>
+            internalNote === undefined
+              ? promptContentBlocks(text, turnInput.message.attachments, media)
+              : Effect.succeed([{ type: "text" as const, text }]);
+          const prior = yield* inlineMediaForSession(
+            sessionId,
+            turnInput.providerThread.nativeMetadata?.acpInlineMedia,
+          );
+          const prepared = yield* prepare(prior);
+          if (prepared.length === 0) {
             return yield* new ProviderAdapter.ProviderAdapterProtocolError({
               driver,
               detail: "ACP steer requires non-empty text or attachments",
@@ -12468,6 +12654,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ) {
                 return yield* handBack;
               }
+              // Keep file I/O outside the transition permit unless a concurrent steer
+              // spent some of the same budget while this one was being prepared.
+              const current = yield* inlineMediaForSession(context.nativeThreadId, prior);
+              const rebuild =
+                current?.sessionId !== prior?.sessionId ||
+                (current?.bytes !== prior?.bytes &&
+                  promptMediaBytes(prepared) > (remainingInlineMediaBytes(current) ?? 0));
+              const prompt = rebuild ? yield* prepare(current) : prepared;
               const generation = yield* Ref.get(runtimeCallbackGeneration);
               const dispatched = yield* Deferred.make<void>();
               const dispatchError = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2Error>();
@@ -12476,6 +12670,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 generation,
                 Effect.gen(function* () {
                   if (context.finalized || context.interrupted) return undefined;
+                  yield* rememberInlineMedia(current, prompt, context);
                   // The steer prompt carries the turn on, also past a prompt that already settled.
                   const firstPrompt = context.promptSequence === 0;
                   const userSteer =
@@ -12751,6 +12946,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           driver,
           providerSessionId: input.providerSessionId,
           providerSession,
+          ...(routeBinding === undefined ? {} : { routeBinding }),
           events: Stream.fromQueue(events),
           advertisedCommandNames: (sessionId) =>
             Ref.getUnsafe(advertisedCommandNames).get(sessionId),
@@ -12889,14 +13085,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 now,
               });
               const rememberedUsage = (yield* Ref.get(contextUsageBySessionId)).get(sessionId);
+              const acpInlineMedia = yield* inlineMediaForSession(
+                sessionId,
+                threadInput.existingProviderThread?.nativeMetadata?.acpInlineMedia,
+              );
               // A brand-new native session holds no instructions: mark it known before turn 1,
               // so an interrupted first turn can never be mistaken for an older chat to adopt.
-              const seeded = freshNativeSessionIds.has(sessionId)
-                ? {
-                    ...initial,
-                    nativeMetadata: { ...initial.nativeMetadata, acpInstructions: { sessionId } },
-                  }
-                : initial;
+              const fresh = freshNativeSessionIds.has(sessionId);
+              const seeded =
+                fresh || acpInlineMedia !== undefined
+                  ? {
+                      ...initial,
+                      nativeMetadata: {
+                        ...initial.nativeMetadata,
+                        ...(fresh ? { acpInstructions: { sessionId } } : {}),
+                        ...(acpInlineMedia === undefined ? {} : { acpInlineMedia }),
+                      },
+                    }
+                  : initial;
               const providerThread =
                 rememberedUsage === undefined
                   ? seeded
@@ -13640,6 +13846,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         ...rollbackInput.providerThread.nativeMetadata,
                         itemIdentityVersion: 2 as const,
                         acpInstructions: { sessionId: replacement.sessionId },
+                        ...(flavor.inlineMediaBudgetBytes === undefined
+                          ? {}
+                          : { acpInlineMedia: { sessionId: replacement.sessionId, bytes: 0 } }),
                       },
                       status: "idle" as const,
                       updatedAt: now,

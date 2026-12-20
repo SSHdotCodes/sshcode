@@ -15,6 +15,7 @@ import {
 import {
   createOrchestrationV2TurnItemVisibility,
   isOrchestrationV2TurnItemVisible,
+  withPreviousProviderTurnUsage,
 } from "@t3tools/shared/orchestrationV2Timeline";
 
 export type ApplyOrchestrationV2ProjectionEventOptions = {
@@ -29,6 +30,27 @@ interface VisibleTurnItemsRevision {
   readonly previousRevision: object | null;
   readonly originRevision: object;
   readonly index: number | null;
+}
+
+// Stop only depends on the active run and interrupt requests. Carry a token
+// across other deltas without retaining an old transcript.
+const interruptRevisions = new WeakMap<OrchestrationV2ThreadProjection["turnItems"], object>();
+export function interruptRevision(items: OrchestrationV2ThreadProjection["turnItems"]) {
+  let revision = interruptRevisions.get(items);
+  if (revision === undefined) interruptRevisions.set(items, (revision = {}));
+  return revision;
+}
+
+// Streamed commands and text leave the prompts belonging to pending requests untouched.
+const requestRevisions = new WeakMap<OrchestrationV2ThreadProjection["turnItems"], object>();
+export function requestRevision(items: OrchestrationV2ThreadProjection["turnItems"]) {
+  let revision = requestRevisions.get(items);
+  if (revision === undefined) requestRevisions.set(items, (revision = {}));
+  return revision;
+}
+
+function isRequestItem(item: OrchestrationV2TurnItem | undefined) {
+  return item?.type === "user_input_request" || item?.type === "approval_request";
 }
 
 const visibleTurnItemsRevisions = new WeakMap<VisibleTurnItems, VisibleTurnItemsRevision>();
@@ -53,6 +75,14 @@ export function findProjectedSubagent(
   id: OrchestrationV2Subagent["id"],
 ): OrchestrationV2Subagent | undefined {
   return subagents?.[entityIndex(subagents, id)];
+}
+
+/** Resolve only the queued messages, using the index already maintained for text updates. */
+export function findProjectedMessage(
+  messages: OrchestrationV2ThreadProjection["messages"],
+  id: OrchestrationV2Run["userMessageId"],
+) {
+  return messages[entityIndex(messages, id)];
 }
 
 function visibleTurnItemIndex(rows: VisibleTurnItems, id: unknown) {
@@ -294,6 +324,18 @@ function upsertVisibleTurnItem(
   ) {
     return rows;
   }
+  // The common replay append needs no splice or renumbering. Partial history can
+  // contain gaps and queued rows, so the last ordinal alone is not sufficient.
+  if (
+    index === -1 &&
+    rows.every(
+      (row, position) =>
+        row.position === position &&
+        (row.visibility !== "local" || row.item.ordinal < item.ordinal),
+    )
+  ) {
+    return [...rows, { ...next, position: rows.length }];
+  }
   const updated = index === -1 ? [...rows] : [...rows.slice(0, index), ...rows.slice(index + 1)];
   const insertionIndex = updated.findIndex(
     (row) =>
@@ -304,6 +346,24 @@ function upsertVisibleTurnItem(
   );
   updated.splice(insertionIndex === -1 ? updated.length : insertionIndex, 0, next);
   return renumberVisibleItems(updated);
+}
+
+/** Drops tasks that moved to another chat, with their nodes and cards. */
+function withoutMovedSubagents(
+  projection: OrchestrationV2ThreadProjection,
+  taskIds: ReadonlySet<string>,
+): OrchestrationV2ThreadProjection {
+  const isMovedCard = (item: OrchestrationV2TurnItem) =>
+    item.type === "subagent" && taskIds.has(item.subagentId);
+  return {
+    ...projection,
+    subagents: projection.subagents.filter((task) => !taskIds.has(task.id)),
+    nodes: projection.nodes.filter((node) => !taskIds.has(node.id)),
+    turnItems: projection.turnItems.filter((item) => !isMovedCard(item)),
+    visibleTurnItems: renumberVisibleItems(
+      projection.visibleTurnItems.filter((row) => !isMovedCard(row.item)),
+    ),
+  };
 }
 
 /** Applies one committed event to a matching thread projection. */
@@ -424,7 +484,7 @@ export function applyOrchestrationV2ProjectionEvent(
           }),
         };
       }
-      const tokenUsage = event.payload.tokenUsage ?? current?.tokenUsage;
+      const tokenUsage = withPreviousProviderTurnUsage(current, event.payload).tokenUsage;
       const generation = event.payload.generation ?? current?.generation;
       const steeringUnavailable = event.payload.steeringUnavailable ?? current?.steeringUnavailable;
       return {
@@ -444,6 +504,15 @@ export function applyOrchestrationV2ProjectionEvent(
     case "plan.updated":
       return { ...base, plans: upsertEntity(base.plans, event.payload) };
     case "turn-item.updated": {
+      const notice = event.payload;
+      if (notice.type === "system_notice" && notice.movedSubagents?.taskIds.length) {
+        const moved = notice.movedSubagents;
+        return applyOrchestrationV2ProjectionEvent(
+          withoutMovedSubagents(projection, new Set(moved.taskIds)),
+          { ...event, payload: { ...notice, movedSubagents: { ...moved, taskIds: [] } } },
+          options,
+        );
+      }
       const payload = restoreTurnItemBodies(event.payload, latestBodies(projection));
       if (
         partialTimeline &&
@@ -456,10 +525,19 @@ export function applyOrchestrationV2ProjectionEvent(
       // Only interrupt requests can change another item's visibility. Streaming
       // text/tool updates must not recheck every row against every run.
       const previous = projection.turnItems[entityIndex(projection.turnItems, event.payload.id)];
-      const visible =
-        payload.type === "run_interrupt_request" || previous?.type === "run_interrupt_request"
-          ? { ...next, visibleTurnItems: activeVisibleTurnItems(next) }
-          : next;
+      const interruptChanged =
+        payload.type === "run_interrupt_request" || previous?.type === "run_interrupt_request";
+      if (!interruptChanged) {
+        const revision = interruptRevisions.get(base.turnItems);
+        if (revision) interruptRevisions.set(next.turnItems, revision);
+      }
+      if (!isRequestItem(payload) && !isRequestItem(previous)) {
+        const revision = requestRevisions.get(base.turnItems);
+        if (revision) requestRevisions.set(next.turnItems, revision);
+      }
+      const visible = interruptChanged
+        ? { ...next, visibleTurnItems: activeVisibleTurnItems(next) }
+        : next;
       return {
         ...next,
         visibleTurnItems: shouldShowLocalTurnItem(next, payload)

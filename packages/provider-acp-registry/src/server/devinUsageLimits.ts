@@ -32,6 +32,7 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import { stripAcpBridgeEnvironment, unscopedAcpSpawn } from "./probe.ts";
 
 export const DEVIN_USAGE_PROBE_MIN_INTERVAL_MS = 60_000;
+export const DEVIN_USAGE_PROBE_MAX_BACKOFF_MS = 15 * 60_000;
 const DEVIN_USER_STATUS_FRESH_MS = 60_000;
 // Small grace beyond Devin's 60s cache TTL so boundary clock jitter after a
 // clean initialize handshake does not misreport a fresh cache as failed.
@@ -440,6 +441,8 @@ export const makeDevinUsageLimitsProbe = Effect.fn("makeDevinUsageLimitsProbe")(
   const semaphore = yield* Semaphore.make(1);
   const lastAttemptRef = yield* Ref.make<{
     readonly at: number;
+    readonly nextAllowedAt: number;
+    readonly consecutiveFailures: number;
     readonly result: ServerProviderUsageLimits;
   } | null>(null);
 
@@ -519,13 +522,51 @@ export const makeDevinUsageLimitsProbe = Effect.fn("makeDevinUsageLimitsProbe")(
     Effect.gen(function* () {
       const nowMs = yield* Clock.currentTimeMillis;
       const last = yield* Ref.get(lastAttemptRef);
-      if (last !== null && nowMs - last.at < DEVIN_USAGE_PROBE_MIN_INTERVAL_MS) {
+      if (last !== null && nowMs < last.nextAllowedAt) {
+        // Past the 1-minute throttle window during an extended failure backoff,
+        // still notice a fresh cache file written by an interactive Devin turn
+        // without spawning `devin acp initialize`.
+        if (last.consecutiveFailures > 0 && nowMs - last.at >= DEVIN_USAGE_PROBE_MIN_INTERVAL_MS) {
+          const cacheDir = yield* resolveDevinCacheDir(input.environment).pipe(
+            Effect.provideService(Path.Path, path),
+          );
+          const existing = yield* readLatestDevinUserStatusCache(cacheDir).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          );
+          if (
+            existing !== undefined &&
+            nowMs - existing.fetchedAtSecs * 1000 < DEVIN_USER_STATUS_FRESH_MS
+          ) {
+            const limits = devinUserStatusCacheToLimits(existing, nowMs);
+            yield* Ref.set(lastAttemptRef, {
+              at: nowMs,
+              nextAllowedAt: nowMs + DEVIN_USAGE_PROBE_MIN_INTERVAL_MS,
+              consecutiveFailures: 0,
+              result: limits,
+            });
+            return limits;
+          }
+        }
         return last.result;
       }
       const { limits, cacheable } = yield* probeOnce;
       if (cacheable) {
         const completedAt = yield* Clock.currentTimeMillis;
-        yield* Ref.set(lastAttemptRef, { at: completedAt, result: limits });
+        const failed = limits.unavailable?.reason === "probeFailed";
+        const consecutiveFailures = failed ? (last?.consecutiveFailures ?? 0) + 1 : 0;
+        const waitMs = failed
+          ? Math.min(
+              DEVIN_USAGE_PROBE_MIN_INTERVAL_MS * 2 ** (consecutiveFailures - 1),
+              DEVIN_USAGE_PROBE_MAX_BACKOFF_MS,
+            )
+          : DEVIN_USAGE_PROBE_MIN_INTERVAL_MS;
+        yield* Ref.set(lastAttemptRef, {
+          at: completedAt,
+          nextAllowedAt: completedAt + waitMs,
+          consecutiveFailures,
+          result: limits,
+        });
       }
       return limits;
     }),

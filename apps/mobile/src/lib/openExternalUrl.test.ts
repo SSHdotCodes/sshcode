@@ -71,4 +71,35 @@ describe("tryOpenExternalUrl", () => {
     expect(diagnostics).not.toContain("private-challenge");
     expect(diagnostics).not.toContain("43123");
   });
+
+  it.each([
+    ["t3code://threads/env-1/t-1/answer/req-1/0", "mcp-app"],
+    ["t3code-dev://link/peer.example.ts.net#v=1&s=SECRET", "markdown-link"],
+    ["com.t3tools.t3code://connections/new?pairingUrl=x", "markdown-link"],
+    ["javascript:alert(1)", "markdown-link"],
+    ["file:///etc/passwd", "file-preview"],
+    ["data:text/html,<script>1</script>", "html-render"],
+    ["tel:+15550100", "mcp-app"],
+    ["mailto:user@example.test", "pull-request"],
+    ["https://example.test/ok\n", "markdown-link"],
+  ] as const)(
+    "blocks disallowed external URL %s for target %s without invoking Linking.openURL",
+    async (url, target) => {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+      await expect(tryOpenExternalUrl(url, target)).resolves.toBe(false);
+      expect(openURL).not.toHaveBeenCalled();
+      expect(consoleError).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("still allows mailto and tel for markdown links", async () => {
+    openURL.mockResolvedValue(undefined);
+
+    await expect(tryOpenExternalUrl("mailto:owner@example.test", "markdown-link")).resolves.toBe(
+      true,
+    );
+    await expect(tryOpenExternalUrl("tel:+15550100", "markdown-link")).resolves.toBe(true);
+    expect(openURL).toHaveBeenCalledTimes(2);
+  });
 });

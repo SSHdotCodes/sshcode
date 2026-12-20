@@ -10,6 +10,7 @@ import { useThreadDetail } from "../../state/use-thread-detail";
 import { getComposerDraftSnapshot, insertComposerDraftText } from "../../state/use-composer-drafts";
 import { besideDraftAtom } from "./beside-draft";
 import { besideMessages, besideQuote, droppedBeside } from "./beside-chat";
+import { LiveWorkIndicator } from "./LiveWorkIndicator";
 
 function quoteGesture(
   startDrag: () => void,
@@ -86,6 +87,7 @@ export function BesideChat({
   bottom,
   left,
   right,
+  visible = true,
 }: {
   thread: EnvironmentThreadShell;
   mainKey: string;
@@ -95,6 +97,7 @@ export function BesideChat({
   bottom: number;
   left: number;
   right: number;
+  visible?: boolean;
 }) {
   const column = useRef<React.ComponentRef<typeof View>>(null);
   const state = useThreadDetail({ environmentId: thread.environmentId, threadId: thread.id });
@@ -105,6 +108,22 @@ export function BesideChat({
   );
   const target = useAtomValue(besideDraftAtom);
   const [quoted, setQuoted] = useState<string | null>(null);
+  const [visibleStreams, setVisibleStreams] = useState<ReadonlySet<string>>(() => new Set());
+  const onViewableItemsChanged = useCallback(
+    ({
+      viewableItems,
+    }: {
+      viewableItems: readonly { key: string; item: { streaming: boolean } }[];
+    }) => {
+      const streams = viewableItems.filter(({ item }) => item.streaming);
+      setVisibleStreams((previous) =>
+        previous.size === streams.length && streams.every(({ key }) => previous.has(key))
+          ? previous
+          : new Set(streams.map(({ key }) => key)),
+      );
+    },
+    [],
+  );
   const quote = (id: string, text: string) => {
     if (!target || target.key !== mainKey || appAtomRegistry.get(besideDraftAtom) !== target)
       return;
@@ -164,13 +183,23 @@ export function BesideChat({
         inverted
         data={messages}
         keyExtractor={(item) => item.id}
+        onViewableItemsChanged={onViewableItemsChanged}
         maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 24 }}
         renderItem={({ item }) => (
           <View className="border-t border-border px-3 pb-3">
             <View className="min-h-11 flex-row items-center justify-between">
-              <Text className="text-xs font-t3-medium text-foreground-muted">
-                {item.mine ? "You" : item.streaming ? "Writing…" : "Agent"}
-              </Text>
+              {item.streaming ? (
+                <LiveWorkIndicator
+                  label="Writing"
+                  startedAt={item.startedAt}
+                  visible={visible && visibleStreams.has(item.id)}
+                  compact
+                />
+              ) : (
+                <Text className="text-xs font-t3-medium text-foreground-muted">
+                  {item.mine ? "You" : "Agent"}
+                </Text>
+              )}
               {target?.key === mainKey && !item.streaming && item.text.length <= 12000 ? (
                 <QuoteButton column={column} onQuote={() => quote(item.id, item.text)} />
               ) : null}

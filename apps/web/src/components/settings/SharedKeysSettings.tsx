@@ -104,6 +104,7 @@ export function SharedKeysSettings({
 }) {
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const [adding, setAdding] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const users = sharedKeyUsers(providerInstances);
   const entries = visibleSharedKeyEntries(sharedKeys, users);
   // The stored value round-trips as redacted; only a typed value replaces it.
@@ -118,70 +119,88 @@ export function SharedKeysSettings({
     <SettingsSection
       {...searchableSetting("shared-keys")}
       headerAction={
-        !readOnly ? (
+        expanded && !readOnly ? (
           <Button size="xs" variant="outline" onClick={() => setAdding(true)}>
             <PlusIcon className="size-3" aria-hidden />
-            Add key
+            Add provider credential
           </Button>
         ) : null
       }
     >
-      {entries.length === 0 && !adding ? (
+      <SettingsRow
+        title="Provider sign-ins"
+        description="For linked provider accounts only. Save keys for agents in API keys above."
+        control={
+          <Button
+            size="sm"
+            variant="outline"
+            aria-expanded={expanded}
+            onClick={() => {
+              setExpanded(!expanded);
+              setAdding(false);
+            }}
+          >
+            {expanded ? "Close" : "Manage sign-ins"}
+          </Button>
+        }
+      />
+      {expanded && entries.length === 0 && !adding ? (
         <ListState
           size="compact"
-          title="No shared keys"
-          description="Add an API key once, then pick it in any provider's variables instead of pasting it again."
+          title="No provider credentials"
+          description="Credentials can be linked from a provider’s variables."
         />
       ) : null}
-      {entries.map(([id, key]) => {
-        const usedBy = users.get(id) ?? [];
-        return (
-          <SettingsRow
-            key={id}
-            title={
-              readOnly ? (
-                key.label
-              ) : (
-                <DraftInput
-                  size="sm"
-                  className="w-44"
-                  value={key.label}
-                  aria-label={`Name of shared key ${key.label}`}
-                  onCommit={(label) => {
-                    const next = label.trim();
-                    if (next.length === 0 || next === key.label) return;
-                    updateSettings({ sharedKeys: { [id]: { label: next, ...keep(id) } } });
-                  }}
-                />
-              )
-            }
-            description={usedBy.length > 0 ? `Used by ${usedBy.join(", ")}` : "Not used yet"}
-            control={
-              <div className="flex w-full min-w-0 items-center gap-2 @min-[32rem]/settings-row:w-72">
-                <SecretInput
-                  size="sm"
-                  className="min-w-0 flex-1"
-                  value={key.valueRedacted ? "" : key.value}
-                  configured={key.valueRedacted === true}
-                  placeholder="Paste the key"
-                  aria-label={`Value of shared key ${key.label}`}
-                  disabled={readOnly}
-                  onCommit={(value) =>
-                    updateSettings({ sharedKeys: { [id]: { label: key.label, value } } })
-                  }
-                />
-                {!readOnly && id in sharedKeys ? (
-                  <RemoveSharedKeyButton
-                    label={key.label}
-                    usedBy={usedBy}
-                    onConfirm={() => updateSettings({ sharedKeys: { [id]: null } })}
+      {expanded &&
+        entries.map(([id, key]) => {
+          const usedBy = users.get(id) ?? [];
+          return (
+            <SettingsRow
+              key={id}
+              title={
+                readOnly ? (
+                  key.label
+                ) : (
+                  <DraftInput
+                    size="sm"
+                    className="w-44"
+                    value={key.label}
+                    aria-label={`Name of shared key ${key.label}`}
+                    onCommit={(label) => {
+                      const next = label.trim();
+                      if (next.length === 0 || next === key.label) return;
+                      updateSettings({ sharedKeys: { [id]: { label: next, ...keep(id) } } });
+                    }}
                   />
-                ) : null}
-              </div>
-            }
-          />
-        );
-      })}
+                )
+              }
+              description={usedBy.length > 0 ? `Used by ${usedBy.join(", ")}` : "Not used yet"}
+              control={
+                <div className="flex w-full min-w-0 items-center gap-2 @min-[32rem]/settings-row:w-72">
+                  <SecretInput
+                    size="sm"
+                    className="min-w-0 flex-1"
+                    value={key.valueRedacted ? "" : key.value}
+                    configured={key.valueRedacted === true}
+                    placeholder="Paste the key"
+                    aria-label={`Value of shared key ${key.label}`}
+                    disabled={readOnly}
+                    onCommit={(value) =>
+                      updateSettings({ sharedKeys: { [id]: { label: key.label, value } } })
+                    }
+                  />
+                  {!readOnly && id in sharedKeys ? (
+                    <RemoveSharedKeyButton
+                      label={key.label}
+                      usedBy={usedBy}
+                      onConfirm={() => updateSettings({ sharedKeys: { [id]: null } })}
+                    />
+                  ) : null}
+                </div>
+              }
+            />
+          );
+        })}
       {adding && !readOnly ? (
         <SettingsRow
           title={

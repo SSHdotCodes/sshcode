@@ -2,9 +2,13 @@ import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
-import { RelayConnectionTarget, type PreparedConnection } from "../connection/model.ts";
+import {
+  BearerConnectionTarget,
+  RelayConnectionTarget,
+  type PreparedConnection,
+} from "../connection/model.ts";
 import * as RpcHttp from "../rpc/http.ts";
-import { resolveDeviceHubAccess } from "./deviceHubAccess.ts";
+import { resolveDeviceHubAccess, resolvePreviewStreamAccess } from "./deviceHubAccess.ts";
 
 const TARGET = new RelayConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -32,9 +36,9 @@ const recordedFetch = (...responses: ReadonlyArray<Response>) => {
 };
 
 describe("resolveDeviceHubAccess", () => {
-  it.effect("session mode: live streams keep the route's own login at its real address", () =>
+  it.effect("session mode: device streams keep the route's own login at its real address", () =>
     Effect.gen(function* () {
-      // Bug covered: the Device panel and browser preview aimed at the pseudo-origin, which no
+      // Bug covered: the Device panel aimed at the pseudo-origin, which no
       // WebSocket, EventSource or image can reach. Channels will carry them; until then they
       // connect exactly as they did before the session was encrypted.
       const fetch = recordedFetch(Response.json(TICKET));
@@ -49,16 +53,58 @@ describe("resolveDeviceHubAccess", () => {
           session: { url: "/ws?wsTicket=rpc-ticket", prove: () => Effect.succeed("proof") },
           plain: PREPARED,
         },
-        hubBasePath: "/api/preview-stream",
+        hubBasePath: "/api/device-hub",
       }).pipe(Effect.provide(RpcHttp.layerRemoteHttpClient(fetch.fetchFn)));
 
       expect(fetch.urls).toEqual(["https://remote.example.test/api/auth/websocket-ticket/media"]);
       expect(access).toEqual({
-        httpBase: "https://remote.example.test/api/preview-stream",
-        wsBase: "wss://remote.example.test/api/preview-stream",
+        httpBase: "https://remote.example.test/api/device-hub",
+        wsBase: "wss://remote.example.test/api/device-hub",
         query: { wsTicket: "media-ticket" },
         credentials: false,
       });
+    }),
+  );
+
+  it.effect("preview never requests a ticket on a relay or after an encrypted session fails", () =>
+    Effect.gen(function* () {
+      const fetch = recordedFetch();
+      const target = { threadId: "thread", tabId: "tab", interactive: true };
+      for (const prepared of [
+        PREPARED,
+        {
+          ...PREPARED,
+          e2e: true as const,
+          session: { url: "/ws", prove: () => Effect.succeed("proof") },
+          plain: PREPARED,
+        },
+      ]) {
+        const error = yield* resolvePreviewStreamAccess(
+          prepared,
+          target,
+          new AbortController().signal,
+        ).pipe(Effect.flip, Effect.provide(RpcHttp.layerRemoteHttpClient(fetch.fetchFn)));
+        expect(error._tag).toBe("RemoteEnvironmentAuthFetchError");
+      }
+      expect(fetch.urls).toEqual([]);
+    }),
+  );
+
+  it.effect("a direct preview without an encrypted session still gets a media ticket", () =>
+    Effect.gen(function* () {
+      const fetch = recordedFetch(Response.json(TICKET));
+      const target = new BearerConnectionTarget({
+        environmentId: TARGET.environmentId,
+        label: TARGET.label,
+        connectionId: "lan",
+      });
+      const access = yield* resolvePreviewStreamAccess(
+        { ...PREPARED, target },
+        { threadId: "thread", tabId: "tab", interactive: false },
+        new AbortController().signal,
+      ).pipe(Effect.provide(RpcHttp.layerRemoteHttpClient(fetch.fetchFn)));
+      expect(fetch.urls).toEqual(["https://remote.example.test/api/auth/websocket-ticket/media"]);
+      expect(access.query).toEqual({ wsTicket: "media-ticket" });
     }),
   );
 

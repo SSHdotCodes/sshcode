@@ -33,9 +33,20 @@ describe("workspace card", () => {
       }),
     ).toEqual({ x: 1308, right: 12, y: 60, width: 280, height: 828 });
   });
-  it("hides when a readable chat lane cannot fit beside it", () => {
-    expect(resolve(1012, 900)).toMatchObject({ x: 720 });
-    expect(resolve(1011, 900)).toBeNull();
+  it("yields to its button before it would narrow the composer", () => {
+    // 48 padding + 736 comfortable composer + 32 clearance + 280 card + 12 gap.
+    expect(resolve(1108, 900)).toMatchObject({ x: 816, width: 280 });
+    expect(resolve(1107, 900)).toBeNull();
+  });
+  it("protects the composer's width at an enlarged root font size", () => {
+    const enlarged = (width: number) =>
+      resolveThreadDetailsCardLayout({
+        container: { width, height: 900 },
+        lane: { padding: 48, minChatWidth: 800 },
+        frame: null,
+      });
+    expect(enlarged(1292)).toMatchObject({ x: 1000 });
+    expect(enlarged(1291)).toBeNull();
   });
   it("keeps the card at the top right while the preview is freely dragged vertically", () => {
     for (const y of [12, 170, 250, 400, 648]) {

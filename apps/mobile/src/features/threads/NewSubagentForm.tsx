@@ -33,7 +33,7 @@ import { ListRowLayout } from "../../components/ListRowLayout";
 import { ListSection } from "../../components/ListSection";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
-import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
+import { buildModelOptions, groupByProvider, modelOptionIconSource } from "../../lib/modelOptions";
 import { modelTraits, resolveProviderOptionDescriptors } from "../../lib/providerOptions";
 import { useCoarseNow } from "../../lib/useCoarseNow";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -192,7 +192,7 @@ export function NewSubagentForm(props: AgentsTarget & { readonly onClose: () => 
 
   const startSubagent = useAtomCommand(threadEnvironment.startSubagent, { reportFailure: false });
   const [draft, setDraft] = useState("");
-  // Until one is picked: what this chat's subagents last ran on, with that run's options.
+  // Start with the last child model. Reasoning follows the user's own choice.
   const [chosen, setChosen] = useState<ModelSelection | null>(null);
   const [accountPinned, setAccountPinned] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -352,6 +352,7 @@ export function NewSubagentForm(props: AgentsTarget & { readonly onClose: () => 
                 <ListRowLayout
                   leading={
                     <ProviderIcon
+                      model={modelOptionIconSource(selectedOption, selection?.model)}
                       iconUrl={selectedOption?.providerIconUrl}
                       provider={selectedOption?.providerDriver}
                       size={22}

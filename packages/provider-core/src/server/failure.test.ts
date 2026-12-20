@@ -603,6 +603,32 @@ it("reads a provider saying the model itself is gone, and nothing else, as a gon
   assert.isFalse(gone("Unknown model: glm-4.5", "authentication_error"));
 });
 
+it("recognizes a rejected model ID inside an ACP error without retrying or blaming the account", () => {
+  const message =
+    'API error occurred: Status 400. Body: {"object":"error","message":"Invalid model: mistral-large-4-0-8","type":"invalid_model","param":null,"code":"1500","raw_status_code":400}';
+  const failure = makeProviderFailure({ class: "provider_error", message, code: "-32603" });
+  assert.isTrue(isModelGoneFailure(failure));
+  assert.equal(failure.class, "provider_error");
+  assert.equal(failure.message, message);
+  assert.include(failure.summary ?? "", "choose another model");
+  assert.isFalse(failure.retryable);
+  assert.isTrue(isModelGoneFailure({ ...failure, code: "invalid_model", message: "Bad request" }));
+  assert.isTrue(
+    isModelGoneFailure({ ...failure, message: 'Status 400. Body: {"code":"invalid_model"}' }),
+  );
+  for (const other of [
+    "Invalid model options: temperature",
+    "Invalid model: maximum context length exceeded",
+    'Status 400. Body: {"type":"invalid_model_parameter"}',
+    'Status 400. Body: {"type":"invalid_model","message":"Vibe budget exhausted"}',
+    'Status 403. Body: {"type":"invalid_model"}',
+    'Status 429. Body: {"type":"invalid_model"}',
+    'Status 503. Body: {"type":"invalid_model"}',
+    'Status 400. Body: {"type":"invalid_model","message":"The model is overloaded"}',
+  ])
+    assert.isFalse(isModelGoneFailure({ ...failure, message: other }), other);
+});
+
 it("tells the user to sign in only when an ACP agent answers auth_required", () => {
   const providerSessionId = ProviderSessionId.make("provider-session:private-id");
   const sessionOpenFailure = (code: number) => ({

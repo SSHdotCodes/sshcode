@@ -54,6 +54,7 @@ export function CreatedChatCard(props: {
         className={SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME}
       >
         <SubagentCardRow
+          model={providerModel ?? chat.model ?? undefined}
           presentation={chat}
           driver={provider?.driver ?? ProviderDriverKind.make("unknown")}
           iconUrl={provider?.iconUrl}

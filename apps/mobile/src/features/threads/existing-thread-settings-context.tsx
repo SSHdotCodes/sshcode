@@ -1,3 +1,4 @@
+import type { ModelPickerChoice } from "@t3tools/contracts";
 import type {
   EnvironmentId,
   ModelSelection,
@@ -20,16 +21,28 @@ export type ThreadSettingsSessionProps = {
   readonly turnRunning?: boolean;
   /** Only existing chats pin model changes to their current account. */
   readonly currentThreadInstanceId?: ProviderInstanceId | undefined;
+  /** Only the new-chat picker or a user-created chat updates device memory. */
+  readonly rememberModelPicks?: boolean;
   /** The user picked a new chat's account by name: it is kept while other models are tried. */
   readonly accountPinned?: boolean | undefined;
   readonly lockedProviderInstanceId?: ProviderInstanceId;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
   readonly selectedModel: ModelSelection | null;
   readonly reportedModelSelection?: ModelSelection | null;
+  readonly sessionDetails?:
+    | import("@t3tools/client-runtime/state/harness-comparison").SessionConfiguration
+    | null;
   /** `accountPinned`: the account was picked by name under Runs in. */
-  readonly onSelectModel: (option: ModelOption, accountPinned: boolean) => void;
+  readonly onSelectModel: (
+    option: ModelOption,
+    accountPinned: boolean,
+    modelPick?: ModelPickerChoice,
+  ) => void;
   readonly optionDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
-  readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
+  readonly onUpdateOptionSelections: (
+    selections: ReadonlyArray<ProviderOptionSelection>,
+    modelPick?: ModelPickerChoice,
+  ) => void;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode?: ProviderInteractionMode;
   readonly onUpdateInteractionMode?: (mode: ProviderInteractionMode) => void;

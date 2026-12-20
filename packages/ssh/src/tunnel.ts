@@ -10,6 +10,23 @@ import {
   cliReleaseDownloadBaseUrl,
   ServerDownloadsPublished,
   serverDownloadsUnavailable,
+  CLI_ARCHIVE_PLATFORM_KEYS,
+  CLI_RELEASE_ARCHIVE_SHA256_ENV,
+  CLI_RELEASE_BASE_URL_ENV,
+  CLI_RELEASE_CHECKSUMS_FILE,
+  CLI_RELEASE_CHECKSUMS_SIGNATURE_FILE,
+  CLI_RELEASE_MAX_REDIRECTS,
+  CLI_RELEASE_OFFICIAL_API_ORIGIN,
+  CLI_RELEASE_PUBLIC_KEY_ENV,
+  CLI_RELEASE_REPOSITORY,
+  type CliArchivePlatformKey,
+  CliReleaseOriginError,
+  isGitHubCliReleaseBaseUrl,
+  normalizeCliReleaseBaseUrl,
+  normalizeSha256Hex,
+  parseCliReleaseArchiveSha256Env,
+  parseEd25519PublicKeyPem,
+  resolveEffectiveCliReleasePublicKeys,
 } from "@t3tools/shared/cliRelease";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as NetService from "@t3tools/shared/Net";
@@ -85,6 +102,21 @@ export interface RemoteT3RunnerOptions {
    */
   readonly archiveVersion?: string | null;
   readonly releaseBaseUrl?: string | null;
+  /**
+   * Independent trusted publisher SHA-256 hex digests keyed by platform key
+   * (e.g. `linux-x64`, `linux-arm64`, `darwin-arm64`). Overrides
+   * `T3CODE_RELEASE_ARCHIVE_SHA256`. When provided, the remote runner verifies
+   * the downloaded archive against both this pin and `SHA256SUMS` offline.
+   */
+  readonly trustedArchiveDigests?: Readonly<Partial<Record<CliArchivePlatformKey, string>>> | null;
+  /**
+   * Independent trusted Ed25519 SPKI PEM public keys used to verify
+   * `SHA256SUMS.sig` on the remote host when pinned digests are not provided.
+   * Overrides `T3CODE_RELEASE_PUBLIC_KEY` and `CLI_RELEASE_TRUSTED_PUBLIC_KEYS`.
+   */
+  readonly trustedPublicKeys?: ReadonlyArray<string> | null;
+  /** Environment map used to resolve operator release pins; defaults to `process.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>> | null;
 }
 
 export interface SshEnvironmentManagerOptions {
@@ -472,6 +504,10 @@ fi
 # Self-contained release archive: no Node, npm, or compiler on the remote.
 # Unpacked into the pinned-runtime layout so \`sshcode service install\` reuses it.
 T3_RELEASE_BASE_URL=@@T3_RELEASE_BASE_URL@@
+T3_RELEASE_ORIGIN=@@T3_RELEASE_ORIGIN@@
+T3_RELEASE_IS_OFFICIAL=@@T3_RELEASE_IS_OFFICIAL@@
+T3_TRUST_MODE=@@T3_TRUST_MODE@@
+T3_TRUSTED_PUBLIC_KEYS=@@T3_TRUSTED_PUBLIC_KEYS@@
 T3_RUNTIME_DIR="$HOME/.sshcode/runtime/versions/$T3_ARCHIVE_VERSION"
 t3_runtime_ready() {
   [ -x "$T3_RUNTIME_DIR/sshcode" ] && [ "$(cat "$T3_RUNTIME_DIR/.install-complete" 2>/dev/null)" = "$T3_ARCHIVE_VERSION" ]
@@ -540,25 +576,422 @@ if ! t3_runtime_ready; then
   T3_ARCHIVE="t3-$T3_ARCHIVE_VERSION-$T3_PLATFORM-$T3_ARCH.tar.gz"
   T3_STAGING="$(mktemp -d "$HOME/.sshcode/runtime/versions/.staging-XXXXXX")"
   trap 'rm -rf "$T3_STAGING" "$T3_LOCK"' EXIT
+  t3_url_origin() {
+    T3_REST="\${1#https://}"
+    T3_AUTH="\${T3_REST%%/*}"
+    T3_AUTH="\${T3_AUTH%%\\?*}"
+    T3_AUTH="\${T3_AUTH%%#*}"
+    T3_AUTH="$(printf '%s' "$T3_AUTH" | tr 'A-Z' 'a-z')"
+    case "$T3_AUTH" in
+      *:443) T3_AUTH="\${T3_AUTH%:443}" ;;
+    esac
+    printf 'https://%s' "$T3_AUTH"
+  }
+  t3_check_url() {
+    T3_CHECK_URL="$1"
+    T3_CHECK_MODE="$2"
+    case "$T3_CHECK_URL" in
+      https://*) ;;
+      *) return 1 ;;
+    esac
+    if printf '%s' "$T3_CHECK_URL" | LC_ALL=C grep -q '[[:cntrl:][:space:]]'; then
+      return 1
+    fi
+    case "$T3_CHECK_URL" in
+      *#*) return 1 ;;
+    esac
+    T3_REST="\${T3_CHECK_URL#https://}"
+    T3_AUTH="\${T3_REST%%/*}"
+    T3_AUTH="\${T3_AUTH%%\\?*}"
+    case "$T3_AUTH" in
+      "" | *@* | *\\\\*) return 1 ;;
+    esac
+    T3_ORIGIN="$(t3_url_origin "$T3_CHECK_URL")"
+    if [ "$T3_CHECK_MODE" = "metadata" ]; then
+      [ "$T3_ORIGIN" = "@@T3_RELEASE_OFFICIAL_API_ORIGIN@@" ]
+      return $?
+    fi
+    if [ "$T3_RELEASE_IS_OFFICIAL" = "1" ]; then
+      case "$T3_ORIGIN" in
+        https://github.com | https://objects.githubusercontent.com | https://release-assets.githubusercontent.com | https://github-releases.githubusercontent.com)
+          return 0
+          ;;
+        *) return 1 ;;
+      esac
+    fi
+    [ "$T3_ORIGIN" = "$T3_RELEASE_ORIGIN" ]
+  }
   t3_fetch() {
-    if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout 30 --max-time "$3" "$1" -o "$2"
-    elif command -v wget >/dev/null 2>&1; then wget -q --timeout=30 --tries=1 "$1" -O "$2"
-    else printf 'Remote host needs curl or wget to download %s.\\n' "$T3_ARCHIVE" >&2; exit 1
+    T3_CUR_URL="$1"
+    T3_OUT="$2"
+    T3_TIMEOUT="$3"
+    T3_MODE="\${4:-download}"
+    T3_HOPS=0
+    T3_HDR="$T3_STAGING/.headers"
+    while :; do
+      if ! t3_check_url "$T3_CUR_URL" "$T3_MODE"; then
+        printf 'Refusing unsafe release URL %s.\\n' "$T3_CUR_URL" >&2
+        exit 1
+      fi
+      rm -f "$T3_HDR" "$T3_OUT"
+      if command -v curl >/dev/null 2>&1; then
+        if [ "$T3_MODE" = "metadata" ]; then
+          T3_CODE="$(curl -sS --proto =https --max-redirs 0 --connect-timeout 30 --max-time "$T3_TIMEOUT" -H 'Accept: application/vnd.github+json' -H 'User-Agent: sshcode-t3-runtime-installer' -D "$T3_HDR" -o "$T3_OUT" -w '%{http_code}' "$T3_CUR_URL")"
+        else
+          T3_CODE="$(curl -sS --proto =https --max-redirs 0 --connect-timeout 30 --max-time "$T3_TIMEOUT" -D "$T3_HDR" -o "$T3_OUT" -w '%{http_code}' "$T3_CUR_URL")"
+        fi
+      elif command -v wget >/dev/null 2>&1 && wget --help 2>&1 | grep -q -- '--https-only'; then
+        T3_WGET_STATUS=0
+        if [ "$T3_MODE" = "metadata" ]; then
+          wget -q --https-only --max-redirect=0 --timeout=30 --tries=1 --server-response --header='Accept: application/vnd.github+json' --header='User-Agent: sshcode-t3-runtime-installer' "$T3_CUR_URL" -O "$T3_OUT" 2>"$T3_HDR" || T3_WGET_STATUS=$?
+        else
+          wget -q --https-only --max-redirect=0 --timeout=30 --tries=1 --server-response "$T3_CUR_URL" -O "$T3_OUT" 2>"$T3_HDR" || T3_WGET_STATUS=$?
+        fi
+        T3_CODE="$(tr -d '\\r' < "$T3_HDR" | awk 'toupper($1) ~ /^HTTP\\// { code=$2 } END { print code }')"
+        if [ -z "$T3_CODE" ] && [ "$T3_WGET_STATUS" -ne 0 ]; then
+          exit "$T3_WGET_STATUS"
+        fi
+      else
+        printf 'Remote host needs curl (or GNU wget with --https-only) to download %s.\\n' "$T3_ARCHIVE" >&2
+        exit 1
+      fi
+      case "$T3_CODE" in
+        2[0-9][0-9])
+          rm -f "$T3_HDR"
+          return 0
+          ;;
+        301 | 302 | 303 | 307 | 308)
+          T3_HOPS=$((T3_HOPS + 1))
+          if [ "$T3_HOPS" -gt @@T3_RELEASE_MAX_REDIRECTS@@ ]; then
+            printf 'Too many redirects while downloading %s.\\n' "$T3_ARCHIVE" >&2
+            exit 1
+          fi
+          T3_LOC="$(tr -d '\\r' < "$T3_HDR" | awk '{ line=$0; if (tolower(line) ~ /^[ \\t]*location[ \\t]*:/) { sub(/^[^:]*:[ \\t]*/, "", line); loc=line } } END { print loc }')"
+          if [ -z "$T3_LOC" ]; then
+            printf 'Redirect missing Location header for %s.\\n' "$T3_CUR_URL" >&2
+            exit 1
+          fi
+          case "$T3_LOC" in
+            https://*) T3_NEXT_URL="$T3_LOC" ;;
+            //*) T3_NEXT_URL="https:$T3_LOC" ;;
+            /*) T3_NEXT_URL="$(t3_url_origin "$T3_CUR_URL")$T3_LOC" ;;
+            *)
+              case "\${T3_LOC%%/*}" in
+                *:*) printf 'Refusing unsafe redirect from %s.\\n' "$T3_CUR_URL" >&2; exit 1 ;;
+                *)
+                  T3_CUR_NO_Q="\${T3_CUR_URL%%\\?*}"
+                  T3_NEXT_URL="\${T3_CUR_NO_Q%/*}/$T3_LOC"
+                  ;;
+              esac
+              ;;
+          esac
+          T3_CUR_URL="$T3_NEXT_URL"
+          ;;
+        *)
+          printf 'Failed to download %s (HTTP %s).\\n' "$T3_CUR_URL" "\${T3_CODE:-unknown}" >&2
+          exit 1
+          ;;
+      esac
+    done
+  }
+  t3_sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{ print tolower($1) }'
+    elif command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 "$1" | awk '{ print tolower($1) }'
+    else
+      printf 'Remote host needs sha256sum or shasum to verify %s.\\n' "$T3_ARCHIVE" >&2
+      exit 1
     fi
   }
+  t3_lookup_checksum() {
+    awk -v target="$1" '
+      {
+        sub(/\\r$/, "")
+        line = $0
+        sub(/^[ \\t]+/, "", line)
+        sub(/[ \\t]+$/, "", line)
+        if (length(line) > 65) {
+          hex = substr(line, 1, 64)
+          sep = substr(line, 65, 1)
+          if (hex !~ /[^0-9a-fA-F]/ && (sep == " " || sep == "\\t")) {
+            rest = substr(line, 65)
+            sub(/^[ \\t]+\\*?/, "", rest)
+            if (rest == target) {
+              hex = tolower(hex)
+              if (found != "" && found != hex) { conflict = 1 }
+              else { found = hex }
+            }
+          }
+        }
+      }
+      END {
+        if (conflict || found == "") exit 1
+        print found
+      }
+    ' "$2"
+  }
+  t3_pinned_digest() {
+    case "$1" in
+@@T3_TRUSTED_DIGESTS_CASE@@
+    esac
+  }
+  t3_verify_ed25519_sig() {
+    if ! command -v openssl >/dev/null 2>&1; then
+      printf 'Remote host needs openssl to verify the signature for %s.\\n' "$T3_ARCHIVE" >&2
+      exit 1
+    fi
+    if ! openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
+      printf 'Remote host openssl does not support Ed25519 -rawin verification (OpenSSL 3+ required); configure T3CODE_RELEASE_ARCHIVE_SHA256 for pinned verification of %s.\\n' "$T3_ARCHIVE" >&2
+      exit 1
+    fi
+    T3_SIG_BIN="$T3_STAGING/.sig.bin"
+    rm -f "$T3_SIG_BIN"
+    T3_SIG_SIZE="$(wc -c < "$2" | tr -d '[:space:]')"
+    if [ "$T3_SIG_SIZE" -eq 64 ]; then
+      cp "$2" "$T3_SIG_BIN"
+    else
+      T3_SIG_TEXT="$(tr -d ' \\t\\r\\n' < "$2")"
+      if printf '%s\\n' "$T3_SIG_TEXT" | awk 'END { exit !(NR == 1 && length($0) == 128 && $0 !~ /[^0-9a-fA-F]/) }'; then
+        T3_SIG_OCTAL="$(printf '%s' "$T3_SIG_TEXT" | awk '
+          BEGIN {
+            digits = "0123456789abcdef"
+            for (i = 0; i < 16; i++) h[substr(digits, i + 1, 1)] = i
+          }
+          {
+            s = tolower($0)
+            out = ""
+            for (i = 1; i <= length(s); i += 2) {
+              v = h[substr(s, i, 1)] * 16 + h[substr(s, i + 1, 1)]
+              out = out sprintf("\\\\%03o", v)
+            }
+            print out
+          }
+        ')"
+        printf "$T3_SIG_OCTAL" > "$T3_SIG_BIN"
+      else
+        printf '%s' "$T3_SIG_TEXT" | openssl base64 -d -A > "$T3_SIG_BIN" 2>/dev/null || {
+          printf 'Invalid signature encoding for %s.\\n' "$T3_ARCHIVE" >&2
+          exit 1
+        }
+      fi
+    fi
+    if [ "$(wc -c < "$T3_SIG_BIN" | tr -d '[:space:]')" -ne 64 ]; then
+      printf 'Invalid signature length for %s.\\n' "$T3_ARCHIVE" >&2
+      exit 1
+    fi
+    for T3_PUBKEY_B64 in $T3_TRUSTED_PUBLIC_KEYS; do
+      printf '%s\\n%s\\n%s\\n' '-----BEGIN PUBLIC KEY-----' "$T3_PUBKEY_B64" '-----END PUBLIC KEY-----' > "$T3_STAGING/.pubkey.pem"
+      if openssl pkeyutl -verify -pubin -inkey "$T3_STAGING/.pubkey.pem" -rawin -in "$1" -sigfile "$T3_SIG_BIN" >/dev/null 2>&1; then
+        return 0
+      fi
+    done
+    printf 'Signature verification failed for %s.\\n' "$T3_ARCHIVE" >&2
+    exit 1
+  }
+  t3_extract_github_digests() {
+    awk -v target_tag="$2" -v target_file="$3" -v sums_file="@@T3_RELEASE_CHECKSUMS_FILE@@" '
+      function skip_ws(   c) {
+        while (pos <= len) {
+          c = substr(src, pos, 1)
+          if (c == " " || c == "\\t" || c == "\\r" || c == "\\n") pos++
+          else break
+        }
+      }
+      function parse_string(   out, c, esc, uhex) {
+        if (substr(src, pos, 1) != "\\"") { err = 1; return 0 }
+        pos++
+        out = ""
+        while (pos <= len) {
+          c = substr(src, pos, 1)
+          pos++
+          if (c == "\\"") { tok_str = out; return 1 }
+          if (c == "\\\\") {
+            if (pos > len) { err = 1; return 0 }
+            esc = substr(src, pos, 1)
+            pos++
+            if (esc == "\\"" || esc == "\\\\" || esc == "/") out = out esc
+            else if (esc == "b") out = out "\\b"
+            else if (esc == "f") out = out "\\f"
+            else if (esc == "n") out = out "\\n"
+            else if (esc == "r") out = out "\\r"
+            else if (esc == "t") out = out "\\t"
+            else if (esc == "u") {
+              uhex = substr(src, pos, 4)
+              if (length(uhex) != 4 || uhex ~ /[^0-9a-fA-F]/) { err = 1; return 0 }
+              out = out "\\\\u" uhex
+              pos += 4
+            } else { err = 1; return 0 }
+          } else {
+            out = out c
+          }
+        }
+        err = 1
+        return 0
+      }
+      function parse_primitive(   start, c) {
+        start = pos
+        while (pos <= len) {
+          c = substr(src, pos, 1)
+          if (c == "," || c == "}" || c == "]" || c == " " || c == "\\t" || c == "\\r" || c == "\\n") break
+          pos++
+        }
+        tok_prim = substr(src, start, pos - start)
+        if (tok_prim == "true" || tok_prim == "false" || tok_prim == "null") return 1
+        if (tok_prim ~ /^-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?$/) return 1
+        err = 1
+        return 0
+      }
+      function parse_array(ctx,   c) {
+        pos++
+        skip_ws()
+        if (substr(src, pos, 1) == "]") { pos++; return 1 }
+        while (pos <= len && !err) {
+          if (!parse_value(ctx == "assets" ? "asset" : "skip")) return 0
+          skip_ws()
+          c = substr(src, pos, 1)
+          if (c == ",") { pos++; skip_ws() }
+          else if (c == "]") { pos++; return 1 }
+          else { err = 1; return 0 }
+        }
+        err = 1
+        return 0
+      }
+      function parse_object(ctx,   key, vtype, a_name, a_digest, d, c) {
+        pos++
+        skip_ws()
+        a_name = ""
+        a_digest = ""
+        if (substr(src, pos, 1) == "}") { pos++; return 1 }
+        while (pos <= len && !err) {
+          if (!parse_string()) return 0
+          key = tok_str
+          skip_ws()
+          if (substr(src, pos, 1) != ":") { err = 1; return 0 }
+          pos++
+          if (ctx == "root") {
+            if (key == "tag_name") {
+              vtype = parse_value("skip")
+              if (vtype == "string") {
+                saw_tag = 1
+                if (tok_str == target_tag) tag_ok = 1
+              }
+            } else if (key == "draft") {
+              vtype = parse_value("skip")
+              if (vtype == "primitive" && tok_prim == "true") is_draft = 1
+            } else if (key == "assets") {
+              parse_value("assets")
+            } else {
+              parse_value("skip")
+            }
+          } else if (ctx == "asset") {
+            if (key == "name") {
+              vtype = parse_value("skip")
+              if (vtype == "string") a_name = tok_str
+            } else if (key == "digest") {
+              vtype = parse_value("skip")
+              if (vtype == "string") a_digest = tok_str
+            } else {
+              parse_value("skip")
+            }
+          } else {
+            parse_value("skip")
+          }
+          if (err) return 0
+          skip_ws()
+          c = substr(src, pos, 1)
+          if (c == ",") { pos++; skip_ws() }
+          else if (c == "}") { pos++; break }
+          else { err = 1; return 0 }
+        }
+        if (ctx == "asset" && substr(a_digest, 1, 7) == "sha256:") {
+          d = substr(a_digest, 8)
+          if (length(d) == 64 && d !~ /[^0-9a-fA-F]/) {
+            d = tolower(d)
+            if (a_name == target_file) {
+              if (archive_digest != "" && archive_digest != d) conflict = 1
+              else archive_digest = d
+            } else if (a_name == sums_file) {
+              if (sums_digest != "" && sums_digest != d) conflict = 1
+              else sums_digest = d
+            }
+          }
+        }
+        return !err
+      }
+      function parse_value(ctx,   c) {
+        skip_ws()
+        if (pos > len) { err = 1; return "" }
+        c = substr(src, pos, 1)
+        if (c == "\\"") { return parse_string() ? "string" : "" }
+        if (c == "{") { return parse_object(ctx) ? "object" : "" }
+        if (c == "[") { return parse_array(ctx) ? "array" : "" }
+        return parse_primitive() ? "primitive" : ""
+      }
+      { src = (NR == 1 ? $0 : src "\\n" $0) }
+      END {
+        len = length(src)
+        pos = 1
+        err = 0
+        saw_tag = 0
+        tag_ok = 0
+        is_draft = 0
+        conflict = 0
+        archive_digest = ""
+        sums_digest = ""
+        if (parse_value("root") != "object") exit 1
+        skip_ws()
+        if (err || pos <= len || is_draft || !saw_tag || !tag_ok || conflict || archive_digest == "") exit 1
+        print archive_digest " " sums_digest
+      }
+    ' "$1"
+  }
   t3_fetch "$T3_RELEASE_BASE_URL/v$T3_ARCHIVE_VERSION/SHA256SUMS" "$T3_STAGING/SHA256SUMS" @@T3_ARCHIVE_CHECKSUMS_SECONDS@@
-  t3_fetch "$T3_RELEASE_BASE_URL/v$T3_ARCHIVE_VERSION/$T3_ARCHIVE" "$T3_STAGING/$T3_ARCHIVE" @@T3_ARCHIVE_DOWNLOAD_SECONDS@@
-  T3_EXPECTED="$(grep " \\*\\{0,1\\}$T3_ARCHIVE$" "$T3_STAGING/SHA256SUMS" | cut -d' ' -f1)"
-  if command -v sha256sum >/dev/null 2>&1; then
-    T3_ACTUAL="$(sha256sum "$T3_STAGING/$T3_ARCHIVE" | cut -d' ' -f1)"
-  else
-    T3_ACTUAL="$(shasum -a 256 "$T3_STAGING/$T3_ARCHIVE" | cut -d' ' -f1)"
+  if ! T3_EXPECTED="$(t3_lookup_checksum "$T3_ARCHIVE" "$T3_STAGING/SHA256SUMS")"; then
+    printf 'Checksum entry missing or conflicting for %s.\\n' "$T3_ARCHIVE" >&2
+    exit 1
   fi
-  if [ -z "$T3_EXPECTED" ] || [ "$T3_ACTUAL" != "$T3_EXPECTED" ]; then
+  T3_TRUSTED_SHA256=""
+  if [ "$T3_TRUST_MODE" = "pinned" ]; then
+    T3_TRUSTED_SHA256="$(t3_pinned_digest "$T3_PLATFORM-$T3_ARCH")"
+    if [ -z "$T3_TRUSTED_SHA256" ] || [ "$T3_EXPECTED" != "$T3_TRUSTED_SHA256" ]; then
+      printf 'Checksum mismatch against trusted publisher digest for %s.\\n' "$T3_ARCHIVE" >&2
+      exit 1
+    fi
+  elif [ "$T3_TRUST_MODE" = "signature" ]; then
+    t3_fetch "$T3_RELEASE_BASE_URL/v$T3_ARCHIVE_VERSION/@@T3_RELEASE_CHECKSUMS_SIGNATURE_FILE@@" "$T3_STAGING/SHA256SUMS.sig" @@T3_ARCHIVE_CHECKSUMS_SECONDS@@
+    t3_verify_ed25519_sig "$T3_STAGING/SHA256SUMS" "$T3_STAGING/SHA256SUMS.sig"
+    T3_TRUSTED_SHA256="$T3_EXPECTED"
+  else
+    t3_fetch "@@T3_RELEASE_OFFICIAL_API_ORIGIN@@/repos/@@T3_RELEASE_REPOSITORY@@/releases/tags/v$T3_ARCHIVE_VERSION" "$T3_STAGING/release.json" @@T3_ARCHIVE_CHECKSUMS_SECONDS@@ metadata
+    if ! T3_META_DIGESTS="$(t3_extract_github_digests "$T3_STAGING/release.json" "v$T3_ARCHIVE_VERSION" "$T3_ARCHIVE")"; then
+      printf 'Trusted publisher digest missing or invalid for %s (for offline HTTPS mirrors, set T3CODE_RELEASE_ARCHIVE_SHA256 or T3CODE_RELEASE_PUBLIC_KEY).\\n' "$T3_ARCHIVE" >&2
+      exit 1
+    fi
+    T3_TRUSTED_SHA256="\${T3_META_DIGESTS%% *}"
+    T3_TRUSTED_SUMS_SHA256="\${T3_META_DIGESTS#* }"
+    if [ "$T3_TRUSTED_SUMS_SHA256" = "$T3_META_DIGESTS" ]; then
+      T3_TRUSTED_SUMS_SHA256=""
+    fi
+    if [ -n "$T3_TRUSTED_SUMS_SHA256" ]; then
+      T3_ACTUAL_SUMS_SHA256="$(t3_sha256_file "$T3_STAGING/SHA256SUMS")"
+      if [ "$T3_ACTUAL_SUMS_SHA256" != "$T3_TRUSTED_SUMS_SHA256" ]; then
+        printf 'SHA256SUMS digest mismatch against trusted publisher metadata for %s.\\n' "$T3_ARCHIVE" >&2
+        exit 1
+      fi
+    fi
+    if [ -z "$T3_TRUSTED_SHA256" ] || [ "$T3_EXPECTED" != "$T3_TRUSTED_SHA256" ]; then
+      printf 'Checksum mismatch against trusted publisher digest for %s.\\n' "$T3_ARCHIVE" >&2
+      exit 1
+    fi
+  fi
+  t3_fetch "$T3_RELEASE_BASE_URL/v$T3_ARCHIVE_VERSION/$T3_ARCHIVE" "$T3_STAGING/$T3_ARCHIVE" @@T3_ARCHIVE_DOWNLOAD_SECONDS@@
+  T3_ACTUAL="$(t3_sha256_file "$T3_STAGING/$T3_ARCHIVE")"
+  if [ -z "$T3_EXPECTED" ] || [ -z "$T3_TRUSTED_SHA256" ] || [ "$T3_ACTUAL" != "$T3_EXPECTED" ] || [ "$T3_ACTUAL" != "$T3_TRUSTED_SHA256" ]; then
     printf 'Checksum mismatch for %s.\\n' "$T3_ARCHIVE" >&2; exit 1
   fi
   tar -xzf "$T3_STAGING/$T3_ARCHIVE" -C "$T3_STAGING" --strip-components=1
-  rm -f "$T3_STAGING/$T3_ARCHIVE" "$T3_STAGING/SHA256SUMS"
+  rm -f "$T3_STAGING/$T3_ARCHIVE" "$T3_STAGING/SHA256SUMS" "$T3_STAGING/SHA256SUMS.sig" "$T3_STAGING/release.json" "$T3_STAGING/.headers" "$T3_STAGING/.pubkey.pem" "$T3_STAGING/.sig.bin"
   # Prove the binary runs here (libc, arch) before marking it ready, or every
   # later launch would exec a broken install instead of retrying.
   if ! "$T3_STAGING/sshcode" --version >/dev/null 2>&1; then
@@ -576,6 +1009,9 @@ exec "$T3_RUNTIME_DIR/sshcode" "$@"
 `;
 
 const REMOTE_LAUNCH_SCRIPT = `set -eu
+# sh -s executes complete commands as they arrive. Parse the entire launch before
+# running it, then exit without waiting for SSH to deliver EOF.
+{
 @@T3_NODE_ENV_SCRIPT@@
 STATE_KEY="$1"
 STATE_DIR="$HOME/.sshcode/ssh-launch/$STATE_KEY"
@@ -772,6 +1208,8 @@ if [ -z "$REMOTE_PORT" ]; then
   fi
 fi
 printf '{"remotePort":%s,"serverKind":"%s"}\\n' "$REMOTE_PORT" "\${REMOTE_MANAGED:-managed}"
+exit 0
+}
 `;
 
 const REMOTE_PAIRING_SCRIPT = `set -eu
@@ -833,6 +1271,33 @@ export class SshInvalidArchiveVersionError extends Schema.TaggedError<SshInvalid
 const EXACT_ARCHIVE_VERSION =
   /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
 
+export class SshInvalidReleaseBaseUrlError extends Schema.TaggedError<SshInvalidReleaseBaseUrlError>()(
+  "SshInvalidReleaseBaseUrlError",
+  { releaseBaseUrl: Schema.String, reason: Schema.String },
+) {
+  override get message(): string {
+    return `Unsafe t3 release base URL '${this.releaseBaseUrl}': ${this.reason}`;
+  }
+}
+
+export class SshInvalidArchiveDigestError extends Schema.TaggedError<SshInvalidArchiveDigestError>()(
+  "SshInvalidArchiveDigestError",
+  { platformKey: Schema.String, digest: Schema.String },
+) {
+  override get message(): string {
+    return `Invalid SHA-256 archive digest for '${this.platformKey}'.`;
+  }
+}
+
+export class SshInvalidReleasePublicKeyError extends Schema.TaggedError<SshInvalidReleasePublicKeyError>()(
+  "SshInvalidReleasePublicKeyError",
+  {},
+) {
+  override get message(): string {
+    return "Invalid trusted Ed25519 public key for t3 release verification.";
+  }
+}
+
 export class SshMissingRunnerError extends Schema.TaggedError<SshMissingRunnerError>()(
   "SshMissingRunnerError",
   {},
@@ -851,16 +1316,113 @@ export function buildRemoteT3RunnerScript(input?: RemoteT3RunnerOptions): string
   if (archiveVersion !== "" && !EXACT_ARCHIVE_VERSION.test(archiveVersion)) {
     throw new SshInvalidArchiveVersionError({ archiveVersion });
   }
-  // Strip the `/v<version>` the helper appends: the script builds URLs itself.
-  const releaseBaseUrl = cliReleaseDownloadBaseUrl("", input?.releaseBaseUrl ?? undefined).replace(
-    /\/v$/u,
-    "",
-  );
+  const env = input?.env ?? process.env;
+  const rawReleaseBaseUrl = input?.releaseBaseUrl ?? env[CLI_RELEASE_BASE_URL_ENV] ?? undefined;
+  let releaseBaseUrl: string;
+  try {
+    releaseBaseUrl = normalizeCliReleaseBaseUrl(rawReleaseBaseUrl);
+  } catch (error) {
+    throw new SshInvalidReleaseBaseUrlError({
+      releaseBaseUrl: rawReleaseBaseUrl ?? "",
+      reason: error instanceof CliReleaseOriginError ? error.message : "Invalid release base URL.",
+    });
+  }
+  const releaseOrigin = new URL(releaseBaseUrl).origin;
+  const releaseIsOfficial = isGitHubCliReleaseBaseUrl(releaseBaseUrl) ? "1" : "0";
+
+  let singlePinnedDigest: string | undefined;
+  const pinnedDigestCases: Array<string> = [];
+  const hasExplicitDigests =
+    input?.trustedArchiveDigests !== undefined && input.trustedArchiveDigests !== null;
+  if (hasExplicitDigests) {
+    const entries = Object.entries(input.trustedArchiveDigests).sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    for (const [platformKey, rawDigest] of entries) {
+      if (rawDigest === undefined) continue;
+      if (!(CLI_ARCHIVE_PLATFORM_KEYS as ReadonlyArray<string>).includes(platformKey)) {
+        throw new SshInvalidArchiveDigestError({ platformKey, digest: rawDigest });
+      }
+      const normalized = normalizeSha256Hex(rawDigest);
+      if (normalized === null) {
+        throw new SshInvalidArchiveDigestError({ platformKey, digest: rawDigest });
+      }
+      pinnedDigestCases.push(`      ${platformKey}) printf '%s' '${normalized}' ;;`);
+    }
+    if (pinnedDigestCases.length === 0) {
+      throw new SshInvalidArchiveDigestError({ platformKey: "*", digest: "" });
+    }
+  } else {
+    let envPin: ReturnType<typeof parseCliReleaseArchiveSha256Env>;
+    try {
+      envPin = parseCliReleaseArchiveSha256Env(env[CLI_RELEASE_ARCHIVE_SHA256_ENV]);
+    } catch {
+      throw new SshInvalidArchiveDigestError({
+        platformKey: CLI_RELEASE_ARCHIVE_SHA256_ENV,
+        digest: env[CLI_RELEASE_ARCHIVE_SHA256_ENV] ?? "",
+      });
+    }
+    if (envPin?.kind === "single") {
+      singlePinnedDigest = envPin.sha256;
+    } else if (envPin?.kind === "by-platform") {
+      const entries = Object.entries(envPin.digests).sort(([a], [b]) => a.localeCompare(b));
+      for (const [platformKey, digest] of entries) {
+        if (digest !== undefined) {
+          pinnedDigestCases.push(`      ${platformKey}) printf '%s' '${digest}' ;;`);
+        }
+      }
+    }
+  }
+
+  let effectivePublicKeys: ReadonlyArray<string>;
+  try {
+    effectivePublicKeys = resolveEffectiveCliReleasePublicKeys({
+      normalizedBaseUrl: releaseBaseUrl,
+      explicitPublicKeys: input?.trustedPublicKeys,
+      envPublicKeyRaw: env[CLI_RELEASE_PUBLIC_KEY_ENV],
+    });
+  } catch {
+    throw new SshInvalidReleasePublicKeyError();
+  }
+  const validatedPublicKeyBodies: Array<string> = [];
+  for (const key of effectivePublicKeys) {
+    const parsed = parseEd25519PublicKeyPem(key);
+    if (parsed === null) {
+      throw new SshInvalidReleasePublicKeyError();
+    }
+    const body = parsed.pem.split("\n")[1];
+    if (body === undefined || body.length === 0) {
+      throw new SshInvalidReleasePublicKeyError();
+    }
+    validatedPublicKeyBodies.push(body);
+  }
+
+  const hasPinnedDigests = singlePinnedDigest !== undefined || pinnedDigestCases.length > 0;
+  const trustMode = hasPinnedDigests
+    ? "pinned"
+    : validatedPublicKeyBodies.length > 0
+      ? "signature"
+      : "github-api";
+  const trustedDigestsCase =
+    singlePinnedDigest !== undefined
+      ? `      *) printf '%s' '${singlePinnedDigest}' ;;`
+      : [...pinnedDigestCases, "      *) printf '' ;;"].join("\n");
+
   return stripTrailingNewlines(
     applyScriptPlaceholders(REMOTE_RUNNER_SCRIPT, {
       T3_NODE_SCRIPT_PATH: shellSingleQuote(nodeScriptPath),
       T3_ARCHIVE_VERSION: shellSingleQuote(archiveVersion),
       T3_RELEASE_BASE_URL: shellSingleQuote(releaseBaseUrl),
+      T3_RELEASE_ORIGIN: shellSingleQuote(releaseOrigin),
+      T3_RELEASE_IS_OFFICIAL: shellSingleQuote(releaseIsOfficial),
+      T3_TRUST_MODE: shellSingleQuote(trustMode),
+      T3_TRUSTED_PUBLIC_KEYS: shellSingleQuote(validatedPublicKeyBodies.join(" ")),
+      T3_TRUSTED_DIGESTS_CASE: trustedDigestsCase,
+      T3_RELEASE_MAX_REDIRECTS: String(CLI_RELEASE_MAX_REDIRECTS),
+      T3_RELEASE_OFFICIAL_API_ORIGIN: CLI_RELEASE_OFFICIAL_API_ORIGIN,
+      T3_RELEASE_REPOSITORY: CLI_RELEASE_REPOSITORY,
+      T3_RELEASE_CHECKSUMS_FILE: CLI_RELEASE_CHECKSUMS_FILE,
+      T3_RELEASE_CHECKSUMS_SIGNATURE_FILE: CLI_RELEASE_CHECKSUMS_SIGNATURE_FILE,
       T3_ARCHIVE_LOCK_WAIT_SECONDS: String(REMOTE_ARCHIVE_LOCK_WAIT_SECONDS),
       T3_ARCHIVE_DOWNLOAD_SECONDS: String(REMOTE_ARCHIVE_DOWNLOAD_SECONDS),
       T3_ARCHIVE_CHECKSUMS_SECONDS: String(REMOTE_ARCHIVE_CHECKSUMS_SECONDS),
@@ -912,6 +1474,24 @@ function buildRemoteLogTailScript(stateKey: string): string {
   });
 }
 
+const isSshInvalidReleaseBaseUrlError = Schema.is(SshInvalidReleaseBaseUrlError);
+const isSshInvalidArchiveDigestError = Schema.is(SshInvalidArchiveDigestError);
+const isSshInvalidReleasePublicKeyError = Schema.is(SshInvalidReleasePublicKeyError);
+const isSshInvalidArchiveVersionError = Schema.is(SshInvalidArchiveVersionError);
+
+// Configuration errors are actionable. Never reflect the invalid setting itself
+// in trace messages, since an accidentally pasted URL can contain credentials.
+function runnerSetupMessage(error: unknown): string {
+  if (isSshInvalidReleaseBaseUrlError(error))
+    return "Check the SSH release mirror. Use an HTTPS address without credentials, a query or a fragment.";
+  if (isSshInvalidArchiveDigestError(error))
+    return "Check the archive SHA-256 pin for the selected SSH release and platform.";
+  if (isSshInvalidReleasePublicKeyError(error))
+    return "Check the Ed25519 public key for the SSH release.";
+  if (isSshInvalidArchiveVersionError(error)) return "Choose an exact version for the SSH release.";
+  return "Could not prepare the SSH server. Check the runtime and release settings.";
+}
+
 export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemoteServer")(
   function* (
     target: DesktopSshEnvironmentTarget,
@@ -928,9 +1508,13 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
       ...sshRunnerLogFields(runner),
       stateKey,
     });
+    const stdin = yield* Effect.try({
+      try: () => buildRemoteLaunchScript(runner),
+      catch: (error) => new SshLaunchError({ message: runnerSetupMessage(error), stdout: "" }),
+    });
     const result = yield* runSshCommand(target, {
       remoteCommandArgs: ["sh", "-l", "-s", "--", stateKey],
-      stdin: buildRemoteLaunchScript(runner),
+      stdin,
       timeoutMs: isNodeScriptRunner(runner)
         ? REMOTE_LAUNCH_TIMEOUT_MS
         : REMOTE_ARCHIVE_LAUNCH_TIMEOUT_MS,
@@ -989,9 +1573,13 @@ export const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingT
     ...sshTargetLogFields(target),
     stateKey,
   });
+  const stdin = yield* Effect.try({
+    try: () => buildRemotePairingScript(stateKey, runner),
+    catch: (error) => new SshPairingError({ message: runnerSetupMessage(error), stdout: "" }),
+  });
   const result = yield* runSshCommand(target, {
     remoteCommandArgs: ["sh", "-s"],
-    stdin: buildRemotePairingScript(stateKey, runner),
+    stdin,
     // Pairing may be the first command on a cold remote, so it can install
     // the archive on the way.
     ...(isNodeScriptRunner(runner) ? {} : { timeoutMs: REMOTE_ARCHIVE_LAUNCH_TIMEOUT_MS }),

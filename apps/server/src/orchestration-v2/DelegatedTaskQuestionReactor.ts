@@ -99,13 +99,17 @@ const make = Effect.gen(function* () {
   ) {
     const parentThreadId = child.lineage.parentThreadId;
     if (parentThreadId === null || child.lineage.parentEnvironmentId !== undefined) return;
-    const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents", "runs"]);
     const { runs } = yield* projections.getThreadRecords(child.id, ["runs"]);
     const run =
       runs.find((run) => run.id === runId) ?? runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
     const taskId =
       run?.delegatedTaskId ??
       (child.forkedFrom?.type === "node" ? child.forkedFrom.nodeId : undefined);
+    if (taskId === undefined) return;
+    const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents", "runs"], {
+      subagentIds: [taskId],
+      activeRunsOnly: true,
+    });
     const task = parent.subagents.find(
       (candidate) =>
         candidate.origin === "app_owned" &&
@@ -141,7 +145,9 @@ const make = Effect.gen(function* () {
         // rollback, and a question wake would queue a new lead turn right after it.
         // The question still reaches the lead when its next turn ends.
         if (!["completed", "failed", "waiting"].includes(event.payload.status)) return;
-        const parent = yield* projections.getThreadRecords(event.threadId, ["subagents"]);
+        const parent = yield* projections.getThreadRecords(event.threadId, ["subagents"], {
+          unfinishedTaskRunId: event.payload.id,
+        });
         if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
         // A cancelled wait can switch to "always" after a live question
         // was suppressed. Recheck the pending request, not the current policy.
@@ -150,10 +156,8 @@ const make = Effect.gen(function* () {
           if (
             task.origin !== "app_owned" ||
             task.remote !== undefined ||
-            task.runId !== event.payload.id ||
             task.completionDelivery?.state === "disposed" ||
-            task.childThreadId === null ||
-            ["completed", "failed", "cancelled", "interrupted"].includes(task.status)
+            task.childThreadId === null
           ) {
             continue;
           }
@@ -196,7 +200,9 @@ const make = Effect.gen(function* () {
       const key = `${parentThreadId}:${event.payload.id}`;
       const messageId = MessageId.make(`message:delegated-task-question:${key}`);
       if (event.payload.status !== "pending" || request?.status !== "pending") {
-        const parent = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+        const parent = yield* projections.getThreadRecords(parentThreadId, ["runs"], {
+          activeRunsOnly: true,
+        });
         const queued = parent.runs.find(
           (run) => run.status === "queued" && run.userMessageId === messageId,
         );

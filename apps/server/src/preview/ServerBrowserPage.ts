@@ -18,7 +18,7 @@ import {
   type PreviewAutomationWaitForInput,
 } from "@t3tools/contracts";
 import { constVoid } from "effect/Function";
-import type { CDPSession, Locator, Page } from "playwright-core";
+import type { CDPSession, Frame, JSHandle, Locator, Page } from "playwright-core";
 import * as NodeCrypto from "node:crypto";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 
@@ -257,7 +257,389 @@ export const captureViewport = async (
   return data;
 };
 
-const captureSnapshot = async (input: {
+/*
+ * Playwright's tree prints the value of every input and textarea, whatever its
+ * role, and folds a field's value into other elements' names when they are
+ * labelled by it. Agents read this tree from tabs a person types into, so text
+ * a field hides on screen is hidden here too. Each frame's hidden fields are
+ * read before and after the tree, and every place the tree prints a value
+ * either read saw is masked. A value can still go A→C→A between the reads, so
+ * each frame also counts edits to its hidden fields from before the first read
+ * to after the second. When the reads or the count cannot vouch for the tree,
+ * it is captured once more and then withheld, never shown partly checked.
+ */
+const MASK = "••••••••";
+// Values this short also occur inside unrelated words, so they are masked only
+// where they stand alone.
+const MIN_INFIX_MASK_LENGTH = 4;
+const HIDDEN_FIELDS_READ_TIMEOUT_MS = 2_000;
+// What one snapshot checks. Past this the tree is withheld; values are never
+// shortened to fit.
+const HIDDEN_FIELD_LIMITS = { fields: 200, length: 8_192 };
+const TOO_MUCH_HIDDEN_TEXT = "the page has more hidden field text than a snapshot checks.";
+
+const withheldTree = (reason: string) =>
+  `(Accessibility tree withheld: ${reason} Take another snapshot.)`;
+
+/** The reads around a capture could not vouch for its tree; capture once more. */
+class HiddenFieldsUnsettled extends Error {}
+
+/**
+ * One frame's hidden fields in document order: password inputs, password fields
+ * a "show password" toggle revealed, and fields CSS masks. Empty ones count, so
+ * clearing a field reads as a change. Runs read-only on Playwright's
+ * shadow-piercing `input, textarea` match, and returns null past the limits
+ * without sending any value.
+ */
+const hiddenFieldValues = (
+  elements: ReadonlyArray<unknown>,
+  limits: { readonly fields: number; readonly length: number },
+) => {
+  const values: Array<string> = [];
+  for (const element of elements) {
+    const field = element as {
+      readonly type: string;
+      readonly value: string;
+      getAttribute(name: string): string | null;
+    };
+    const hidden =
+      field.type === "password" ||
+      /\b(?:current|new)-password\b/i.test(field.getAttribute("autocomplete") ?? "") ||
+      !/^(?:none)?$/.test(
+        (
+          globalThis as unknown as {
+            getComputedStyle(element: unknown): { getPropertyValue(name: string): string };
+          }
+        )
+          .getComputedStyle(field)
+          .getPropertyValue("-webkit-text-security"),
+      );
+    if (!hidden) continue;
+    const value = field.value;
+    if (values.length === limits.fields || value.length > limits.length) return null;
+    values.push(value);
+  }
+  return values;
+};
+
+type HiddenFieldRead = ReadonlyArray<string> | "overflow" | "unread";
+
+interface HiddenFieldEditCount {
+  stop(): number;
+}
+
+/**
+ * Counts `input` and `reset` events on one frame's hidden fields. Typing,
+ * pasting, autofill and Playwright's fill all send a composed `input` event,
+ * which reaches the window from any shadow root. `change` is left out: it also
+ * fires when a field typed into earlier loses focus. The count lives only in
+ * the handle this process holds: no value is kept, and nothing is added to the
+ * page's globals, DOM or prototypes. Edits a script makes without an event are
+ * not counted; the reads around the tree still catch those that stay.
+ */
+const HIDDEN_FIELD_EDIT_COUNT = `(() => {
+  const hiddenFieldValues = ${hiddenFieldValues.toString()};
+  const one = { fields: 1, length: Infinity };
+  const types = ["input", "reset"];
+  let edits = 0;
+  const onEdit = (event) => {
+    try {
+      const target = event.composedPath()[0];
+      const fields =
+        target?.localName === "form"
+          ? Array.from(target.elements)
+          : target?.localName === "input" || target?.localName === "textarea"
+            ? [target]
+            : [];
+      if (fields.some((field) => hiddenFieldValues([field], one)?.length !== 0)) edits++;
+    } catch {
+      edits++;
+    }
+  };
+  for (const type of types) window.addEventListener(type, onEdit, true);
+  return {
+    stop: () => {
+      for (const type of types) window.removeEventListener(type, onEdit, true);
+      return edits;
+    },
+  };
+})()`;
+
+/** Stops a count, returning its edits, or null when it was lost with its document. */
+const stopEditCount = async (count: JSHandle<HiddenFieldEditCount>) => {
+  const stopped = count
+    .evaluate((counter) => counter.stop())
+    .finally(() => count.dispose().catch(constVoid));
+  try {
+    return await withDeadline(
+      stopped,
+      HIDDEN_FIELDS_READ_TIMEOUT_MS,
+      () => new Error("Stopping the hidden field edit count timed out."),
+    );
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Starts counting hidden-field edits in every frame and returns a function that
+ * stops them all: each frame's edits, or null where a count was not running.
+ */
+const countHiddenFieldEdits = async (page: Page) => {
+  const counts = await Promise.all(
+    page.frames().map(async (frame) => {
+      let started: Promise<JSHandle<HiddenFieldEditCount>> | undefined;
+      try {
+        started = frame.evaluateHandle(HIDDEN_FIELD_EDIT_COUNT) as Promise<
+          JSHandle<HiddenFieldEditCount>
+        >;
+        const count = await withDeadline(
+          started,
+          HIDDEN_FIELDS_READ_TIMEOUT_MS,
+          () => new Error("Counting hidden field edits timed out."),
+        );
+        return [frame, count] as const;
+      } catch {
+        // A count that starts after its deadline must not keep listening.
+        void started?.then(stopEditCount, constVoid);
+        return [frame, undefined] as const;
+      }
+    }),
+  );
+  return async (): Promise<ReadonlyMap<Frame, number | null>> =>
+    new Map(
+      await Promise.all(
+        counts.map(
+          async ([frame, count]) =>
+            [frame, count === undefined ? null : await stopEditCount(count)] as const,
+        ),
+      ),
+    );
+};
+
+const readHiddenFields = async (page: Page): Promise<ReadonlyMap<Frame, HiddenFieldRead>> =>
+  new Map(
+    await Promise.all(
+      page.frames().map(async (frame): Promise<readonly [Frame, HiddenFieldRead]> => {
+        try {
+          const values = await withDeadline(
+            frame.locator("input, textarea").evaluateAll(hiddenFieldValues, HIDDEN_FIELD_LIMITS),
+            HIDDEN_FIELDS_READ_TIMEOUT_MS,
+            () => new Error("Reading hidden fields timed out."),
+          );
+          return [frame, values ?? "overflow"];
+        } catch {
+          // A page error can quote page state, so none of it is kept.
+          return [frame, "unread"];
+        }
+      }),
+    ),
+  );
+
+/** Whether multiset `a` is contained in multiset `b`. */
+const containedIn = (a: ReadonlyArray<string>, b: ReadonlyArray<string>) => {
+  const counts = new Map<string, number>();
+  for (const value of b) counts.set(value, (counts.get(value) ?? 0) + 1);
+  return a.every((value) => {
+    const count = counts.get(value) ?? 0;
+    counts.set(value, count - 1);
+    return count > 0;
+  });
+};
+
+/**
+ * The values to mask, or why the reads around a capture cannot vouch for its
+ * tree. Fields may appear, disappear or stop hiding between the reads: the
+ * tree then printed a value one of them saw. An edited value may have printed
+ * in a state neither read saw, and a missed read saw nothing, so neither
+ * capture is trusted.
+ */
+const hiddenValuesToMask = (
+  before: ReadonlyMap<Frame, HiddenFieldRead>,
+  after: ReadonlyMap<Frame, HiddenFieldRead>,
+  edits: ReadonlyMap<Frame, number | null>,
+):
+  | { readonly values: ReadonlyArray<string> }
+  | { readonly withheld: string; readonly retry: boolean } => {
+  const values = new Set<string>();
+  for (const frame of new Set([...before.keys(), ...after.keys()])) {
+    const first = before.get(frame) ?? [];
+    const second = after.get(frame) ?? [];
+    if (first === "overflow" || second === "overflow") {
+      return { withheld: TOO_MUCH_HIDDEN_TEXT, retry: false };
+    }
+    const edited = edits.get(frame) ?? null;
+    // A frame whose count did not start or was lost cannot vouch for its
+    // fields. That matters only where it has hidden fields.
+    if (
+      first === "unread" ||
+      second === "unread" ||
+      (edited === null && first.length + second.length > 0)
+    ) {
+      return { withheld: "a frame's password fields could not be checked.", retry: true };
+    }
+    if (
+      (edited !== null && edited > 0) ||
+      (!containedIn(first, second) && !containedIn(second, first))
+    ) {
+      return { withheld: "password fields changed while it was captured.", retry: true };
+    }
+    for (const value of [...first, ...second]) if (value) values.add(value);
+  }
+  if (values.size > HIDDEN_FIELD_LIMITS.fields) {
+    return { withheld: TOO_MUCH_HIDDEN_TEXT, retry: false };
+  }
+  return { values: [...values] };
+};
+
+/** How Playwright prints a field value: zero-width characters dropped, whitespace collapsed. */
+const asPrinted = (value: string) =>
+  value
+    .replace(/[\u200b\u00ad]/g, "")
+    .trim()
+    .replace(/\s+/g, " ");
+
+/** Playwright's double-quoted YAML escape. It maps characters one at a time. */
+const yamlEscaped = (text: string) => {
+  let escaped = "";
+  for (const character of text) {
+    const code = character.charCodeAt(0);
+    escaped +=
+      character === "\\" || character === '"'
+        ? `\\${character}`
+        : code < 0x20 || (code >= 0x7f && code <= 0x9f)
+          ? // Printed values hold no other named escapes: whitespace is collapsed.
+            character === "\b"
+            ? "\\b"
+            : `\\x${code.toString(16).padStart(2, "0")}`
+          : character;
+  }
+  return escaped;
+};
+
+/**
+ * Where a tree line holds page content. A line is `- key`, `- key:` or
+ * `- key: value`; a key is a role, an optional JSON-quoted name and bracketed
+ * attributes such as `[ref=e3]`, single-quoted as a whole when YAML needs it.
+ * Names and values are content; roles and attributes stay intact for the ref
+ * rewriting. An unrecognized shape counts as content throughout.
+ */
+const contentRanges = (line: string): ReadonlyArray<readonly [number, number]> => {
+  const start = /^\s*- /.exec(line)?.[0].length;
+  if (start === undefined) return [[0, line.length]];
+  let keyStart = start;
+  let keyEnd: number;
+  let rest: number;
+  if (line[start] === "'") {
+    // YAML doubles a quote inside a single-quoted key.
+    let close = line.indexOf("'", start + 1);
+    while (close !== -1 && line[close + 1] === "'") close = line.indexOf("'", close + 2);
+    if (close === -1) return [[start, line.length]];
+    keyStart = start + 1;
+    keyEnd = close;
+    rest = close + 1;
+  } else {
+    // An unquoted key never contains `: `, so the first one ends it.
+    const separator = line.indexOf(": ", start);
+    keyEnd = separator !== -1 ? separator : line.endsWith(":") ? line.length - 1 : line.length;
+    rest = keyEnd;
+  }
+  const ranges: Array<readonly [number, number]> = [];
+  const roleEnd = line.indexOf(" ", keyStart);
+  if (roleEnd !== -1 && roleEnd < keyEnd) {
+    const attributes = /^(?: \[[^\]\s]*\])*$/;
+    let nameEnd = -1;
+    if (line.startsWith(' "', roleEnd)) {
+      // The JSON string's closing quote is the first one no backslash escapes.
+      for (let at = roleEnd + 2; at < keyEnd; at++) {
+        if (line[at] === "\\") at++;
+        else if (line[at] === '"') {
+          nameEnd = at;
+          break;
+        }
+      }
+    }
+    if (nameEnd !== -1 && attributes.test(line.slice(nameEnd + 1, keyEnd))) {
+      ranges.push([roleEnd + 2, nameEnd]);
+    } else if (!attributes.test(line.slice(roleEnd, keyEnd))) {
+      ranges.push([roleEnd + 1, keyEnd]);
+    }
+  }
+  if (line.startsWith(": ", rest)) ranges.push([rest + 2, line.length]);
+  else if (rest < line.length && line.slice(rest) !== ":") ranges.push([rest, line.length]);
+  return ranges;
+};
+
+const standsAlone = (text: string, before: number, after: number) =>
+  [text[before], text[after]].every(
+    (character) => character === undefined || /[\s"]/.test(character),
+  );
+
+/**
+ * The first `limit` characters of `tree` with every printed form of `values`
+ * masked in its names and values. Plain text search, not a pattern built from
+ * the values, so nothing about them can surface in an error. A form that
+ * starts inside the limit is masked whole even where it crosses it.
+ */
+const maskTree = (tree: string, values: ReadonlyArray<string>, limit: number) => {
+  // Each form, and whether it must stand alone.
+  const forms = new Map<string, boolean>();
+  for (const value of values) {
+    const printed = asPrinted(value);
+    if (!printed) continue;
+    // Values print raw, YAML-escaped, or inside a JSON-quoted name whose key
+    // YAML may single-quote.
+    const json = JSON.stringify(printed).slice(1, -1);
+    for (const form of [printed, yamlEscaped(printed), json, json.replaceAll("'", "''")]) {
+      forms.set(form, printed.length < MIN_INFIX_MASK_LENGTH);
+    }
+  }
+  let longest = 0;
+  for (const form of forms.keys()) longest = Math.max(longest, form.length);
+  const text = tree.slice(0, limit + longest);
+  const end = Math.min(limit, text.length);
+  const hits: Array<readonly [number, number]> = [];
+  for (const [form, alone] of forms) {
+    for (let at = text.indexOf(form); at !== -1 && at < end; at = text.indexOf(form, at + 1)) {
+      if (!alone || standsAlone(text, at - 1, at + form.length)) hits.push([at, at + form.length]);
+    }
+  }
+  // Keep the parts of each hit inside its line's names and values.
+  const lineRanges = new Map<number, ReadonlyArray<readonly [number, number]>>();
+  const masked: Array<[number, number]> = [];
+  for (const [from, to] of hits) {
+    const lineStart = text.lastIndexOf("\n", from) + 1;
+    let ranges = lineRanges.get(lineStart);
+    if (!ranges) {
+      const lineEnd = text.indexOf("\n", lineStart);
+      ranges = contentRanges(text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd)).map(
+        ([start, stop]) => [lineStart + start, lineStart + stop] as const,
+      );
+      lineRanges.set(lineStart, ranges);
+    }
+    for (const [start, stop] of ranges) {
+      if (Math.max(start, from) < Math.min(stop, to)) {
+        masked.push([Math.max(start, from), Math.min(stop, to)]);
+      }
+    }
+  }
+  const merged: Array<[number, number]> = [];
+  for (const [from, to] of masked.sort((a, b) => a[0] - b[0])) {
+    const last = merged.at(-1);
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
+  }
+  let output = "";
+  let cursor = 0;
+  for (const [from, to] of merged) {
+    if (from >= end) break;
+    output += text.slice(cursor, from) + MASK;
+    cursor = to;
+  }
+  return output + text.slice(Math.min(cursor, end), end);
+};
+
+interface SnapshotInput {
   readonly page: Page;
   readonly cdp: CDPSession;
   readonly renderScale: number;
@@ -267,12 +649,13 @@ const captureSnapshot = async (input: {
   readonly consoleEntries: ReadonlyArray<PreviewAutomationConsoleEntry>;
   readonly networkEntries: ReadonlyArray<PreviewAutomationNetworkEntry>;
   readonly actionTimeline: PreviewAutomationSnapshot["actionTimeline"];
-}): Promise<PreviewAutomationSnapshot> => {
-  const viewport = input.page.viewportSize() ?? { width: 1280, height: 800 };
-  const scale = Math.min(1, MAX_SCREENSHOT_WIDTH / (viewport.width * input.renderScale));
-  const state = refsFor(input.page);
-  const generation = state.generation;
-  const navigation = state.navigation;
+}
+
+/** The page, tree and screenshot, with each frame's hidden fields read before and after them. */
+const captureBetweenReads = async (input: SnapshotInput, scale: number) => {
+  // Read before the tree too, so a field that stops hiding or disappears
+  // while Playwright walks the page still has its value masked.
+  const before = await readHiddenFields(input.page);
   const captures = [
     input.page.evaluate(SNAPSHOT_SCRIPT) as Promise<
       Pick<
@@ -303,6 +686,28 @@ const captureSnapshot = async (input: {
     await Promise.allSettled(captures);
     throw cause;
   });
+  const after = await readHiddenFields(input.page);
+  return { before, page, tree, data, after };
+};
+
+const captureSnapshot = async (
+  input: SnapshotInput,
+  lastAttempt: boolean,
+): Promise<PreviewAutomationSnapshot> => {
+  const viewport = input.page.viewportSize() ?? { width: 1280, height: 800 };
+  const scale = Math.min(1, MAX_SCREENSHOT_WIDTH / (viewport.width * input.renderScale));
+  const state = refsFor(input.page);
+  const generation = state.generation;
+  const navigation = state.navigation;
+  // The count runs from before the first read until after the second.
+  const stopCounting = await countHiddenFieldEdits(input.page);
+  const { before, page, tree, data, after } = await captureBetweenReads(input, scale).catch(
+    async (cause: unknown) => {
+      await stopCounting();
+      throw cause;
+    },
+  );
+  const edits = await stopCounting();
   if (state.generation !== generation) {
     if (state.navigation === navigation) throw new BrowserControlInterrupted();
     throw new ServerBrowserOperationError(
@@ -311,21 +716,36 @@ const captureSnapshot = async (input: {
       { navigationInterrupted: true },
     );
   }
+  const hidden = hiddenValuesToMask(before, after, edits);
+  if ("withheld" in hidden && hidden.retry && !lastAttempt) throw new HiddenFieldsUnsettled();
+  let shown: string;
+  try {
+    shown =
+      "withheld" in hidden
+        ? withheldTree(hidden.withheld)
+        : maskTree(tree, hidden.values, MAX_ACCESSIBILITY_TREE_LENGTH);
+  } catch {
+    // The error could quote the tree, so it is not passed on.
+    shown = withheldTree("its password fields could not be masked.");
+  }
   // Playwright refs identify DOM nodes. Keep them across observations, but remove
   // absent refs so a later action cannot target an element no longer observed.
   const nextRefs = new Map<string, string>();
-  const accessibilityTree = tree
-    .slice(0, MAX_ACCESSIBILITY_TREE_LENGTH)
-    .replace(/\[ref=((?:f\d+)?e\d+)\]/g, (_match, nativeRef: string) => {
+  const accessibilityTree = shown.replace(
+    /\[ref=((?:f\d+)?e\d+)\]/g,
+    (_match, nativeRef: string) => {
       const ref = `${generation}-${nativeRef}`;
       nextRefs.set(ref, nativeRef);
       return `[ref=${ref}]`;
-    });
+    },
+  );
   state.refs = nextRefs;
   return {
     ...page,
     accessibilityTree,
-    ...(tree.length > MAX_ACCESSIBILITY_TREE_LENGTH ? { truncated: true } : {}),
+    ...("values" in hidden && tree.length > MAX_ACCESSIBILITY_TREE_LENGTH
+      ? { truncated: true }
+      : {}),
     consoleEntries: [...input.consoleEntries],
     networkEntries: [...input.networkEntries],
     actionTimeline: [...input.actionTimeline],
@@ -338,13 +758,16 @@ const captureSnapshot = async (input: {
   };
 };
 
-/** Only an observation interrupted by navigation is safe to repeat internally. */
+/**
+ * Only an observation interrupted by navigation, or one whose hidden fields
+ * the reads around it could not vouch for, is safe to repeat internally.
+ */
 export const snapshot = async (input: Parameters<typeof captureSnapshot>[0]) => {
   try {
-    return await captureSnapshot(input);
+    return await captureSnapshot(input, false);
   } catch (cause) {
-    if (!navigationInterrupted(cause)) throw cause;
-    return captureSnapshot(input);
+    if (!navigationInterrupted(cause) && !(cause instanceof HiddenFieldsUnsettled)) throw cause;
+    return captureSnapshot(input, true);
   }
 };
 

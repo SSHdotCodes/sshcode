@@ -1,5 +1,12 @@
 import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
-import { NodeId, RunId, ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  MessageId,
+  NodeId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -7,9 +14,11 @@ import {
   compactOverviewDigest,
   overviewDigest,
   overviewSections,
+  overviewDigestByEnvironment,
   overviewSummaryPlainText,
 } from "./overviewDigest.ts";
 import { v2ThreadShell } from "./state/orchestrationV2TestFixtures.ts";
+import { resolveThreadLastActivityAt } from "./state/models.ts";
 
 const now = Date.parse("2026-12-07T03:00:00Z");
 const since = now - 60 * 60_000;
@@ -133,6 +142,16 @@ describe("overviewDigest", () => {
     ]);
     expect(overviewDigest([lead, child], since, now - 1).stuck).toEqual([]);
     expect(overviewDigest([lead], since, now).stuck).toEqual([]);
+    const building = {
+      ...lead,
+      currentStep: {
+        itemType: "command_execution",
+        detail: "build",
+        startedAt: ago(3),
+        running: true,
+      },
+    };
+    expect(overviewDigest([building, child], since, now).stuck).toEqual([]);
   });
 
   it("matches actual thread wait targets and their run rather than unrelated child chats", () => {
@@ -143,6 +162,12 @@ describe("overviewDigest", () => {
       status: "running",
       activeRunId: runId,
       blockedOnThreadWait: true,
+      currentStep: {
+        itemType: "dynamic_tool",
+        detail: "t3_thread_wait",
+        startedAt: ago(3),
+        running: true,
+      },
       overviewWaitTargets: [{ reference: delegatedTaskHandle(taskId), runId }],
       longRunningWork: { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 1 },
     });
@@ -158,6 +183,73 @@ describe("overviewDigest", () => {
     expect(
       overviewDigest([lead, { ...child, latestRunId: RunId.make("another") }], since, now).stuck,
     ).toEqual([]);
+  });
+
+  it.each([29, 30, 45, 2_280])(
+    "keeps an active command working after %i minutes without output in both lists",
+    (minutes) => {
+      const source = chat("train", {
+        activeRunId: runId,
+        status: "running",
+        latestRunStartedAt: ago(minutes + 1),
+        updatedAt: ago(minutes),
+        currentStep: {
+          itemType: "command_execution",
+          detail: "python3 train.py",
+          startedAt: ago(minutes),
+          running: true,
+        },
+      });
+      expect(
+        resolveThreadLastActivityAt({ source, updatedAt: DateTime.formatIso(source.updatedAt) }),
+      ).toBeNull();
+      const digest = overviewDigestByEnvironment(
+        [{ source, environmentId: EnvironmentId.make("test") }],
+        [],
+        since,
+        now,
+      );
+      expect(digest.stuck).toEqual([]);
+      expect(digest.working.map((row) => row.shell.id)).toEqual([source.id]);
+      expect(overviewSections(digest, 0).map((section) => section.count)).toEqual([0, 1, 0]);
+      expect(overviewDigest([source], since, now, new Set([source.id])).working).toEqual([]);
+    },
+  );
+
+  it("a completed command can go quiet, but a fresh message or active background task takes precedence", () => {
+    const silent = chat("build", {
+      activeRunId: runId,
+      status: "running",
+      updatedAt: ago(50),
+      latestRunStartedAt: ago(60),
+      currentStep: {
+        itemType: "command_execution",
+        detail: "build",
+        startedAt: ago(45),
+        running: false,
+      },
+    });
+    const activity = (source: OrchestrationV2ThreadShell) =>
+      resolveThreadLastActivityAt({ source, updatedAt: DateTime.formatIso(source.updatedAt) });
+    expect(overviewDigest([silent], since, now).stuck[0]?.kind).toBe("no-progress");
+    expect(Date.parse(activity(silent)!)).toBe(now - 45 * 60_000);
+    const background = {
+      ...silent,
+      pendingBackgroundTasks: [{ taskId: "train", kind: "command" as const }],
+    };
+    expect(overviewDigest([background], since, now).stuck).toEqual([]);
+    expect(activity(background)).toBeNull();
+    const fresh = {
+      ...silent,
+      latestVisibleMessage: {
+        id: MessageId.make("progress"),
+        role: "assistant" as const,
+        text: "Built.",
+        updatedAt: ago(2),
+      },
+    };
+    expect(overviewDigest([fresh], since, now).stuck).toEqual([]);
+    expect(Date.parse(activity(fresh)!)).toBe(now - 2 * 60_000);
   });
 
   it("flags lack of output at thirty minutes only when there is no live background work", () => {

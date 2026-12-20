@@ -5,6 +5,10 @@ import {
   ServerSettingsError,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import * as Cause from "effect/Cause";
+import * as Exit from "effect/Exit";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -47,6 +51,18 @@ export const MAX_UNCHANGED_REFRESH_INTERVALS = 6;
 export const ERROR_RECHECK_WAITS_MS: ReadonlyArray<number> = [30_000, 120_000, 600_000];
 
 const inError = (snapshot: ServerProvider) => snapshot.status === "error";
+
+/**
+ * Why a status check was asked for. `explicit` comes from a client or agent,
+ * `background` from the registry's usage poll; the timer splits into its plain
+ * `periodic` wait and the `recheck` of a provider left in `error`.
+ */
+type RefreshReason = "startup" | "explicit" | "background" | "periodic" | "recheck" | "sign-in";
+
+// Each `refreshSnapshot` span carries `provider.refresh.slot`, a number that
+// tells sources apart within one server run without naming any of them, so
+// traces can separate one provider's overlapping checks from parallel ones.
+let refreshSlots = 0;
 
 interface SignInFileFingerprint {
   readonly path: string;
@@ -112,7 +128,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
   /** Runs after status publication, on the same refresh cadence and with the same cancellation. */
-  readonly checkUsageLimits?: Effect.Effect<ServerProviderUsageLimits>;
+  readonly checkUsageLimits?: Effect.Effect<ServerProviderUsageLimits | undefined>;
   readonly enrichSnapshot?: (input: {
     readonly settings: Settings;
     readonly snapshot: ServerProvider;
@@ -130,6 +146,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   Scope.Scope | ProviderHost.ProviderHost
 > {
   const host = yield* ProviderHost.ProviderHost;
+  const refreshSlot = ++refreshSlots;
   const refreshSemaphore = yield* Semaphore.make(1);
   const changesPubSub = yield* Effect.acquireRelease(
     PubSub.unbounded<ServerProvider>(),
@@ -144,6 +161,51 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const settingsRef = yield* Ref.make(initialSettings);
   const enrichmentFiberRef = yield* Ref.make<Fiber.Fiber<void, unknown> | null>(null);
   const scope = yield* Effect.scope;
+  // Findings from the last `checkProvider` run (pre-enrichment) and last
+  // published enrichment, so periodic unchanged-check backoff works even when
+  // `enrichSnapshot` adds version advisories or discovered models.
+  const lastProbedFindingsRef = yield* Ref.make<string | null>(null);
+  const lastEnrichedFindingsRef = yield* Ref.make<string | null>(null);
+  const lastRefreshCompletedAtRef = yield* Ref.make<number | null>(null);
+  // Periodic checks in a row that found nothing new.
+  const unchangedChecks = yield* Ref.make(0);
+  // Periodic checks in a row that failed or stayed in `error`.
+  const consecutivePeriodicFailures = yield* Ref.make(0);
+  // Checks made on their own because the provider was left in `error`.
+  const errorRechecks = yield* Ref.make(0);
+  const refreshIntervalChanges = yield* Queue.sliding<void>(1);
+  // Bumped whenever settings, watched sign-in files, or caches are invalidated
+  // so a post-invalidation refresh never coalesces with an older in-flight one.
+  const refreshEpochRef = yield* Ref.make(0);
+  type RefreshKind = "startup" | "background" | "explicit";
+  type InFlightRefresh = {
+    readonly epoch: number;
+    readonly kind: RefreshKind;
+    readonly probe: number;
+    readonly completion: Deferred.Deferred<ServerProvider, ServerSettingsError>;
+  };
+  const inFlightRefreshRef = yield* Ref.make<Option.Option<InFlightRefresh>>(Option.none());
+  // Numbers this source's checks for `provider.refresh.probe`; callers that
+  // join a check report the number of the one they joined.
+  let refreshProbes = 0;
+  const inFlightUsageRef = yield* Ref.make<
+    Option.Option<{
+      readonly generation: number;
+      readonly completion: Deferred.Deferred<ServerProvider>;
+    }>
+  >(Option.none());
+  // The provider is in use or was asked about: check at the plain interval
+  // again. Only the first sign after a quiet spell restarts the wait, so steady
+  // use cannot keep postponing the next check.
+  const resumePlainInterval = Effect.all([
+    Ref.getAndSet(unchangedChecks, 0),
+    Ref.getAndSet(consecutivePeriodicFailures, 0),
+  ]).pipe(
+    Effect.flatMap(([unchanged, failures]) =>
+      unchanged > 0 || failures > 0 ? Queue.offer(refreshIntervalChanges, undefined) : Effect.void,
+    ),
+    Effect.asVoid,
+  );
   const signInFileSystem =
     input.signInFiles !== undefined
       ? Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem))
@@ -202,7 +264,97 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       return;
     }
     yield* PubSub.publish(changesPubSub, snapshotToPublish);
+    const enrichedFindings = snapshotFindings(snapshotToPublish);
+    const previousEnriched = yield* Ref.getAndSet(lastEnrichedFindingsRef, enrichedFindings);
+    if (previousEnriched !== null && previousEnriched !== enrichedFindings) {
+      yield* resumePlainInterval;
+    }
   });
+
+  const runUsageLimitsProbe = (expectedGeneration: number): Effect.Effect<ServerProvider> => {
+    const checkUsageLimits = input.checkUsageLimits;
+    if (!checkUsageLimits) {
+      return Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot));
+    }
+    return Effect.suspend(() =>
+      Ref.get(snapshotStateRef).pipe(
+        Effect.flatMap((currentState) => {
+          if (
+            !currentState.snapshot.enabled ||
+            currentState.enrichmentGeneration !== expectedGeneration
+          ) {
+            return Effect.succeed(currentState.snapshot);
+          }
+          return Ref.modify(
+            inFlightUsageRef,
+            (
+              inFlight,
+            ): readonly [
+              { readonly owner: boolean; readonly completion: Deferred.Deferred<ServerProvider> },
+              Option.Option<{
+                readonly generation: number;
+                readonly completion: Deferred.Deferred<ServerProvider>;
+              }>,
+            ] => {
+              if (Option.isSome(inFlight) && inFlight.value.generation === expectedGeneration) {
+                return [{ owner: false, completion: inFlight.value.completion }, inFlight];
+              }
+              const completion = Deferred.makeUnsafe<ServerProvider>();
+              return [
+                { owner: true, completion },
+                Option.some({ generation: expectedGeneration, completion }),
+              ];
+            },
+          ).pipe(
+            Effect.flatMap(({ owner, completion }) => {
+              if (!owner) {
+                return Deferred.await(completion);
+              }
+              const run = checkUsageLimits.pipe(
+                Effect.flatMap((probed) =>
+                  probed === undefined
+                    ? Effect.void
+                    : Effect.gen(function* () {
+                        yield* rebaselineSignInFiles(
+                          (yield* Ref.get(snapshotStateRef)).snapshot.enabled,
+                        );
+                        const next = yield* Ref.modify(snapshotStateRef, (state) => {
+                          if (state.enrichmentGeneration !== expectedGeneration) {
+                            return [null, state] as const;
+                          }
+                          const limits = resolveUsageLimitsAfterProbe({
+                            published: state.snapshot.usageLimits,
+                            probed,
+                          });
+                          const nextSnapshot = withUsageLimits(state.snapshot, limits);
+                          return nextSnapshot === state.snapshot
+                            ? ([null, state] as const)
+                            : ([nextSnapshot, { ...state, snapshot: nextSnapshot }] as const);
+                        });
+                        if (next !== null) yield* PubSub.publish(changesPubSub, next);
+                      }),
+                ),
+                Effect.ignoreCause({ log: true }),
+                Effect.andThen(
+                  Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
+                ),
+                Effect.onExit((exit) =>
+                  Ref.update(inFlightUsageRef, (current) =>
+                    Option.isSome(current) && current.value.completion === completion
+                      ? Option.none()
+                      : current,
+                  ).pipe(Effect.andThen(Deferred.done(completion, exit))),
+                ),
+              );
+              return Effect.forkIn(run, scope, { startImmediately: true }).pipe(
+                Effect.andThen(Deferred.await(completion)),
+              );
+            }),
+          );
+        }),
+      ),
+    );
+  };
 
   const restartSnapshotEnrichment = Effect.fn("restartSnapshotEnrichment")(function* (
     settings: Settings,
@@ -220,39 +372,37 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       return;
     }
 
-    const usageLimits = input.checkUsageLimits?.pipe(
-      Effect.flatMap((probed) =>
-        Effect.gen(function* () {
-          yield* rebaselineSignInFiles((yield* Ref.get(snapshotStateRef)).snapshot.enabled);
-          const next = yield* Ref.modify(snapshotStateRef, (state) => {
-            if (state.enrichmentGeneration !== generation) return [null, state] as const;
-            const limits = resolveUsageLimitsAfterProbe({
-              published: state.snapshot.usageLimits,
-              probed,
-            });
-            const nextSnapshot = withUsageLimits(state.snapshot, limits);
-            return nextSnapshot === state.snapshot
-              ? ([null, state] as const)
-              : ([nextSnapshot, { ...state, snapshot: nextSnapshot }] as const);
-          });
-          if (next !== null) yield* PubSub.publish(changesPubSub, next);
-        }),
-      ),
-    );
+    const ignoreNonInterrupt = <A, E>(effect: Effect.Effect<A, E>) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Provider snapshot enrichment failed", {
+                cause: Cause.pretty(cause),
+              }),
+        ),
+        Effect.asVoid,
+      );
+    const usageLimits = input.checkUsageLimits
+      ? runUsageLimitsProbe(generation).pipe(Effect.asVoid)
+      : undefined;
     const fiber = yield* Effect.all(
       [
-        usageLimits?.pipe(Effect.ignoreCause({ log: true })) ?? Effect.void,
-        input
-          .enrichSnapshot?.({
-            settings,
-            snapshot,
-            getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
-            publishSnapshot: (nextSnapshot) => publishEnrichedSnapshot(generation, nextSnapshot),
-          })
-          .pipe(Effect.ignoreCause({ log: true })) ?? Effect.void,
+        usageLimits ? ignoreNonInterrupt(usageLimits) : Effect.void,
+        input.enrichSnapshot
+          ? ignoreNonInterrupt(
+              input.enrichSnapshot({
+                settings,
+                snapshot,
+                getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
+                publishSnapshot: (nextSnapshot) =>
+                  publishEnrichedSnapshot(generation, nextSnapshot),
+              }),
+            )
+          : Effect.void,
       ],
       { concurrency: "unbounded", discard: true },
-    ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
+    ).pipe(ignoreNonInterrupt, Effect.forkIn(scope));
 
     yield* Ref.set(enrichmentFiberRef, fiber);
   });
@@ -284,6 +434,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     }
 
     const probedSnapshot = yield* input.checkProvider;
+    // The result is fixed now. A refresh from a subscriber to this publication
+    // must not join the old check while its enrichment fiber is starting.
+    yield* Ref.update(refreshEpochRef, (epoch) => epoch + 1);
+    yield* Ref.set(lastProbedFindingsRef, snapshotFindings(probedSnapshot));
+    yield* Ref.set(lastRefreshCompletedAtRef, yield* Clock.currentTimeMillis);
     yield* rebaselineSignInFiles(probedSnapshot.enabled);
     const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
       snapshotStateRef,
@@ -296,8 +451,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         const previous = state.snapshot.auth;
         const differs = (a: string | undefined, b: string | undefined) =>
           a !== undefined && b !== undefined && a !== b;
-        // Limits read without a workspace cannot be attributed to a new one.
+        // Limits read without a workspace cannot be attributed to a new one,
+        // and signing out must clear the previous account's usage reading.
         const switchedAccount =
+          (previous.status === "authenticated" &&
+            probedSnapshot.auth.status === "unauthenticated") ||
           differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
           (probedSnapshot.auth.workspaceId !== undefined &&
             probedSnapshot.auth.workspaceId !== previous.workspaceId);
@@ -335,11 +493,6 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
     return nextSnapshot;
   });
-  // Periodic checks in a row that found nothing new.
-  const unchangedChecks = yield* Ref.make(0);
-  // Checks made on their own because the provider was left in `error`.
-  const errorRechecks = yield* Ref.make(0);
-  const refreshIntervalChanges = yield* Queue.sliding<void>(1);
   const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
     refreshSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -354,15 +507,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         return next;
       }),
     );
-  // The provider is in use or was asked about: check at the plain interval
-  // again. Only the first sign after a quiet spell restarts the wait, so steady
-  // use cannot keep postponing the next check.
-  const resumePlainInterval = Ref.getAndSet(unchangedChecks, 0).pipe(
-    Effect.flatMap((unchanged) =>
-      unchanged > 0 ? Queue.offer(refreshIntervalChanges, undefined) : Effect.void,
-    ),
-    Effect.asVoid,
-  );
+
+  const invalidate = Ref.update(refreshEpochRef, (epoch) => epoch + 1).pipe(Effect.asVoid);
 
   /**
    * Runtime usage updates arrive between probes. They patch only
@@ -391,9 +537,90 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       }
     });
 
-  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* () {
-    const nextSettings = yield* input.getSettings;
-    return yield* applySnapshot(nextSettings, { forceRefresh: true });
+  // Reserving a shared check and starting its worker must happen together.
+  // Closing the picker can cancel a waiter, never strand other callers on a
+  // completion whose worker hasn't started. The worker belongs to the provider.
+  const startOrJoin = Effect.fnUntraced(function* (kind: RefreshKind) {
+    const currentEpoch = yield* Ref.get(refreshEpochRef);
+    type RefreshDecision = {
+      readonly action: "join" | "wait-and-retry" | "run";
+      readonly probe: number;
+      readonly completion: Deferred.Deferred<ServerProvider, ServerSettingsError>;
+    };
+    const decision = yield* Ref.modify(
+      inFlightRefreshRef,
+      (inFlight): readonly [RefreshDecision, Option.Option<InFlightRefresh>] => {
+        if (Option.isSome(inFlight)) {
+          const { probe, completion } = inFlight.value;
+          const needsFreshCheck = kind === "explicit" && inFlight.value.kind === "background";
+          return inFlight.value.epoch === currentEpoch && !needsFreshCheck
+            ? [{ action: "join", probe, completion }, inFlight]
+            : [{ action: "wait-and-retry", probe, completion }, inFlight];
+        }
+        const completion = Deferred.makeUnsafe<ServerProvider, ServerSettingsError>();
+        const probe = ++refreshProbes;
+        return [
+          { action: "run", probe, completion },
+          Option.some({ epoch: currentEpoch, kind, probe, completion }),
+        ];
+      },
+    );
+    if (decision.action === "run") {
+      const run = input.getSettings.pipe(
+        Effect.flatMap((nextSettings) => applySnapshot(nextSettings, { forceRefresh: true })),
+        Effect.onExit((exit) =>
+          Ref.update(inFlightRefreshRef, (current) =>
+            Option.isSome(current) && current.value.completion === decision.completion
+              ? Option.none()
+              : current,
+          ).pipe(Effect.andThen(Deferred.done(decision.completion, exit))),
+        ),
+      );
+      yield* Effect.forkIn(run, scope, { startImmediately: true, uninterruptible: false });
+    }
+    return decision;
+  }, Effect.uninterruptible);
+
+  // A picker or Settings refresh can share startup or another explicit check.
+  // If a timer, file watcher or usage poll started first, follow it with one
+  // fresh check. These internal passes can bypass the registry's own queue.
+  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* (reason: RefreshReason) {
+    const kind: RefreshKind = reason === "startup" || reason === "explicit" ? reason : "background";
+    yield* Effect.annotateCurrentSpan({
+      "provider.refresh.slot": refreshSlot,
+      "provider.refresh.reason": reason,
+    });
+    let retriedInterruptedCheck = false;
+    for (let waits = 0; ; waits += 1) {
+      const decision = yield* startOrJoin(kind);
+      if (decision.action !== "wait-and-retry") {
+        // `waits` counts checks this caller sat out first: a stale or
+        // background check it could not share, or a joined one interrupted.
+        yield* Effect.annotateCurrentSpan({
+          "provider.refresh.outcome": decision.action === "run" ? "ran" : "joined",
+          "provider.refresh.probe": decision.probe,
+          "provider.refresh.waits": waits,
+        });
+      }
+      if (decision.action === "join") {
+        // Account changes can interrupt the owner of a shared probe. A caller
+        // that only joined that probe still needs one check of its own.
+        const result = yield* Effect.exit(Deferred.await(decision.completion));
+        if (Exit.isSuccess(result)) return result.value;
+        if (!retriedInterruptedCheck && Cause.hasInterruptsOnly(result.cause)) {
+          retriedInterruptedCheck = true;
+          continue;
+        }
+        return yield* Effect.failCause(result.cause);
+      }
+      if (decision.action === "wait-and-retry") {
+        // Invalidation may come from logout, which interrupts the older check.
+        // Its interrupted result does not cancel the new account's probe.
+        yield* Deferred.await(decision.completion).pipe(Effect.ignoreCause());
+        continue;
+      }
+      return yield* Deferred.await(decision.completion);
+    }
   });
 
   if (signInFingerprintsRef !== undefined && readSignInFingerprints !== undefined) {
@@ -410,7 +637,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         previous.length === next.length &&
         previous.every((fingerprint, index) => fingerprint.path === next[index]?.path);
       if (previous !== null && samePaths && !sameSignInFileFingerprints(previous, next)) {
-        yield* refreshSnapshot().pipe(Effect.ignoreCause({ log: true }));
+        yield* invalidate;
+        yield* refreshSnapshot("sign-in").pipe(Effect.ignoreCause({ log: true }));
       }
     });
     yield* Stream.fromEffectSchedule(pollSignInFiles, Schedule.spaced("30 seconds")).pipe(
@@ -420,11 +648,19 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     );
   }
 
-  const periodicRefresh = Effect.gen(function* () {
-    const before = snapshotFindings((yield* Ref.get(snapshotStateRef)).snapshot);
-    const next = yield* refreshSnapshot();
-    yield* Ref.update(unchangedChecks, (unchanged) =>
-      snapshotFindings(next) === before ? unchanged + 1 : 0,
+  const periodicRefresh = Effect.fnUntraced(function* (reason: "periodic" | "recheck") {
+    const beforeProbed = yield* Ref.get(lastProbedFindingsRef);
+    const result = yield* refreshSnapshot(reason).pipe(Effect.result);
+    if (result._tag === "Failure") {
+      yield* Ref.update(consecutivePeriodicFailures, (failures) => failures + 1);
+      return yield* result.failure;
+    }
+    const next = result.success;
+    const afterProbed = yield* Ref.get(lastProbedFindingsRef);
+    const unchanged = beforeProbed !== null && afterProbed !== null && beforeProbed === afterProbed;
+    yield* Ref.update(unchangedChecks, (count) => (unchanged ? count + 1 : 0));
+    yield* Ref.update(consecutivePeriodicFailures, (failures) =>
+      inError(next) ? failures + 1 : 0,
     );
   });
 
@@ -470,67 +706,112 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   }
 
   yield* Stream.runForEach(input.streamSettings, (nextSettings) =>
-    applySnapshot(nextSettings).pipe(Effect.andThen(resumePlainInterval)),
+    invalidate.pipe(
+      Effect.andThen(applySnapshot(nextSettings)),
+      Effect.andThen(resumePlainInterval),
+    ),
   ).pipe(Effect.forkScoped);
 
   yield* Effect.forever(
     Effect.all([
       getRefreshInterval,
       Ref.get(unchangedChecks),
+      Ref.get(consecutivePeriodicFailures),
       Ref.get(snapshotStateRef),
       Ref.get(errorRechecks),
+      Ref.get(lastRefreshCompletedAtRef),
+      Clock.currentTimeMillis,
     ]).pipe(
-      Effect.flatMap(([refreshInterval, unchanged, state, rechecks]) => {
-        const intervalMs = Duration.toMillis(Duration.fromInputUnsafe(refreshInterval));
-        const plainWaitMs =
-          intervalMs <= 0
-            ? 60_000
-            : intervalMs * Math.min(2 ** unchanged, MAX_UNCHANGED_REFRESH_INTERVALS);
-        const errorWaitMs =
-          intervalMs > 0 && inError(state.snapshot) && mayCheckOnTimer(state.snapshot)
-            ? ERROR_RECHECK_WAITS_MS[rechecks]
-            : undefined;
-        const recheckError = errorWaitMs !== undefined && errorWaitMs <= plainWaitMs;
-        const waitMs = recheckError ? errorWaitMs : plainWaitMs;
-        // Races the wait against a settings change or a sign of use, not a timeout.
-        return Effect.raceFirst(
-          Effect.sleep(Duration.millis(waitMs)).pipe(Effect.as(true)),
-          Queue.take(refreshIntervalChanges).pipe(Effect.as(false)),
-        ).pipe(
-          Effect.flatMap((intervalElapsed) =>
-            !intervalElapsed
-              ? Ref.set(unchangedChecks, 0)
-              : recheckError
-                ? Ref.update(errorRechecks, (count) => count + 1).pipe(
-                    Effect.andThen(periodicRefresh),
-                  )
-                : intervalMs > 0
-                  ? hasProviderStatusDemand.pipe(
-                      Effect.flatMap((shouldRefresh) =>
-                        shouldRefresh ? periodicRefresh : Effect.void,
-                      ),
-                    )
-                  : Effect.void,
-          ),
-        );
-      }),
+      Effect.flatMap(
+        ([refreshInterval, unchanged, failures, state, rechecks, lastCompletedAt, nowMs]) => {
+          const intervalMs = Duration.toMillis(Duration.fromInputUnsafe(refreshInterval));
+          const backoffSteps = Math.max(unchanged, failures);
+          const plainWaitMs =
+            intervalMs <= 0
+              ? 60_000
+              : intervalMs * Math.min(2 ** backoffSteps, MAX_UNCHANGED_REFRESH_INTERVALS);
+          const elapsedSinceRefresh =
+            lastCompletedAt === null ? 0 : Math.max(0, nowMs - lastCompletedAt);
+          const remainingPlainWaitMs =
+            intervalMs > 0 && elapsedSinceRefresh > 0 && elapsedSinceRefresh < plainWaitMs
+              ? Math.max(1, plainWaitMs - elapsedSinceRefresh)
+              : plainWaitMs;
+          const errorWaitMs =
+            intervalMs > 0 && inError(state.snapshot) && mayCheckOnTimer(state.snapshot)
+              ? ERROR_RECHECK_WAITS_MS[rechecks]
+              : undefined;
+          const recheckError = errorWaitMs !== undefined && errorWaitMs <= remainingPlainWaitMs;
+          const waitMs = recheckError ? errorWaitMs : remainingPlainWaitMs;
+          // Races the wait against a settings change or a sign of use, not a timeout.
+          return Effect.raceFirst(
+            Effect.sleep(Duration.millis(waitMs)).pipe(Effect.as(true)),
+            Queue.take(refreshIntervalChanges).pipe(Effect.as(false)),
+          ).pipe(
+            Effect.flatMap((intervalElapsed) => {
+              if (!intervalElapsed) {
+                return Effect.all([
+                  Ref.set(unchangedChecks, 0),
+                  Ref.set(consecutivePeriodicFailures, 0),
+                ]).pipe(Effect.asVoid);
+              }
+              if (recheckError) {
+                return Ref.update(errorRechecks, (count) => count + 1).pipe(
+                  Effect.andThen(periodicRefresh("recheck")),
+                );
+              }
+              if (intervalMs <= 0) {
+                return Effect.void;
+              }
+              return Effect.gen(function* () {
+                const latestCompletedAt = yield* Ref.get(lastRefreshCompletedAtRef);
+                const now = yield* Clock.currentTimeMillis;
+                // If an explicit or sign-in refresh completed while the timer was
+                // sleeping, skip firing a redundant periodic check immediately.
+                if (
+                  latestCompletedAt !== null &&
+                  latestCompletedAt !== lastCompletedAt &&
+                  now - latestCompletedAt < plainWaitMs
+                ) {
+                  return;
+                }
+                const shouldRefresh = yield* hasProviderStatusDemand;
+                if (shouldRefresh) {
+                  yield* periodicRefresh("periodic");
+                }
+              });
+            }),
+          );
+        },
+      ),
       Effect.ignoreCause({ log: true }),
     ),
   ).pipe(Effect.forkScoped);
 
   const initialCheck = host.initialProbeReady
-    ? host.initialProbeReady.pipe(Effect.andThen(refreshSnapshot()))
-    : applySnapshot(initialSettings, { forceRefresh: true });
+    ? host.initialProbeReady.pipe(Effect.andThen(refreshSnapshot("startup")))
+    : refreshSnapshot("startup");
   yield* initialCheck.pipe(Effect.ignoreCause({ log: true }), Effect.forkScoped);
 
   return {
     resolveMaintenance: input.resolveMaintenance,
     getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
-    refresh: refreshSnapshot().pipe(
+    refresh: refreshSnapshot("explicit").pipe(
       Effect.tap(() => resumePlainInterval),
       Effect.tapError(Effect.logError),
       Effect.orDie,
     ),
+    refreshBackground: refreshSnapshot("background").pipe(
+      Effect.tapError(Effect.logError),
+      Effect.orDie,
+    ),
+    ...(input.checkUsageLimits === undefined
+      ? {}
+      : {
+          refreshUsageLimits: Ref.get(snapshotStateRef).pipe(
+            Effect.flatMap((state) => runUsageLimitsProbe(state.enrichmentGeneration)),
+          ),
+        }),
+    invalidate,
     applyUsageLimits,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);

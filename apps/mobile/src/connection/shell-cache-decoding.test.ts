@@ -24,6 +24,54 @@ import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 const encodeCanonical = Schema.encodeSync(Schema.fromJsonString(StoredOrchestrationShellSnapshot));
 
 describe("first screen shell cache", () => {
+  it.effect("one running command keeps every other chat in the preview and offline list", () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("active-host");
+      const currentStep = {
+        itemType: "command_execution",
+        running: true,
+        detail: "make",
+        startedAt: v2ThreadShell.updatedAt,
+      };
+      const snapshot = {
+        ...v2ShellSnapshot,
+        threads: [
+          { ...v2ThreadShell, pinnedAt: v2ThreadShell.createdAt },
+          { ...v2ThreadShell, id: ThreadId.make("working"), currentStep },
+          {
+            ...v2ThreadShell,
+            id: ThreadId.make("preparing"),
+            currentStep: { ...currentStep, startedAt: null },
+          },
+        ],
+      };
+      const stored = { schemaVersion: ORCHESTRATION_CACHE_SCHEMA_VERSION, environmentId, snapshot };
+      const raw = encodeCanonical(stored);
+      expect(JSON.parse(raw).snapshot.threads[1].currentStep.startedAt).toBe(
+        DateTime.formatIso(v2ThreadShell.updatedAt),
+      );
+      const full = yield* decodeStoredShellSnapshot(raw);
+      const preview = yield* decodeStoredShellPreview(
+        yield* encodeStoredShellPreview({
+          ...stored,
+          snapshot: firstScreenShellSnapshot(snapshot, environmentId),
+        }),
+      );
+      for (const result of [full, preview]) {
+        expect(result.snapshot.threads).toHaveLength(3);
+        expect(result.snapshot.threads.find((t) => t.id === "working")?.currentStep).toEqual(
+          currentStep,
+        );
+        expect(
+          result.snapshot.threads.find((t) => t.id === "preparing")?.currentStep?.startedAt,
+        ).toBeNull();
+        expect(result.snapshot.threads.find((t) => t.id === v2ThreadShell.id)?.pinnedAt).toEqual(
+          v2ThreadShell.createdAt,
+        );
+      }
+    }),
+  );
+
   it.effect("hydrates empty pull request lists in one pass from the full cache", () =>
     Effect.gen(function* () {
       const raw = encodeCanonical({

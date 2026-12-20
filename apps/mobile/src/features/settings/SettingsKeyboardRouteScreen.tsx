@@ -15,6 +15,7 @@ import {
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { SettingsChoiceRow } from "./components/SettingsChoiceRow";
 import { SettingsSection } from "./components/SettingsSection";
+import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 
 const ENTER_BEHAVIOR_OPTIONS: ReadonlyArray<{
   readonly behavior: ComposerEnterBehavior;
@@ -42,6 +43,9 @@ export function SettingsKeyboardRouteScreen() {
   const selectedBehavior = AsyncResult.isSuccess(preferencesResult)
     ? (preferencesResult.value.composerEnterBehavior ?? DEFAULT_COMPOSER_ENTER_BEHAVIOR)
     : null;
+  const autocorrectEnabled = AsyncResult.isSuccess(preferencesResult)
+    ? preferencesResult.value.composerAutocorrectEnabled !== false
+    : false;
 
   return (
     <View collapsable={false} className="flex-1 bg-sheet">
@@ -58,6 +62,19 @@ export function SettingsKeyboardRouteScreen() {
         contentContainerClassName="gap-3 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
+        {/* The typo fixer runs on iOS only (ComposerEditor, ComposerAutocorrectHost). */}
+        {Platform.OS === "ios" ? (
+          <SettingsSection title="Typing">
+            <SettingsSwitchRow
+              icon={{ ios: "textformat.abc.dottedunderline", android: "keyboard" }}
+              label="Fix typos as you type"
+              subtitle="Apple's autocorrect works as usual; this fixes the misspelled words it leaves, with a small model that never leaves this device and knows the words you use. Only letters change, never capitals or punctuation. Press Delete right after a fix, or tap the word, to undo it. The first use downloads the model, about 220 MB."
+              value={autocorrectEnabled}
+              disabled={!preferencesReady}
+              onValueChange={(enabled) => savePreferences({ composerAutocorrectEnabled: enabled })}
+            />
+          </SettingsSection>
+        ) : null}
         <SettingsSection title="Send shortcut">
           {ENTER_BEHAVIOR_OPTIONS.map((option, index) => (
             <SettingsChoiceRow

@@ -474,11 +474,67 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         expect(yield* resolver.resolve(missingDir)).toBeNull();
         expect(calls).toEqual([]);
 
-        // Once the directory exists on disk, a refresh reaches git normally.
+        // A plain folder stays off git too; once it holds a repository, a refresh reaches git.
         yield* fileSystem.makeDirectory(missingDir);
+        expect(yield* resolver.resolve(missingDir, { refresh: true })).toBeNull();
+        expect(calls).toEqual([]);
+        yield* fileSystem.makeDirectory(path.join(missingDir, ".git"));
         expect(yield* resolver.resolve(missingDir, { refresh: true })).toBeNull();
         expect(calls).toEqual([["-C", missingDir, "rev-parse", "--show-toplevel"]]);
       }).pipe(Effect.provide(layerResolver));
     },
   );
+
+  it.effect("keeps minute sweeps over a plain folder off git and finds a new repository", () => {
+    const calls: Array<ReadonlyArray<string>> = [];
+    let rootPath = "";
+    const layerProcessRunner = Layer.succeed(ProcessRunner.ProcessRunner, {
+      run: (input) =>
+        Effect.sync(() => {
+          calls.push(input.args);
+          return {
+            stdout: input.args.includes("rev-parse")
+              ? `${rootPath}\n`
+              : "remote.origin.url\ngit@github.com:T3Tools/t3code.git\0",
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(0),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          };
+        }),
+    });
+    const layerResolver = Layer.effect(
+      RepositoryIdentityResolver.RepositoryIdentityResolver,
+      RepositoryIdentityResolver.make({ verifyDirectoryExists: true }),
+    ).pipe(Layer.provide(layerProcessRunner));
+
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const folder = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-repository-identity-plain-",
+      });
+      rootPath = folder;
+      const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+
+      // Background sweeps ask each minute; the negative entry expires each minute.
+      for (let minute = 0; minute < 10; minute += 1) {
+        expect(yield* resolver.resolve(folder)).toBeNull();
+        yield* TestClock.adjust(Duration.minutes(1));
+      }
+      expect(calls).toEqual([]);
+
+      // `git init` shows up no later than before: within the one-minute negative TTL.
+      yield* fileSystem.makeDirectory(path.join(folder, ".git"));
+      yield* TestClock.adjust(Duration.minutes(1));
+      expect((yield* resolver.resolve(folder))?.canonicalKey).toBe("github.com/t3tools/t3code");
+      expect(calls).toEqual([
+        ["-C", folder, "rev-parse", "--show-toplevel"],
+        ["-C", folder, ...listConfiguredUrls],
+      ]);
+    }).pipe(Effect.provide(Layer.merge(TestClock.layer(), layerResolver)));
+  });
 });

@@ -92,4 +92,31 @@ describe("foregroundNotificationBehavior", () => {
         .shouldShowBanner,
     ).toBe(true);
   });
+
+  it("suppresses foreground banners for a different or signed-out cloud account", () => {
+    expect(
+      foregroundNotificationBehavior(
+        notificationWithData({ userId: "account-a", environmentId: "env-1", threadId: "thread-2" }),
+        "/threads/env-1/thread-1",
+        isLive,
+        "account-b",
+      ).shouldShowBanner,
+    ).toBe(false);
+    expect(
+      foregroundNotificationBehavior(
+        notificationWithData({ userId: "account-a", environmentId: "env-1", threadId: "thread-2" }),
+        "/threads/env-1/thread-1",
+        isLive,
+        null,
+      ).shouldShowBanner,
+    ).toBe(false);
+    expect(
+      foregroundNotificationBehavior(
+        notificationWithData({ userId: "account-a", environmentId: "env-1", threadId: "thread-2" }),
+        "/threads/env-1/thread-1",
+        isLive,
+        "account-a",
+      ).shouldShowBanner,
+    ).toBe(true);
+  });
 });

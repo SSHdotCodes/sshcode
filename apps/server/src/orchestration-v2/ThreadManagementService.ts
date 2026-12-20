@@ -473,6 +473,7 @@ export interface ThreadManagementServiceShape {
     run: (
       accepted: boolean,
       checkAccepted: Effect.Effect<boolean, Orchestrator.OrchestratorDispatchError>,
+      acceptedSequence?: number,
     ) => Effect.Effect<A, E, R>,
     initialMessageCommandId?: CommandId,
   ) => Effect.Effect<A, E | Orchestrator.OrchestratorDispatchError, R>;
@@ -566,6 +567,9 @@ export interface ThreadManagementServiceShape {
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverCheckpointDelegation: Orchestrator.OrchestratorV2["Service"]["recoverCheckpointDelegation"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
+  readonly adoptSubagents?: Orchestrator.OrchestratorV2["Service"]["adoptSubagents"];
+  readonly subagentTakeoverSources?: Orchestrator.OrchestratorV2["Service"]["subagentTakeoverSources"];
+  readonly getSubagentOwnerThreadId?: Orchestrator.OrchestratorV2["Service"]["getSubagentOwnerThreadId"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
   readonly streamStoredEvents: Orchestrator.OrchestratorV2["Service"]["streamStoredEvents"];
   readonly streamStoredEventsFrom: Orchestrator.OrchestratorV2["Service"]["streamStoredEventsFrom"];
@@ -863,10 +867,13 @@ const make = Effect.gen(function* () {
     intakeLock.withLock(
       command.commandId,
       Effect.gen(function* () {
-        const accepted = (commandId: CommandId, type: OrchestrationV2ServerCommand["type"]) =>
+        const acceptedSequence = (
+          commandId: CommandId,
+          type: OrchestrationV2ServerCommand["type"],
+        ) =>
           Effect.gen(function* () {
             const receipt = yield* readDispatchReceipt({ commandId, type });
-            if (Option.isNone(receipt)) return false;
+            if (Option.isNone(receipt)) return undefined;
             if (receipt.value.threadId !== command.threadId || receipt.value.commandType !== type) {
               return yield* new Orchestrator.OrchestratorDispatchError({
                 commandId,
@@ -874,16 +881,20 @@ const make = Effect.gen(function* () {
                 cause: "Command ID belongs to another thread or command type.",
               });
             }
-            return receipt.value.status === "accepted";
+            return receipt.value.status === "accepted" ? receipt.value.resultSequence : undefined;
           });
-        const checkAccepted = accepted(command.commandId, command.type);
-        const claimed = yield* checkAccepted;
+        const checkReceipt = acceptedSequence(command.commandId, command.type);
+        const sequence = yield* checkReceipt;
         // Creating the chat can commit before its first message does.
         const complete =
-          claimed &&
+          sequence !== undefined &&
           (initialMessageCommandId === undefined ||
-            (yield* accepted(initialMessageCommandId, "message.dispatch")));
-        return yield* run(complete, checkAccepted);
+            (yield* acceptedSequence(initialMessageCommandId, "message.dispatch")) !== undefined);
+        return yield* run(
+          complete,
+          Effect.map(checkReceipt, (s) => s !== undefined),
+          complete ? sequence : undefined,
+        );
       }),
     );
 
@@ -1054,24 +1065,22 @@ const make = Effect.gen(function* () {
       const beforeSend =
         dispatchMode.type === "steer_active"
           ? Effect.void
-          : worktreeRestore
-              .restore(target.thread)
-              .pipe(
-                Effect.catch((cause) =>
-                  hasReceipt(input.commandId).pipe(
-                    Effect.flatMap((replayed) =>
-                      replayed
-                        ? Effect.void
-                        : Effect.fail(
-                            new ThreadManagementWorktreeRestoreError({
-                              threadId: input.threadId,
-                              cause,
-                            }),
-                          ),
-                    ),
+          : worktreeRestore.restore(target.thread).pipe(
+              Effect.catch((cause) =>
+                hasReceipt(input.commandId).pipe(
+                  Effect.flatMap((replayed) =>
+                    replayed
+                      ? Effect.void
+                      : Effect.fail(
+                          new ThreadManagementWorktreeRestoreError({
+                            threadId: input.threadId,
+                            cause,
+                          }),
+                        ),
                   ),
                 ),
-              );
+              ),
+            );
       const dispatched = yield* dispatch(
         {
           type: "message.dispatch",
@@ -1147,18 +1156,21 @@ const make = Effect.gen(function* () {
         delivery,
         ...(run.status === "queued" && input.creationSource === "mcp"
           ? {
-              queueNotice: queuedSendNotice(
-                projection.runs,
-                run,
-                yield* DateTime.now,
-                needsQueuedMessagesForNotice(projection.runs, run)
-                  ? (yield* getProjectThreadRecords(input, ["messages"], {
-                      messageIds: projection.runs
-                        .filter((item) => item.status === "queued")
-                        .map((item) => item.userMessageId),
-                    })).messages
-                  : projection.messages,
-              ),
+              queueNotice:
+                run.steerWhenLiveRunId !== undefined
+                  ? "Active turn is starting; will steer once live."
+                  : queuedSendNotice(
+                      projection.runs,
+                      run,
+                      yield* DateTime.now,
+                      needsQueuedMessagesForNotice(projection.runs, run)
+                        ? (yield* getProjectThreadRecords(input, ["messages"], {
+                            messageIds: projection.runs
+                              .filter((item) => item.status === "queued")
+                              .map((item) => item.userMessageId),
+                          })).messages
+                        : projection.messages,
+                    ),
             }
           : {}),
       };
@@ -1836,6 +1848,9 @@ const make = Effect.gen(function* () {
     getThreadEventSequence: orchestrator.getThreadEventSequence,
     recoverCheckpointDelegation: orchestrator.recoverCheckpointDelegation,
     recoverDelegatedTask: orchestrator.recoverDelegatedTask,
+    adoptSubagents: orchestrator.adoptSubagents,
+    subagentTakeoverSources: orchestrator.subagentTakeoverSources,
+    getSubagentOwnerThreadId: orchestrator.getSubagentOwnerThreadId,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
     streamStoredEvents: orchestrator.streamStoredEvents.pipe(Stream.mapEffect(enrichStored)),
     streamStoredEventsFrom: (input) =>

@@ -350,7 +350,8 @@ async function measureThreadCache(name: string, projection: OrchestrationV2Threa
     snapshot: { snapshotSequence: 500, projection },
   };
   const full = await Effect.runPromise(encodeThread(stored));
-  const compact = await Effect.runPromise(encodeStoredThreadSnapshot(stored));
+  const saved = await Effect.runPromise(encodeStoredThreadSnapshot(stored));
+  const compact = saved?.payload;
   if (compact === undefined) {
     console.log(`${name}: projection exceeds mobile cache budget`);
     return;
@@ -364,6 +365,13 @@ async function measureThreadCache(name: string, projection: OrchestrationV2Threa
   );
   sizes(`${name} full cache`, full);
   sizes(`${name} compact cache`, compact);
+  if (saved?.firstScreen) {
+    const first = saved.firstScreen;
+    sizes(`${name} first screen`, first);
+    await measure(`hydrate ${name} first screen`, () =>
+      Effect.runPromise(decodeStoredThreadSnapshot(first)),
+    );
+  }
   await measure(`encode ${name} full cache`, () => Effect.runPromise(encodeThread(stored)));
   await measure(`encode ${name} compact cache`, () =>
     Effect.runPromise(encodeStoredThreadSnapshot(stored)),

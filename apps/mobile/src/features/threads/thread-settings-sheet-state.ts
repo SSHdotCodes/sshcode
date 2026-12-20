@@ -2,6 +2,7 @@ import type { ModelOption, ProviderGroup } from "../../lib/modelOptions";
 import { parseModelRef } from "@t3tools/shared/modelRefs";
 export {
   favoriteModelOptions,
+  favoriteToFirst,
   planModelFavoriteToggle,
 } from "@t3tools/client-runtime/model-favorites";
 

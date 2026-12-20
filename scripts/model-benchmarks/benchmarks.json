@@ -5102,6 +5102,103 @@
           }
         }
       }
+    },
+    {
+      "id": "gemini-helium",
+      "label": "Gemini Helium",
+      "vendor": "Google",
+      "efforts": {
+        "xhigh": {
+          "outputTokensPerTask": {
+            "value": 165825.5572301254,
+            "variant": "Gemini Helium (Xhigh); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gemini-helium",
+            "asOf": "2026-12-19"
+          }
+        },
+        "high": {
+          "outputTokensPerTask": {
+            "value": 96987.55027481963,
+            "variant": "Gemini Helium (High); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gemini-helium-high",
+            "asOf": "2026-12-19"
+          }
+        },
+        "medium": {
+          "outputTokensPerTask": {
+            "value": 44276.58819733784,
+            "variant": "Gemini Helium (Medium); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gemini-helium-medium",
+            "asOf": "2026-12-19"
+          }
+        },
+        "low": {
+          "outputTokensPerTask": {
+            "value": 13916.261194670145,
+            "variant": "Gemini Helium (Low); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gemini-helium-low",
+            "asOf": "2026-12-19"
+          }
+        },
+        "minimal": {
+          "outputTokensPerTask": {
+            "value": 10838.018660853963,
+            "variant": "Gemini Helium (Minimal); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gemini-helium-minimal",
+            "asOf": "2026-12-19"
+          }
+        }
+      },
+      "outputTokensPerTask": {
+        "value": 165825.5572301254,
+        "variant": "Gemini Helium (Xhigh); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/gemini-helium",
+        "asOf": "2026-12-19"
+      }
+    },
+    {
+      "id": "mistral-5-0-flash",
+      "label": "Mistral 5 Flash",
+      "aliases": ["mistral-5-flash"],
+      "vendor": "Mistral",
+      "efforts": {
+        "max": {
+          "outputTokensPerTask": {
+            "value": 135457.9605154919,
+            "variant": "Mistral 5 Flash (Max); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/mistral-5-0-flash",
+            "asOf": "2026-12-19"
+          }
+        }
+      },
+      "outputTokensPerTask": {
+        "value": 135457.9605154919,
+        "variant": "Mistral 5 Flash (Max); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/mistral-5-0-flash",
+        "asOf": "2026-12-19"
+      }
+    },
+    {
+      "id": "mistral-5-0-nano",
+      "label": "Mistral 5 Nano",
+      "aliases": ["mistral-5-nano"],
+      "vendor": "Mistral",
+      "efforts": {
+        "max": {
+          "outputTokensPerTask": {
+            "value": 134368.54295909277,
+            "variant": "Mistral 5 Nano (Max); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/mistral-5-0-nano",
+            "asOf": "2026-12-19"
+          }
+        }
+      },
+      "outputTokensPerTask": {
+        "value": 134368.54295909277,
+        "variant": "Mistral 5 Nano (Max); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/mistral-5-0-nano",
+        "asOf": "2026-12-19"
+      }
     }
   ],
   "notFound": [

@@ -116,6 +116,12 @@ export class MobileStorage extends Context.Service<
       void,
       MobileSecureStorage.MobileSecureStorageError | MobileStorageEncodeError
     >;
+    readonly removeRecentThreadShortcutsForEnvironment: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<
+      void,
+      MobileSecureStorage.MobileSecureStorageError | MobileStorageEncodeError
+    >;
   }
 >()("@t3tools/mobile/persistence/MobileStorage") {}
 
@@ -248,6 +254,22 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     ),
   );
 
+  const removeRecentThreadShortcutsForEnvironment = Effect.fn(
+    "MobileStorage.removeRecentThreadShortcutsForEnvironment",
+  )(function* (environmentId: EnvironmentId) {
+    const current = yield* loadRecentThreadShortcuts;
+    const next = pipe(
+      current,
+      Arr.filter((thread) => thread.environmentId !== environmentId),
+    );
+    if (next.length === current.length) return;
+    if (next.length === 0) {
+      yield* secureStorage.removeItem(RECENT_THREAD_SHORTCUTS_KEY);
+      return;
+    }
+    yield* writeJson(RECENT_THREAD_SHORTCUTS_KEY, { threads: next });
+  });
+
   return MobileStorage.of({
     loadSavedConnections,
     saveConnection,
@@ -257,12 +279,12 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     loadAgentAwarenessRegistrationRecord,
     saveAgentAwarenessRegistrationRecord: (record) =>
       writeJson(AGENT_AWARENESS_REGISTRATION_KEY, record),
-    clearAgentAwarenessRegistrationRecord: secureStorage.setItem(
+    clearAgentAwarenessRegistrationRecord: secureStorage.removeItem(
       AGENT_AWARENESS_REGISTRATION_KEY,
-      "",
     ),
     loadRecentThreadShortcuts,
     saveRecentThreadShortcuts: (threads) => writeJson(RECENT_THREAD_SHORTCUTS_KEY, { threads }),
+    removeRecentThreadShortcutsForEnvironment,
   });
 });
 

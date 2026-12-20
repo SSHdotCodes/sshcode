@@ -914,8 +914,21 @@ it.effect(
           query.includes("sqlite_autoindex_orchestration_v2_projection_runs_1")
         )
           assert.match(plan, /runs_1 \(run_id=\?\)/, query);
-        if (query.includes("AND ordinal >"))
-          assert.match(plan, /runs_thread_ordinal_idx \(thread_id=\? AND ordinal>/, query);
+        if (query.includes("AND ordinal >")) {
+          // The dispatch index includes run_id, so SQLite can also answer the
+          // short tail directly from it. Both plans must seek by thread and ordinal.
+          const dispatchSeek =
+            /USING COVERING INDEX orchestration_v2_projection_runs_dispatch_idx \(thread_id=\? AND ordinal>/;
+          if (query.includes("INDEXED BY orchestration_v2_projection_runs_dispatch_idx")) {
+            assert.match(plan, dispatchSeek, query);
+          } else {
+            assert.isTrue(
+              dispatchSeek.test(plan) ||
+                /runs_thread_ordinal_idx \(thread_id=\? AND ordinal>/.test(plan),
+              query + "\n" + plan,
+            );
+          }
+        }
         if (
           query.includes("type = 'user_message'") &&
           query.includes("json_extract(payload_json, '$.messageId')") &&

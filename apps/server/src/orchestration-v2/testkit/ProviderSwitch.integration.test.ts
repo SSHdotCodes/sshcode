@@ -1472,6 +1472,126 @@ describe("orchestration v2 provider switching", () => {
     ),
   );
 
+  const AGY_MODEL_SELECTION = {
+    instanceId: ProviderInstanceId.make("antigravity"),
+    model: "gemini-test",
+  } satisfies ModelSelection;
+  const AGY_MEDIA_WARNING =
+    "\n⚠ agent executor error: generating and executing: resolving message[205] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n";
+
+  // A build before this one recorded agy's media-limit stop as a completed reply. Only the
+  // user's own next message leaves that session; nothing else is sent for the chat.
+  it.live.each([
+    { scenario: "the user's next message", reply: AGY_MEDIA_WARNING, fresh: true },
+    { scenario: "a quoted warning", reply: `agy said "${AGY_MEDIA_WARNING.trim()}"`, fresh: false },
+    { scenario: "another agent's message", reply: AGY_MEDIA_WARNING, fresh: false },
+  ] as const)(
+    "starts a fresh Antigravity session after a media-limit reply only for $scenario",
+    ({ scenario, reply, fresh }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("agy-media-limit");
+          const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const registry = ProviderAdapterRegistry.layerFromAdapters([
+            makeTestAdapter({
+              instanceId: AGY_MODEL_SELECTION.instanceId,
+              driver: ProviderDriverKind.make("antigravity"),
+              capabilities: AcpProviderCapabilitiesV2,
+              modelSelection: AGY_MODEL_SELECTION,
+              responseByRunOrdinal: { 1: "The agreed colour is red", 2: reply },
+              capturedTurns,
+              nativeThreadGeneration: yield* Ref.make(0),
+            }),
+          ]);
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            const send = (ordinal: number, fromUser = true) =>
+              orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`agy-media:${ordinal}`),
+                threadId,
+                messageId: MessageId.make(`agy-media:${ordinal}`),
+                createdBy: fromUser ? "user" : "agent",
+                creationSource: fromUser ? "web" : "mcp",
+                text: `Request ${ordinal}`,
+                attachments: [],
+                modelSelection: AGY_MODEL_SELECTION,
+                dispatchMode: { type: "start_immediately" },
+              });
+            const wait = (ordinal: number) =>
+              orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.ordinal === ordinal &&
+                    (event.payload.status === "completed" || event.payload.status === "failed"),
+                ),
+                Stream.runHead,
+                Effect.andThen(worker.drain()),
+              );
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("agy-media:create"),
+              threadId,
+              projectId,
+              createdBy: "user",
+              creationSource: "web",
+              title: "Media limit",
+              modelSelection: AGY_MODEL_SELECTION,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+            for (const ordinal of [1, 2]) {
+              yield* send(ordinal);
+              yield* wait(ordinal);
+            }
+            const stuck = yield* orchestrator.getThreadProjection(threadId);
+            // Recorded as a finished reply, with nothing sent on the chat's behalf.
+            assert.deepEqual(
+              stuck.runs.map((run) => run.status),
+              ["completed", "completed"],
+            );
+            yield* send(3, scenario !== "another agent's message");
+            yield* wait(3);
+            yield* send(4);
+            yield* wait(4);
+            const turns = yield* Ref.get(capturedTurns);
+            assert.equal(turns.length, 4);
+            const [first, , third, fourth] = turns;
+            assert.equal(third?.providerThreadId, first?.providerThreadId);
+            if (!fresh) {
+              assert.equal(third?.nativeThreadId, first?.nativeThreadId);
+              assert.equal(third?.text, "Request 3");
+              return;
+            }
+            assert.notEqual(third?.nativeThreadId, first?.nativeThreadId);
+            // The fresh session carries the chat's history and the user's request, once.
+            assert.include(third?.text, "The agreed colour is red");
+            assert.include(third?.text, "Request 3");
+            assert.equal(fourth?.nativeThreadId, third?.nativeThreadId);
+            assert.equal(fourth?.text, "Request 4");
+          }).pipe(
+            Effect.provide(
+              ProviderReplayHarness.layerWithRegistry(
+                {
+                  name: "agy-media-limit",
+                  runtimePolicyOverride: {
+                    cwd,
+                    approvalPolicy: "never",
+                    sandboxPolicy: { type: "readOnly" },
+                  },
+                },
+                registry,
+              ),
+            ),
+          );
+        }),
+      ),
+  );
+
   it.live.each([
     "a failed start",
     "work on another provider",

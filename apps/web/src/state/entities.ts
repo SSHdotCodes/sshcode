@@ -13,6 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import { turnWait, type TurnWait } from "@t3tools/shared/chatControls";
 import type { ScopedProjectRef, ScopedThreadRef, ServerConfig } from "@t3tools/contracts";
 import type { EnvironmentId, OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -191,6 +192,24 @@ export async function loadProjectThreadShells(ref: ScopedProjectRef) {
 
 export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | null {
   return useAtomValue(ref === null ? EMPTY_PROJECT_ATOM : environmentProjects.projectAtom(ref));
+}
+
+/**
+ * The chat's running turn while it only waits (see `turnWait`). Selects primitives, so the
+ * caller re-renders when the wait starts, ends or changes, not on every shell update.
+ */
+export function useThreadTurnWait(ref: ScopedThreadRef | null): TurnWait | null {
+  const atom =
+    ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref);
+  const waitOf = (shell: EnvironmentThreadShell | null) =>
+    shell === null ? null : turnWait(shell.source);
+  const subagents = useAtomValue(atom, (shell) => waitOf(shell)?.subagents ?? -1);
+  const endsAtMs = useAtomValue(atom, (shell) => waitOf(shell)?.endsAtMs ?? null);
+  const sinceMs = useAtomValue(atom, (shell) => waitOf(shell)?.sinceMs ?? null);
+  return useMemo(
+    () => (subagents < 0 ? null : { subagents, endsAtMs, sinceMs }),
+    [subagents, endsAtMs, sinceMs],
+  );
 }
 
 export function useThreadShell(

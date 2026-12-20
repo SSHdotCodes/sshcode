@@ -8,6 +8,7 @@ import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
+import { OrchestratorMcpService } from "./OrchestratorMcpService.ts";
 import * as ThreadMetadataMcp from "./ThreadMetadataMcpService.ts";
 
 const threadId = ThreadId.make("thread:metadata-caller");
@@ -30,6 +31,7 @@ function layerService(
   options?: { readonly failOnRecords?: boolean },
 ) {
   return ThreadMetadataMcp.layer.pipe(
+    Layer.provide(Layer.mock(OrchestratorMcpService)({})),
     Layer.provide(
       Layer.merge(
         Layer.mock(ThreadManagement.ThreadManagementService)({

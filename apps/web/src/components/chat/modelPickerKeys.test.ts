@@ -2,8 +2,10 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   modelPickerLegacySectionKey,
+  modelPickerMacAppKey,
   modelPickerModelKey,
   parseModelPickerLegacySectionKey,
+  parseModelPickerMacAppKey,
   parseModelPickerModelKey,
 } from "./modelPickerKeys";
 
@@ -27,5 +29,13 @@ describe("model picker item keys", () => {
     const key = modelPickerModelKey(instanceId, slug);
 
     expect(parseModelPickerModelKey(key)).toEqual({ instanceId, slug });
+  });
+
+  it("keeps the Skydive row apart from models and legacy sections", () => {
+    const key = modelPickerMacAppKey("skydive");
+    expect(parseModelPickerMacAppKey(key)).toBe("skydive");
+    expect(parseModelPickerModelKey(key)).toBeNull();
+    expect(parseModelPickerLegacySectionKey(key)).toBeNull();
+    expect(parseModelPickerMacAppKey(modelPickerLegacySectionKey("openai"))).toBeNull();
   });
 });

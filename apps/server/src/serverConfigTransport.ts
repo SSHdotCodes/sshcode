@@ -61,6 +61,9 @@ export const serverSettingsConfigUpdates = (changes: Stream.Stream<ServerSetting
       type: "settingsUpdated" as const,
       payload: { settings: redactServerSettingsForClient(settings) },
     })),
+    Stream.changesWith((previous, next) =>
+      NodeUtil.isDeepStrictEqual(previous.payload.settings, next.payload.settings),
+    ),
   );
 
 function compactProvider(provider: ServerProvider, previous?: ServerProvider): ServerProviderWire {

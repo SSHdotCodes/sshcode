@@ -9,7 +9,15 @@ import { unavailableGoogleLimits } from "@t3tools/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createModelPickerCatalog, resolveModelPickerFavorites } from "./modelPickerCatalog.ts";
-import { groupModelsByMaker, type ModelRouteRef } from "./modelMakers.ts";
+import {
+  defaultModelRoute,
+  modelPickerRowRoute,
+  rememberChosenModelRoute,
+  findMakerModel,
+  orderMakerModelsByUse,
+  groupModelsByMaker,
+  type ModelRouteRef,
+} from "./modelMakers.ts";
 
 function model(slug: string, extra: Partial<ServerProviderModel> = {}): ServerProviderModel {
   return { slug, name: slug, isCustom: false, capabilities: null, ...extra };
@@ -202,8 +210,21 @@ describe("model picker catalog", () => {
     expect(createModelPickerCatalog(sources(providers), { providers }).sources).toEqual([]);
   });
 
-  it.each(["claude-opus-5", "Claude Opus 5", "CLAUDE OPUS 5", "opus 5", "claude", "Anthropic"])(
-    "search finds an old model by its name, id or maker: %s",
+  it.each(["claude", "Anthropic", "claude opus"])(
+    "a broad search lists only the newest release: %s",
+    (search) => {
+      const old = model("claude-opus-5", { name: "Claude Opus 5" });
+      const providers = [provider("claudeAgent", "claudeAgent", [opus, old])];
+      const slugs = createModelPickerCatalog(sources(providers), { providers, search }).sources.map(
+        (source) => source.slug,
+      );
+      expect(slugs).toContain(opus.slug);
+      expect(slugs).not.toContain(old.slug);
+    },
+  );
+
+  it.each(["claude-opus-5", "Claude Opus 5", "CLAUDE OPUS 5", "opus 5"])(
+    "search finds an old model by its name or id: %s",
     (search) => {
       const old = model("claude-opus-5", { name: "Claude Opus 5" });
       const providers = [provider("claudeAgent", "claudeAgent", [opus, old])];
@@ -271,7 +292,7 @@ describe("model picker catalog", () => {
     ).toBeNull();
   });
 
-  it("lists Thinking Machines' newest Inkling generation and finds older ones by search", () => {
+  it("lists Thinking Machines' newest Inkling generation and finds older ones by name", () => {
     const providers = [
       provider("opencode", "opencode", [
         model("opencode/inkling-2-small-free", { name: "Inkling 2 Small Free" }),
@@ -288,7 +309,13 @@ describe("model picker catalog", () => {
         providers,
         search: "thinking machines",
       }).sources.map((source) => source.slug),
-    ).toHaveLength(4);
+    ).toEqual(["opencode/inkling-2-small-free"]);
+    expect(
+      createModelPickerCatalog(sources(providers), {
+        providers,
+        search: "inkling small",
+      }).sources.map((source) => source.slug),
+    ).toContain("openrouter/thinkingmachines/inkling-small");
     expect(
       createModelPickerCatalog(sources(providers), {
         providers,
@@ -504,7 +531,7 @@ describe("model picker catalog", () => {
     ).toEqual(current);
   });
 
-  it("files Gemini 3.1 Pro as old once a Gemini 4 Argon is listed, even under provider line families", () => {
+  it("files Gemini 3.1 Pro and 4 Argon as old once Gemini Carbon is listed, even under provider line families", () => {
     const providers = [
       provider("opencode", "opencode", [
         model("gemini-3.1-pro", { name: "Gemini 3.1 Pro Preview", family: "gemini:pro" }),
@@ -516,7 +543,22 @@ describe("model picker catalog", () => {
       createModelPickerCatalog(sources(providers), { providers }).sources.map(
         (source) => source.slug,
       ),
-    ).toEqual(["gemini-4", "gemini-4-carbon"]);
+    ).toEqual(["gemini-4-carbon"]);
+  });
+
+  it("files Gemini Hydrogen as old once Gemini Helium is listed", () => {
+    const providers = [
+      provider("antigravity", "antigravity", [
+        model("gemini-4-neon", { name: "Gemini Neon" }),
+        model("gemini-4-hydrogen", { name: "Gemini Hydrogen" }),
+        model("gemini-helium", { name: "Gemini Helium" }),
+      ]),
+    ];
+    expect(
+      createModelPickerCatalog(sources(providers), { providers }).sources.map(
+        (source) => source.slug,
+      ),
+    ).toEqual(["gemini-4-neon", "gemini-helium"]);
   });
 
   it("shows Muse's OpenCode routes beside Muse Code under one row", () => {
@@ -854,5 +896,202 @@ describe("model picker catalog", () => {
       before: { makers: 11, models: 33, routes: 169 },
       after: { makers: 10, models: 13, routes: 35 },
     });
+  });
+});
+
+describe("fresh harness releases", () => {
+  it.each([
+    ["codex", "gpt-84.6-astra"],
+    ["claudeAgent", "claude-estuary-88"],
+    ["grok", "grok-88.9"],
+    ["antigravity", "gemini-90-neon"],
+  ])("shows the native %s choice ahead of the manifest", (driver, slug) => {
+    const native = provider(driver, driver, [
+      model(slug, { name: "Official preview", capabilities: { contextWindow: 900000 } }),
+      model("ablative-987", { name: "Ablative" }),
+    ]);
+    const providers = [native];
+    const catalog = createModelPickerCatalog(sources(providers), { providers });
+    expect(catalog.sources.map((s) => s.slug)).toContain(slug);
+    expect(catalog.sources.map((s) => s.slug)).toContain("ablative-987");
+    expect(catalog.sources.find((s) => s.slug === slug)?.name).toBe("Official preview");
+  });
+});
+
+describe("a release in the picker", () => {
+  const vibe = provider(
+    "acpRegistry_mistral_vibe",
+    "acpRegistry",
+    [
+      model("mistral-large-4-0", { name: "Mistral Large 4" }),
+      model("mistral-5-0-flash", { name: "Mistral 5 Flash (Preview)" }),
+      model("mistral-5-0-nano", { name: "Mistral 5 Nano (Preview)" }),
+      model("zai-glm-5-3", { name: "GLM 5.3 (Mistral Hosted)" }),
+      model("zai-glm-5-3-flash", { name: "GLM 5.3 Flash (Mistral Hosted)" }),
+      model("deepseek-v4-1-flash-1017", { name: "DeepSeek V4.1 Flash (Mistral Hosted)" }),
+      model("glm-5-4", { name: "GLM 5.4 (Mistral Hosted)", isDefault: true }),
+      model("glm-5-3", { name: "glm-5-3" }),
+      model("deepseek-v4-1-flash", { name: "DeepSeek V4.1 Flash (Mistral Hosted)" }),
+      model("mistral-large-4", { name: "Mistral Large 4" }),
+    ],
+    { displayName: "Mistral Vibe" },
+  );
+  const route = (slug: string) => ref(vibe.instanceId, slug);
+  it("uses the picker alias for old Vibe snapshots even with the target selected or starred", () => {
+    for (const models of [vibe.models, vibe.models.toReversed()]) {
+      const providers = [{ ...vibe, models }];
+      const catalog = createModelPickerCatalog(sources(providers), {
+        providers,
+        selected: [
+          route("mistral-large-4-0"),
+          route("zai-glm-5-3"),
+          route("deepseek-v4-1-flash-1017"),
+        ],
+        favorites: [route("mistral-large-4-0")],
+        search: "glm",
+      });
+      const rows = catalog.groups.flatMap((group) => group.models);
+      expect(
+        rows
+          .filter((row) => row.makerId === "mistral")
+          .map((row) => [row.name, !!row.isPreview, row.routes[0]?.source.slug]),
+      ).toEqual([
+        ["Mistral 5 Flash", true, "mistral-5-0-flash"],
+        ["Mistral 5 Nano", true, "mistral-5-0-nano"],
+        ["Mistral Large 4", false, "mistral-large-4"],
+      ]);
+      for (const [id, label, slug] of [
+        ["zai-glm-5-3", "GLM 5.3", "glm-5-3"],
+        ["deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash", "deepseek-v4-1-flash"],
+        ["mistral-large-4-0", "Mistral Large 4", "mistral-large-4"],
+      ] as const) {
+        const row = findMakerModel(catalog.groups, route(id));
+        expect(row?.name).toBe(label);
+        expect(row?.routes.map((r) => r.source.slug)).toEqual([slug]);
+        expect(findMakerModel(catalog.groups, route(slug))).toBe(row);
+        expect(catalog.resolveFavorite(route(id))).toEqual(route(slug));
+      }
+      // GLM 5.4 retires GLM 5.3 Flash; only the selected GLM 5.3 stays beside it.
+      expect(rows.filter((row) => row.name.startsWith("GLM")).map((row) => row.name)).toEqual([
+        "GLM 5.4",
+        "GLM 5.3",
+      ]);
+      const named = createModelPickerCatalog(sources(providers), {
+        providers,
+        search: "glm 5.3 flash",
+      });
+      expect(named.groups.flatMap((group) => group.models).map((row) => row.name)).toContain(
+        "GLM 5.3 Flash",
+      );
+    }
+  });
+
+  it("prefers the configured Vibe target on fresh snapshots without losing the dated route or its star", () => {
+    const targets = new Map([
+      ["glm-5-3", "zai-glm-5-3"],
+      ["glm-5-4", "zai-glm-5-4"],
+      ["deepseek-v4-1-flash", "deepseek-v4-1-flash-1017"],
+      ["mistral-large-4", "mistral-large-4-0-8"],
+    ]);
+    const providers = [
+      {
+        ...vibe,
+        models: vibe.models.map((m) =>
+          targets.has(m.slug) ? { ...m, aliasFor: targets.get(m.slug)! } : m,
+        ),
+      },
+    ];
+    const options = sources(providers).map(({ instanceId, driver, instanceName, slug, name }) => ({
+      instanceId,
+      driver,
+      instanceName,
+      slug,
+      name,
+    }));
+    const catalog = createModelPickerCatalog(options, { providers });
+    for (const [alias, target] of targets) {
+      const row = findMakerModel(catalog.groups, route(alias));
+      expect(row?.routes.map((r) => r.source.slug)).toEqual([alias]);
+
+      expect(catalog.resolveFavorite(route(target))).toEqual(route(alias));
+    }
+    expect(catalog.groups.find((g) => g.maker.id === "mistral")?.models.map((m) => m.name)).toEqual(
+      ["Mistral 5 Flash", "Mistral 5 Nano", "Mistral Large 4"],
+    );
+  });
+
+  it("keeps a gateway's TEE route and dated and unversioned copies under the right releases", () => {
+    const providers = [
+      provider("opencode", "opencode", [
+        model("openrouter/deepseek/deepseek-v4.1-flash-1017:tee", {
+          name: "DeepSeek V4.1 Flash 1017",
+        }),
+        model("openrouter/deepseek/deepseek-v4.1-flash", { name: "DeepSeek V4.1 Flash" }),
+        model("deepseek/deepseek-flash", { name: "DeepSeek V4.1 Flash 1214" }),
+        model("openrouter/deepseek/deepseek-v4.1-pro:tee", { name: "DeepSeek V4.1 Pro" }),
+      ]),
+    ];
+    const [maker] = groupModelsByMaker(sources(providers));
+    expect(maker?.models.map((m) => m.name)).toEqual(["DeepSeek V4.1 Pro", "DeepSeek V4.1 Flash"]);
+    expect(maker?.models[1]?.routes).toHaveLength(3);
+    expect(maker?.models[1]?.routes.filter((r) => r.label.endsWith("TEE"))).toHaveLength(1);
+  });
+
+  it("uses an explicit alias even when its name is unrelated, preserving the other account", () => {
+    const providers = [
+      provider("test", "acpRegistry", [
+        model("nova-4", { name: "Nova 4 (Preview)", aliases: ["work"] }),
+        model("work", { isCustom: true }),
+        model("nova-4-2026-10-18"),
+      ]),
+      provider("second", "pi", [model("nova-4-rev2", { name: "Nova 4" })]),
+    ];
+    const c = createModelPickerCatalog(sources(providers), {
+      providers,
+      selected: [ref("test", "nova-4")],
+    });
+    expect(c.groups.flatMap((g) => g.models)).toHaveLength(1);
+    const row = c.groups[0]!.models[0]!;
+    expect(row.name).toBe("Nova 4");
+    expect(row.isPreview).toBe(true);
+    expect(row.routes.map((r) => r.source.slug)).toEqual(["work", "nova-4-rev2"]);
+    expect(c.resolveFavorite(ref("test", "nova-4-2026-10-18"))).toEqual(ref("test", "work"));
+  });
+
+  it("uses manifest dates for different releases and keeps tiers ahead of recent use", () => {
+    const providers = [
+      provider(
+        "acpRegistry_test",
+        "acpRegistry",
+        [
+          model("mistral-8", { name: "Mistral 8", releasedAt: "2026-01-01" }),
+          model("mistral-7-nano", { name: "Mistral 7 Nano", releasedAt: "2026-01-02" }),
+          model("mistral-7-medium", { name: "Mistral 7 Medium", releasedAt: "2026-01-02" }),
+          model("mistral-7-pro", { name: "Mistral 7 Pro", releasedAt: "2026-01-02" }),
+          model("mistral-7-flash", { name: "Mistral 7 Flash", releasedAt: "2026-01-02" }),
+        ].map((m) => ({ ...m, isCustom: true })),
+      ),
+    ];
+    const stripped = sources(providers).map(({ instanceId, driver, instanceName, slug, name }) => ({
+      instanceId,
+      driver,
+      instanceName,
+      slug,
+      name,
+    }));
+    const c = createModelPickerCatalog(stripped, { providers });
+    const ordered = orderMakerModelsByUse(
+      c.groups,
+      [{ instanceId: "acpRegistry_test", slug: "mistral-7-nano", at: 1 }],
+      stripped,
+      1,
+    );
+    expect(ordered[0]!.models.map((row) => row.name)).toEqual([
+      "Mistral 7 Pro",
+      "Mistral 7 Medium",
+      "Mistral 7 Flash",
+      "Mistral 7 Nano",
+      "Mistral 8",
+    ]);
   });
 });

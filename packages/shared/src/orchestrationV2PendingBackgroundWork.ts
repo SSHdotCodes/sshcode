@@ -5,6 +5,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadShell,
   ThreadId,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
@@ -158,6 +159,105 @@ export function deriveBlockedOnThreadWait(input: {
     }
   }
   return waiting;
+}
+
+/** A Codex sleep recorded before sleeps carried their own wait marker. */
+const LEGACY_CODEX_SLEEP_LABEL = /^Wait (\d+(?:\.\d+)?)(ms|s)$/;
+
+type TurnWaitItem = Pick<OrchestrationV2TurnItem, "type" | "status" | "runId" | "startedAt"> & {
+  readonly toolName?: string | null | undefined;
+  readonly origin?: string | null | undefined;
+  readonly input?: unknown;
+  readonly wait?:
+    | { readonly until?: string | undefined; readonly agents?: number | undefined }
+    | undefined;
+  readonly foreground?: true | undefined;
+  readonly nativeItemRef?: { readonly driver: string } | null | undefined;
+};
+
+/** A tool call that only waits, or null for one that does work. */
+function toolWait(
+  item: TurnWaitItem,
+): { readonly untilMs: number | null; readonly agents: number } | null {
+  const startedMs = item.startedAt == null ? null : DateTime.toEpochMillis(item.startedAt);
+  if (item.wait !== undefined) {
+    const until = item.wait.until === undefined ? Number.NaN : Date.parse(item.wait.until);
+    return { untilMs: Number.isFinite(until) ? until : null, agents: item.wait.agents ?? 0 };
+  }
+  const tool = resolveT3McpToolId(item.toolName ?? "");
+  if (tool === "t3_thread_wait") return { untilMs: null, agents: 0 };
+  if (
+    tool === "delegate_task" &&
+    item.input !== null &&
+    typeof item.input === "object" &&
+    Reflect.get(item.input, "mode") === "wait"
+  )
+    return { untilMs: null, agents: 1 };
+  const sleep =
+    item.nativeItemRef?.driver === "codex"
+      ? LEGACY_CODEX_SLEEP_LABEL.exec(item.toolName ?? "")
+      : null;
+  if (sleep === null) return null;
+  const ms = Number(sleep[1]) * (sleep[2] === "ms" ? 1 : 1000);
+  return { untilMs: startedMs === null ? null : startedMs + ms, agents: 0 };
+}
+
+/**
+ * Presentation only, never a reason to act: whether the active run, while running, has in
+ * progress only steps that wait (sleeps, waits for agents or chats, and the provider's foreground
+ * subagents). A running command or any other tool is work, so genuine activity next to a sleep
+ * keeps the turn working. App-owned and background subagents run on their own and don't count.
+ * Undefined without a running run. Like `deriveBlockedOnThreadWait`, it reads only commands, tools
+ * and subagents, the pending items the chat list indexes; unlike it, nothing else depends on it.
+ */
+export function deriveTurnWait(input: {
+  readonly activeRun: Pick<OrchestrationV2Run, "id" | "status"> | null;
+  readonly turnItems: ReadonlyArray<TurnWaitItem>;
+  /** The chat's running subagents, named for a wait that doesn't name its own. */
+  readonly runningSubagentCount: number;
+}): OrchestrationV2ThreadShell["turnWait"] {
+  if (input.activeRun?.status !== "running") return undefined;
+  let waits = 0;
+  let named = 0;
+  let sinceMs = Number.NEGATIVE_INFINITY;
+  let untilMs = Number.NEGATIVE_INFINITY;
+  let open = false;
+  for (const item of input.turnItems) {
+    if (
+      item.runId !== input.activeRun.id ||
+      (item.status !== "running" && item.status !== "waiting" && item.status !== "pending")
+    )
+      continue;
+    let wait: { readonly untilMs: number | null; readonly agents: number } | null;
+    switch (item.type) {
+      case "command_execution":
+        return null;
+      case "dynamic_tool":
+        wait = toolWait(item);
+        if (wait === null) return null;
+        break;
+      case "subagent":
+        if (item.origin !== "provider_native" || item.foreground !== true) continue;
+        wait = { untilMs: null, agents: 1 };
+        break;
+      default:
+        continue;
+    }
+    waits++;
+    named += wait.agents;
+    if (item.startedAt != null) sinceMs = Math.max(sinceMs, DateTime.toEpochMillis(item.startedAt));
+    // The turn resumes once every wait has returned.
+    if (wait.untilMs === null) open = true;
+    else untilMs = Math.max(untilMs, wait.untilMs);
+  }
+  if (waits === 0) return null;
+  const subagents = named > 0 ? named : input.runningSubagentCount;
+  const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+  return {
+    ...(Number.isFinite(sinceMs) ? { since: iso(sinceMs) } : {}),
+    ...(!open && Number.isFinite(untilMs) ? { until: iso(untilMs) } : {}),
+    ...(subagents > 0 ? { subagents } : {}),
+  };
 }
 
 type PendingBackgroundWorkRun = Pick<OrchestrationV2Run, "id" | "ordinal" | "status">;

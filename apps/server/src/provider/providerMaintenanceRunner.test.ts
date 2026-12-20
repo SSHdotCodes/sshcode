@@ -195,6 +195,7 @@ function makeRegistry(
 
     const registry: ProviderRegistry.ProviderRegistry["Service"] = {
       getProviders: Ref.get(providersRef),
+      resolveTurnModelSelection: Effect.succeed,
       getProvidersForUsageLimits: () => Ref.get(providersRef),
       refresh: () => Ref.get(providersRef),
       refreshInstance: () => Ref.get(providersRef),
@@ -254,6 +255,47 @@ const makeTestRunner = (
   );
 
 describe("providerMaintenanceRunner", () => {
+  it("tells the owner which release checks passed and when the previous version was kept", () => {
+    const base = {
+      at: "2026-12-17T15:30:00.000Z",
+      id: "receipt",
+      before: "old",
+      after: "new",
+      from: "1.0.0",
+      to: "1.1.0",
+    };
+    const updated = ProviderMaintenanceRunner.checkedState(
+      { ...base, phase: "updated", sourceChecks: ["provenance", "team"] },
+      "Example",
+    );
+    assert.strictEqual(
+      updated.message,
+      "Updated Example to 1.1.0 · npm provenance, publisher and repo · Mac signature and Team ID",
+    );
+    assert.strictEqual(updated.undoId, "receipt");
+    const failure = ProviderMaintenanceRunner.checkedState(
+      { ...base, phase: "failed", sourceRefused: true },
+      "Example",
+    );
+    assert.strictEqual(failure.status, "failed");
+    assert.include(failure.message ?? "", "signing identity");
+    assert.include(failure.message ?? "", "Kept 1.0.0");
+    assert.isUndefined(failure.undoId);
+    // A recorded cause replaces the generic guess: this release was never a signing problem.
+    const explained = ProviderMaintenanceRunner.checkedState(
+      {
+        ...base,
+        phase: "failed",
+        sourceRefused: true,
+        reason: "Steering patch 0001-steer.patch no longer applies (git exited with code 1).",
+      },
+      "Example",
+    );
+    assert.strictEqual(
+      explained.message,
+      "Couldn't install Example 1.1.0: Steering patch 0001-steer.patch no longer applies (git exited with code 1). Kept 1.0.0.",
+    );
+  });
   it.effect("runs the allowlisted provider update command and records success", () => {
     const calls: Array<{ command: string; args: ReadonlyArray<string> }> = [];
     return Effect.gen(function* () {
@@ -772,6 +814,58 @@ describe("providerMaintenanceRunner", () => {
       ),
     );
   });
+
+  it.effect.each([
+    { latest: "0.0.0", status: "succeeded", message: "Provider updated." },
+    { latest: "9.9.9", status: "unchanged", message: "Provider installation changed." },
+  ])(
+    "an account sharing an install another account just updated ends $status",
+    ({ latest, status, message }) => {
+      const calls: Array<string> = [];
+      return Effect.gen(function* () {
+        const { registry } = yield* makeRegistry(baseProvider);
+        // Max 1 and Max 2 share one install: the other account's update replaced it.
+        const withRoot = (provider: ProviderDriverKind, root: string) => {
+          const caps = lifecycleFor(provider);
+          return {
+            ...caps,
+            update: {
+              ...caps.update!,
+              installation: {
+                key: "shared",
+                root,
+                entry: `${root}/bin/codex`,
+                check: async () => {
+                  throw Error("unexpected");
+                },
+              },
+            },
+          };
+        };
+        const updater = yield* makeTestRunner({
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider, options) =>
+            Effect.succeed(withRoot(provider, options?.fresh ? "/releases/new" : "/releases/old")),
+        });
+
+        const result = yield* updater.updateProvider(CODEX_DRIVER);
+        assert.deepStrictEqual(calls, []);
+        assert.strictEqual(result.providers[0]?.updateState?.status, status);
+        assert.strictEqual(result.providers[0]?.updateState?.message, message);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerNonWindowsPlatform,
+            layerLatestVersionHttpClient(latest),
+            layerMockSpawner((command) => {
+              calls.push(command);
+              return { stdout: "updated" };
+            }),
+          ),
+        ),
+      );
+    },
+  );
 
   it.effect("uses the resolved provider capabilities when choosing the update executable", () => {
     const calls: Array<{ command: string; args: ReadonlyArray<string> }> = [];
@@ -1436,4 +1530,147 @@ it.effect("reports managed installer failures without marking the update success
       ),
     ),
   ),
+);
+
+it.effect(
+  "checks once per shared installer, never downgrades, and waits for the other account's live turn",
+  () =>
+    Effect.gen(function* () {
+      const other = ProviderInstanceId.make("codex_second");
+      const { registry } = yield* makeRegistry([
+        baseProvider,
+        { ...baseProvider, instanceId: other },
+      ]);
+      const updates: string[] = [];
+      let enabled = true,
+        automatic = true,
+        busy = true,
+        allowDuringUse = false,
+        latest = "0.0.1";
+      const probe = () => {
+        const caps = lifecycleFor(CODEX_DRIVER);
+        return Effect.succeed({
+          ...caps,
+          latestVersion: latest,
+          update: {
+            ...caps.update!,
+            allowDuringUse,
+            installation: {
+              key: "stub",
+              root: "/__missing_harness_test__",
+              entry: "/bin/no-launch",
+              check: async () => {
+                throw Error("unexpected");
+              },
+            },
+          },
+        });
+      };
+      const check = () =>
+        ProviderMaintenanceRunner.checkInstalledHarnesses(
+          {
+            ...registry,
+            activeHarnesses: Effect.sync(() => (busy ? [other] : [])),
+            getProviderMaintenanceCapabilitiesForInstance: probe,
+          },
+          {
+            updateProvider: (target) =>
+              Effect.sync(() => {
+                assert.ok(typeof target !== "string" && target.automatic);
+                updates.push(target.instanceId!);
+                return { providers: [baseProvider] };
+              }),
+          },
+          { enabled: Effect.succeed(enabled), automatic: Effect.succeed(automatic) },
+        );
+      assert.deepStrictEqual([...(yield* check())], [CODEX_INSTANCE_ID]);
+      assert.deepStrictEqual(updates, []);
+      busy = false;
+      yield* check();
+      assert.deepStrictEqual(updates, [CODEX_INSTANCE_ID]);
+      latest = "0.0.0";
+      yield* check();
+      latest = "0.0.1";
+      enabled = false;
+      yield* check();
+      enabled = true;
+      automatic = false;
+      yield* check();
+      assert.deepStrictEqual(updates, [CODEX_INSTANCE_ID]);
+      automatic = true;
+      busy = true;
+      allowDuringUse = true;
+      yield* check();
+      assert.deepStrictEqual(updates, [CODEX_INSTANCE_ID, CODEX_INSTANCE_ID]);
+      assert.strictEqual(
+        ProviderMaintenanceRunner.isNewRelease(lifecycleFor(CODEX_DRIVER), "2.0.21", "1.0.112"),
+        false,
+      );
+      assert.strictEqual(
+        ProviderMaintenanceRunner.isNewRelease(lifecycleFor(CODEX_DRIVER), "unknown", "1.0.112"),
+        false,
+      );
+      assert.strictEqual(
+        ProviderMaintenanceRunner.isHarnessBusy(CODEX_DRIVER, [baseProvider], null),
+        true,
+      );
+    }).pipe(Effect.provide([ProviderLatestVersions.layer, layerLatestVersionHttpClient("0.0.1")])),
+);
+
+it.effect("rechecks a pending unattended install under the Settings lock", () =>
+  Effect.gen(function* () {
+    const { registry } = yield* makeRegistry(baseProvider);
+    const runner = yield* makeTestRunner({
+      ...registry,
+      activeHarnesses: Effect.succeed([CODEX_INSTANCE_ID]),
+    });
+    const response = yield* runner.updateProvider({
+      provider: CODEX_DRIVER,
+      instanceId: CODEX_INSTANCE_ID,
+      automatic: { version: "0.0.1", current: "0.0.0" },
+    });
+    assert.strictEqual(response.providers[0]?.updateState?.status, "unchanged");
+  }).pipe(
+    Effect.provide([
+      layerNonWindowsPlatform,
+      layerLatestVersionHttpClient("0.0.1"),
+      layerMockSpawner(() => {
+        throw new Error("busy update launched");
+      }),
+    ]),
+  ),
+);
+
+it.effect(
+  "refreshes plan model lists first, skips repeated post-install probes, and rechecks only on actual releases",
+  () =>
+    Effect.gen(function* () {
+      const observed = ProviderMaintenanceRunner.observeHarnessReleases();
+      observed.note(CODEX_INSTANCE_ID, "0.1.0");
+      assert.strictEqual(observed.changed(), false);
+      observed.note(CODEX_INSTANCE_ID, "0.2.0");
+      observed.note(CODEX_INSTANCE_ID, "0.2.0");
+      assert.strictEqual(observed.changed(), true);
+      assert.strictEqual(observed.changed(), false);
+      assert.strictEqual(ProviderMaintenanceRunner.harnessCheckInterval, 1_800_000);
+      const fresh = ProviderInstanceId.make("already_fresh");
+      const gateway = ProviderInstanceId.make("opencode");
+      const order: ProviderInstanceId[] = [];
+      yield* ProviderMaintenanceRunner.refreshHarnessCatalogs(
+        {
+          getProviders: Effect.succeed([
+            { ...baseProvider, instanceId: gateway, driver: OPENCODE_DRIVER },
+            baseProvider,
+            { ...baseProvider, instanceId: fresh },
+            { ...baseProvider, enabled: false },
+          ]),
+          refreshHarnessModels: (id) =>
+            Effect.sync(() => {
+              order.push(id);
+            }),
+        },
+        new Set([fresh]),
+      );
+      assert.deepStrictEqual(order, [CODEX_INSTANCE_ID, gateway]);
+    }),
 );

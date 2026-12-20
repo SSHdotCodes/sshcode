@@ -66,7 +66,7 @@ const readonlyBrowserTool = <T extends Tool.Any>(tool: T): T =>
 
 const QaSandboxTool = Tool.make("qa_sandbox", {
   description:
-    "SSHCode UI checks: start (or reuse) an isolated copy of this checkout's app with fake models and a background tab; stop removes it; status lists yours. Idles out after 30m.",
+    "Start/reuse an isolated copy of this checkout's app with fake models for SSHCode UI checks. Background tab; stop removes it; status lists yours (30m idle TTL).",
   parameters: QaSandbox.QaSandboxInput,
   success: Schema.Record(Schema.String, Schema.Unknown),
   failure: PreviewToolFailure,
@@ -77,7 +77,7 @@ const QaSandboxTool = Tool.make("qa_sandbox", {
 
 const PreviewStatusTool = Tool.make("preview_status", {
   description:
-    "Show browser tabs, owners, dialogs, automation, loading and viewport. Server hosts include all thread tabs and profiles. Read any listed tab. Act on your own or unclaimed tabs with no human in control.",
+    "List browser tabs, owners, dialogs and profiles. Read any tab; act only on your own or unclaimed tabs.",
   parameters: PreviewAutomationTabTargetInput,
   success: PreviewAutomationStatus,
   failure: PreviewToolFailure,
@@ -91,7 +91,7 @@ const PreviewStatusTool = Tool.make("preview_status", {
 const PreviewOpenTool = browserTool(
   Tool.make("preview_open", {
     description:
-      "Open a collaborative tab. Parallel subagents sharing a session each set reuseExistingTab=false and use their tabId on every call. Other sessions' tabs are read-only. For standalone charts use html_preview then html_render when available.",
+      "Open a collaborative tab. Parallel subagents: reuseExistingTab=false + own tabId; other sessions' tabs are read-only. For standalone charts use html_preview then html_render when available.",
     parameters: PreviewAutomationOpenInput,
     success: PreviewAutomationStatus,
     failure: PreviewToolFailure,
@@ -155,7 +155,7 @@ const PreviewSetAppearanceTool = safeBrowserTool(
 export const PreviewSnapshotTool = safeBrowserTool(
   Tool.make("preview_snapshot", {
     description:
-      "Inspect a semantic tree. Act with locator='aria-ref=<ref>', including in frames. since=snapshotId returns a diff. Apply patches last to first, replacing deleteCount lines at zero-based fromLine. Expired baselines give a full tree. Refresh after navigation or human takeover. Embed saved screenshotPath as ![alt](path).",
+      "Inspect a semantic tree. Use locator='aria-ref=<ref>' (frames included); since=snapshotId returns reverse-order line diffs (deleteCount at zero-based fromLine; expired gives full tree). Refresh after nav/takeover; embed screenshotPath as ![alt](path).",
     parameters: Schema.Struct({
       ...PreviewAutomationTabTargetInput.fields,
       ...PreviewObservationOptions.fields,
@@ -180,7 +180,7 @@ export const PreviewSnapshotTool = safeBrowserTool(
 const PreviewActTool = browserTool(
   Tool.make("preview_act", {
     description:
-      "Act on a tab. Use locator='aria-ref=<ref>' from preview_snapshot or paired x/y. click uses button/clickCount (1–3). type sends text. clear=true replaces. select uses values in a native select. Click custom options. drag uses source/target. upload passes absolute paths to a reported picker ([] cancels) or targets a file input by locator. press sends key/modifiers to the focused element. scroll uses deltaY/deltaX (positive down/right) and optional locator. page patches the last snapshot automatically.",
+      "Act on a tab. Use locator='aria-ref=<ref>' or x/y: click (button, clickCount 1-3), type (clear=true replaces), select (native values; click custom options), drag (source/target), upload (paths or [] to cancel), press (key/modifiers), scroll (deltaY/deltaX, +down/right). page auto-patches last snapshot.",
     parameters: PreviewAutomationActInput,
     success: Schema.Union([
       Schema.Struct({ ...PreviewAutomationSelectResult.fields, ...actFields }),

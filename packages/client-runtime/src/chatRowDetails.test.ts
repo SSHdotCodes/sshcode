@@ -33,5 +33,6 @@ describe("chat row details", () => {
     const web = chatRowDetailsFor("web").map((detail) => detail.id);
     expect(web).toContain("changes");
     expect(web).toContain("preview");
+    expect(web).toContain("agent");
   });
 });

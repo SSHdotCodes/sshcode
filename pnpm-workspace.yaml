@@ -21,6 +21,8 @@ allowBuilds:
   node-pty: true
   # Ships N-API prebuilds; its install script only rebuilds from source.
   objc-js: false
+  onnxruntime-node: true
+  protobufjs: false
   "react-native-enriched-markdown@file:apps/mobile/deps/react-native-enriched-markdown-1.2.0-t3.15.tgz": true
   sharp: true
   tsc-rs: true
@@ -43,6 +45,7 @@ catalog:
   "@effect/sql-sqlite-do": 4.0.4
   "@effect/tsgo": 0.51.1
   "@effect/vitest": 4.0.4
+  "@huggingface/transformers": 4.3.2
   "@electron-webauthn/macos": 1.3.1
   "@legendapp/list": 3.3.5
   "@noble/curves": 1.9.1

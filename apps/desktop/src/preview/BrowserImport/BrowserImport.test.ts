@@ -130,6 +130,61 @@ describe("BrowserImport.importCookies", () => {
 });
 
 describe("BrowserImport.writeCookies", () => {
+  it.effect("keeps Google sessions local, including host-only and secure variants", () =>
+    Effect.gen(function* () {
+      const names = [
+        "SID",
+        "HSID",
+        "SSID",
+        "APISID",
+        "SAPISID",
+        "LSID",
+        "OSID",
+        "SIDCC",
+        "__Secure-1PSID",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDCC",
+        "__Secure-3PAPISID",
+        "__Host-1PLSID",
+        "__Host-GAPS",
+      ];
+      const seen: string[] = [];
+      const result = yield* BrowserImport.writeCookies(
+        {
+          cookies: {
+            set: (record) => {
+              seen.push(record.name ?? "");
+              return Promise.resolve();
+            },
+            flushStore: () => Promise.resolve(),
+          },
+        },
+        {
+          cookies: [
+            ...names.map((name, index) => ({
+              ...cookie,
+              name,
+              url: index % 2 ? "https://accounts.google.com/" : "https://google.com/",
+              domain: index % 2 ? undefined : ".Google.Com",
+            })),
+            { ...cookie, name: "login_challenge", url: "https://accounts.google.com/" },
+            { ...cookie, name: "SID", url: "https://google.com.example.org/" },
+            { ...cookie, name: "SID", url: "https://notgoogle.com/" },
+            { ...cookie, name: "PREF", url: "https://www.google.com/" },
+          ],
+          undecryptable: 0,
+          undecryptableHosts: [],
+        },
+      );
+      assert.deepStrictEqual(seen, ["SID", "SID", "PREF"]);
+      assert.deepStrictEqual(result, {
+        imported: 3,
+        skipped: names.length + 1,
+        googleSignInSkipped: true,
+        skippedDomains: [],
+      });
+    }),
+  );
   it.effect("counts a rejected cookie and its domain as skipped", () =>
     Effect.gen(function* () {
       let flushes = 0;

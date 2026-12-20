@@ -525,3 +525,31 @@ it.effect("reports an action's page change against the caller's latest snapshot"
     expect(after).toMatchObject({ baseSnapshotId: again!.snapshotId, unchanged: true });
   }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
 );
+
+it.effect("clamps maxChars into 500-20000 and reports the clamp only when applied", () =>
+  Effect.gen(function* () {
+    const observations = yield* BrowserObservations.BrowserObservations;
+    const low = yield* observations.observe("agent-a", snapshot(tree), { maxChars: 300 });
+    expect(low.tree!.length).toBeLessThanOrEqual(500);
+    expect(low.tree!.length).toBeGreaterThan(300);
+    expect(low.omitted).toContain("maxChars clamped to 500");
+
+    // Subsequent action diff reuses the clamped budget without repeating the clamp note.
+    const same = yield* observations.observe("agent-a", snapshot(tree), {
+      since: low.snapshotId,
+      maxChars: 500,
+    });
+    expect(same.unchanged).toBe(true);
+    expect(same.omitted).not.toContain("maxChars clamped to 500");
+
+    const high = yield* observations.observe("agent-a", snapshot('- button "Ok" [ref=e1]'), {
+      maxChars: 80_000,
+    });
+    expect(high.omitted).toEqual(["maxChars clamped to 20000"]);
+
+    const exact = yield* observations.observe("agent-a", snapshot('- button "Ok" [ref=e1]'), {
+      maxChars: 500,
+    });
+    expect(exact.omitted).toBeUndefined();
+  }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
+);

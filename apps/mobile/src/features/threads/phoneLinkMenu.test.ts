@@ -3,7 +3,7 @@ import { CommandId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { androidMenuTitleLimits } from "../../lib/androidControlSizing";
-import { phoneLinkMenuEntries } from "./phoneLinkMenu";
+import { linkedPeerTitles, phoneLinkMenuEntries } from "./phoneLinkMenu";
 
 type MenuThread = Parameters<typeof threadLinkActionMenuItems>[0]["thread"];
 
@@ -68,4 +68,46 @@ it("bounds every peer title and action at either Link setting", () => {
   }
   expect(androidMenuTitleLimits("link-chat")).toEqual({});
   expect(androidMenuTitleLimits("rename")).toEqual({});
+});
+
+describe("linkedPeerTitles", () => {
+  const shell = (environmentId: string, id: string, title: string, updatedAt = "t0") => ({
+    environmentId,
+    id,
+    title,
+    updatedAt,
+  });
+  const none: ReadonlyMap<string, string> = new Map();
+
+  it("keeps the same titles while a streamed reply rewrites the chats and follows a rename", () => {
+    const shells = [
+      shell("env", "a", "Lead"),
+      shell("env", "b", "Peer"),
+      shell("env", "c", "Other"),
+    ];
+    const first = linkedPeerTitles(shells, "env", ["b"], none);
+    expect([...first]).toEqual([["b", "Peer"]]);
+
+    // Every shell is rewritten on a tick, the peer's title is not.
+    const ticked = shells.map((each) => ({ ...each, updatedAt: "t1" }));
+    expect(linkedPeerTitles(ticked, "env", ["b"], first)).toBe(first);
+
+    const renamed = linkedPeerTitles(
+      ticked.map((each) => (each.id === "b" ? { ...each, title: "Renamed" } : each)),
+      "env",
+      ["b"],
+      first,
+    );
+    expect([...renamed]).toEqual([["b", "Renamed"]]);
+  });
+
+  it("labels only peers listed in the chat's own environment", () => {
+    const titles = linkedPeerTitles(
+      [shell("other", "b", "Elsewhere"), shell("env", "c", "Unlinked")],
+      "env",
+      ["b"],
+      none,
+    );
+    expect(titles).toBe(none);
+  });
 });

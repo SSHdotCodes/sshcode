@@ -593,6 +593,28 @@ describe("handoff budget", () => {
     assert.equal(handoffBudget({ ...base, tokenCap: 2_000 }), 2_000);
   });
 
+  it("stops before Claude's live trigger only when automatic compaction is on", () => {
+    const budget = (compactsAutomatically: boolean) =>
+      handoffBudget({
+        tokenCap: 64_000,
+        userText: "Continue",
+        attachments: [],
+        nativeContextEstimate: 0,
+        modelContextWindow: 1_000_000,
+        providerThread: {
+          ...providerThread,
+          contextUsage: {
+            usedTokens: 465_000,
+            maxTokens: 512_000,
+            autoCompactThreshold: 479_000,
+            compactsAutomatically,
+          },
+        },
+      });
+    assert.equal(budget(true), 0);
+    assert.isAbove(budget(false), 30_000);
+  });
+
   it("keeps measured occupancy across a model change", () => {
     const previous = {
       usedTokens: 37_321,

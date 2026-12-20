@@ -8,6 +8,8 @@
  */
 import { type ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import { PiSettings, StepCodeSettings } from "../settings.ts";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Crypto from "effect/Crypto";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -20,7 +22,13 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { findStepCodeBinary, PI_FLAVOR, STEP_CODE_FLAVOR, type PiFlavor } from "./flavor.ts";
+import {
+  findStepCodeBinary,
+  PI_FLAVOR,
+  STEP_CODE_FLAVOR,
+  stepCodeAuthPath,
+  type PiFlavor,
+} from "./flavor.ts";
 import { makeStepCodeAuth, readStepCodeAccount } from "./stepCodeAccount.ts";
 import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { makePiTextGeneration } from "./textGeneration.ts";
@@ -38,7 +46,12 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
-import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
+import {
+  PROVIDER_STAT_CACHE_MAX_AGE_MS,
+  statBinaryFingerprint,
+  statPathsFingerprint,
+  type ServerProviderDraft,
+} from "@t3tools/provider-core/server/snapshotProbe";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   makeCachedProviderMaintenanceResolution,
@@ -185,50 +198,121 @@ function makePiDriver(
           environment: processEnv,
           cwd: probeCwd,
         };
-        const authPath = stepCode
-          ? processEnv.STEPCODE_AUTH_PATH?.trim() ||
-            pathService.join(
-              processEnv[flavor.agentDirectoryEnv]?.trim()
-                ? pathService.dirname(
-                    pathService.resolve(processEnv[flavor.agentDirectoryEnv]!.trim()),
-                  )
-                : pathService.join(
-                    processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory),
-                    ".stepcode",
-                  ),
-              "auth.json",
-            )
-          : undefined;
         const home =
           processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory);
-        // Pi reads models.json on every start: a model added there shows up within one poll.
+        const authPath = stepCode ? stepCodeAuthPath(processEnv, home, pathService) : undefined;
+        // Pi reads models.json, auth.json and settings.json on start: changes show up within one poll.
         const agentDir = processEnv.PI_CODING_AGENT_DIR;
-        const modelsPath = stepCode
+        const resolvedAgentDir = stepCode
           ? undefined
-          : pathService.resolve(
-              agentDir ? expandHomePath(agentDir, home) : pathService.join(home, ".pi", "agent"),
-              "models.json",
-            );
-        const watchedFiles = [authPath, modelsPath].filter(
-          (file): file is string => file !== undefined,
+          : agentDir
+            ? expandHomePath(agentDir, home)
+            : pathService.join(home, ".pi", "agent");
+        const watchedFiles = (
+          stepCode
+            ? [authPath]
+            : resolvedAgentDir
+              ? [
+                  pathService.join(resolvedAgentDir, "models.json"),
+                  pathService.join(resolvedAgentDir, "auth.json"),
+                  pathService.join(resolvedAgentDir, "settings.json"),
+                ]
+              : []
+        ).filter((file): file is string => file !== undefined);
+        const statPaths = (
+          stepCode
+            ? [authPath]
+            : resolvedAgentDir
+              ? [
+                  pathService.join(resolvedAgentDir, "models.json"),
+                  pathService.join(resolvedAgentDir, "auth.json"),
+                  pathService.join(resolvedAgentDir, "settings.json"),
+                  pathService.join(resolvedAgentDir, "extensions"),
+                  pathService.join(resolvedAgentDir, "skills"),
+                  pathService.join(resolvedAgentDir, "prompts"),
+                ]
+              : []
+        ).filter((file): file is string => file !== undefined);
+        const statusStatKey = Effect.gen(function* () {
+          const binaryFp = yield* statBinaryFingerprint(
+            effectiveConfig.binaryPath || flavor.command,
+            processEnv,
+          );
+          if (binaryFp === null) return null;
+          const filesFp = yield* statPathsFingerprint(statPaths);
+          return filesFp === null ? null : `${binaryFp}|${filesFp}`;
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService),
         );
-        const checkProvider = fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
-          Effect.ignore,
-          Effect.andThen(checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, flavor)),
-          Effect.flatMap((draft) =>
-            stepCode && draft.auth.status === "authenticated"
-              ? readStepCodeAccount(account, draft.checkedAt).pipe(
-                  Effect.map(({ planLabel, usageLimits }) => ({
-                    ...draft,
-                    auth: planLabel ? { ...draft.auth, label: planLabel } : draft.auth,
-                    usageLimits,
-                  })),
-                )
-              : Effect.succeed(draft),
-          ),
+
+        let cachedStatus:
+          | {
+              readonly fingerprint: string;
+              readonly probedAt: number;
+              readonly draft: ServerProviderDraft;
+            }
+          | undefined;
+        let canReadStepCodeUsageLimits = false;
+        let skipNextStepCodeEnrichmentUsageProbe = false;
+
+        const checkProvider = Effect.gen(function* () {
+          // Read stat before probing so a write during the probe invalidates the next check.
+          const fingerprint = yield* statusStatKey;
+          const now = yield* Clock.currentTimeMillis;
+          const draft =
+            fingerprint !== null &&
+            cachedStatus !== undefined &&
+            cachedStatus.fingerprint === fingerprint &&
+            now - cachedStatus.probedAt < PROVIDER_STAT_CACHE_MAX_AGE_MS
+              ? {
+                  ...cachedStatus.draft,
+                  checkedAt: DateTime.formatIso(yield* DateTime.now),
+                }
+              : yield* fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
+                  Effect.ignore,
+                  Effect.andThen(checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, flavor)),
+                  Effect.tap((freshDraft) =>
+                    Effect.sync(() => {
+                      if (
+                        fingerprint !== null &&
+                        freshDraft.status !== "error" &&
+                        !freshDraft.refreshing
+                      ) {
+                        cachedStatus = { fingerprint, probedAt: now, draft: freshDraft };
+                      } else {
+                        cachedStatus = undefined;
+                      }
+                    }),
+                  ),
+                );
+          canReadStepCodeUsageLimits =
+            stepCode && effectiveConfig.enabled && draft.auth.status === "authenticated";
+          if (!canReadStepCodeUsageLimits) {
+            return draft;
+          }
+          const { planLabel, usageLimits } = yield* readStepCodeAccount(account, draft.checkedAt);
+          skipNextStepCodeEnrichmentUsageProbe = true;
+          return {
+            ...draft,
+            auth: planLabel ? { ...draft.auth, label: planLabel } : draft.auth,
+            usageLimits,
+          };
+        }).pipe(
           Effect.map(stampIdentity),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
+        const checkUsageLimits = stepCode
+          ? Effect.gen(function* () {
+              if (skipNextStepCodeEnrichmentUsageProbe) {
+                skipNextStepCodeEnrichmentUsageProbe = false;
+                return undefined;
+              }
+              if (!canReadStepCodeUsageLimits) return undefined;
+              const checkedAt = DateTime.formatIso(yield* DateTime.now);
+              return (yield* readStepCodeAccount(account, checkedAt)).usageLimits;
+            }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner))
+          : undefined;
 
         const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
         const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<PiSettings>>({
@@ -241,6 +325,7 @@ function makePiDriver(
               Effect.map(stampIdentity),
             ),
           checkProvider,
+          ...(checkUsageLimits === undefined ? {} : { checkUsageLimits }),
           ...(watchedFiles.length > 0 ? { signInFiles: watchedFiles } : {}),
           enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
             resolveMaintenance().pipe(
@@ -303,6 +388,10 @@ function makePiDriver(
           accentColor,
           enabled,
           snapshot,
+          // Forced refreshes (model picker, a sign-in failure) must probe, not reuse the stat cache.
+          invalidateCaches: Effect.sync(() => {
+            cachedStatus = undefined;
+          }),
           snapshotForCwd: (workspaceCwd) =>
             !effectiveConfig.enabled
               ? snapshot.getSnapshot

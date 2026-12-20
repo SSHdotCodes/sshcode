@@ -199,25 +199,31 @@ export interface PreparedConnection {
    * unencrypted connection is reported as chosen ({@link connectionEncryption}).
    */
   readonly plaintextChosen?: true;
+  /**
+   * Session mode on a direct route whose server this device has never reached encrypted: when
+   * the encrypted socket cannot be made, the route connects without it, as it did before.
+   */
+  readonly plaintextFallback?: true;
 }
 
 /**
- * Whether the server and this client alone can read a live connection that a third party
- * carries: `end-to-end`, `none`, or `none-chosen` when the user picked an unencrypted
- * connection over an encrypted one that could not be made.
+ * Whether the server and this client alone can read a live connection: `end-to-end`, `none`
+ * on T3 Connect, or `none-chosen` when the user picked an unencrypted connection over an
+ * encrypted one that could not be made.
  */
 export type ConnectionEncryption = "end-to-end" | "none" | "none-chosen";
 
 /**
- * A connection's {@link ConnectionEncryption}. Undefined for a route nobody else carries (this
- * machine, a LAN or tailnet address, SSH), where the question does not come up.
+ * A connection's {@link ConnectionEncryption}. Undefined for an unencrypted route nobody else
+ * carries (this machine, a LAN or tailnet address, SSH) that its user did not choose, where the
+ * question does not come up.
  */
 export function connectionEncryption(
   connection: PreparedConnection,
 ): ConnectionEncryption | undefined {
   if (connection.e2e === true) return "end-to-end";
-  if (connection.target._tag !== "RelayConnectionTarget") return undefined;
-  return connection.plaintextChosen === true ? "none-chosen" : "none";
+  if (connection.plaintextChosen === true) return "none-chosen";
+  return connection.target._tag === "RelayConnectionTarget" ? "none" : undefined;
 }
 
 /**

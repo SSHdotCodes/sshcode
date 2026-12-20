@@ -1,0 +1,371 @@
+import {
+  createAutocorrectEngine,
+  parseAutocorrectDictionary,
+  type AutocorrectBackendStatus,
+  type AutocorrectEngine,
+  type AutocorrectFix,
+  type AutocorrectRequest,
+  type AutocorrectScorer,
+} from "@t3tools/shared/autocorrect";
+
+import {
+  AUTOCORRECT_DICTIONARY_PATH,
+  AUTOCORRECT_MODEL_CONFIG,
+  type AutocorrectWorkerRequest,
+  type AutocorrectWorkerResponse,
+} from "./modelConfig.ts";
+import AutocorrectWorker from "./worker.ts?worker";
+
+interface PendingScoreRequest {
+  readonly resolve: (scores: readonly number[]) => void;
+  readonly reject: (error: Error) => void;
+  readonly cleanup?: () => void;
+}
+
+export interface AutocorrectLoaderDeps {
+  readonly fetchDictionary?: () => Promise<string>;
+  readonly createWorker?: () => Worker | null;
+  readonly origin?: string;
+}
+
+export interface WebAutocorrectEngine extends AutocorrectEngine {
+  readonly getStatus: () => AutocorrectBackendStatus;
+  readonly subscribeStatus: (listener: (status: AutocorrectBackendStatus) => void) => () => void;
+}
+
+function normalizeBackend(device: string): AutocorrectBackendStatus["backend"] {
+  if (device === "webgpu") return "webgpu";
+  if (device === "wasm") return "wasm";
+  return "dictionary-only";
+}
+
+class LiveUpgradingAutocorrectEngine implements WebAutocorrectEngine {
+  private readonly dictionary: ReadonlyMap<string, number>;
+  private readonly dictOnlyEngine: AutocorrectEngine;
+  private activeEngine: AutocorrectEngine;
+  private readonly learnedWords = new Set<string>();
+  private personalWords = new Map<string, number>();
+  private status: AutocorrectBackendStatus = { backend: "dictionary-only" };
+  private readonly statusListeners = new Set<(status: AutocorrectBackendStatus) => void>();
+
+  constructor(dictionary: ReadonlyMap<string, number>) {
+    this.dictionary = dictionary;
+    this.dictOnlyEngine = createAutocorrectEngine({ dictionary, scorer: null });
+    this.activeEngine = this.dictOnlyEngine;
+  }
+
+  private publishStatus(next: AutocorrectBackendStatus): void {
+    this.status = next;
+    for (const listener of this.statusListeners) {
+      listener(next);
+    }
+  }
+
+  upgrade(scorer: AutocorrectScorer, status: AutocorrectBackendStatus): void {
+    const nextEngine = createAutocorrectEngine({ dictionary: this.dictionary, scorer });
+    if (this.personalWords.size > 0) {
+      nextEngine.setPersonalWords(this.personalWords);
+    }
+    for (const word of this.learnedWords) {
+      nextEngine.learnWord(word);
+    }
+    this.activeEngine = nextEngine;
+    this.publishStatus(status);
+  }
+
+  downgradeToDictionaryOnly(status?: AutocorrectBackendStatus): void {
+    this.activeEngine = this.dictOnlyEngine;
+    this.publishStatus(status ?? { backend: "dictionary-only" });
+  }
+
+  getStatus(): AutocorrectBackendStatus {
+    return this.status;
+  }
+
+  subscribeStatus(listener: (status: AutocorrectBackendStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => this.statusListeners.delete(listener);
+  }
+
+  correct(request: AutocorrectRequest, signal?: AbortSignal): Promise<AutocorrectFix | null> {
+    return this.activeEngine.correct(request, signal);
+  }
+
+  needsCheck(request: AutocorrectRequest): boolean {
+    return this.activeEngine.needsCheck ? this.activeEngine.needsCheck(request) : true;
+  }
+
+  isWordAlwaysSkipped(word: string): boolean {
+    return this.activeEngine.isWordAlwaysSkipped
+      ? this.activeEngine.isWordAlwaysSkipped(word)
+      : false;
+  }
+
+  learnWord(word: string): void {
+    const normalized = word.trim().toLowerCase();
+    if (normalized.length > 0) {
+      this.learnedWords.add(normalized);
+    }
+    this.dictOnlyEngine.learnWord(word);
+    if (this.activeEngine !== this.dictOnlyEngine) {
+      this.activeEngine.learnWord(word);
+    }
+  }
+
+  setPersonalWords(words: ReadonlyMap<string, number>): void {
+    this.personalWords = new Map(words);
+    this.dictOnlyEngine.setPersonalWords(words);
+    if (this.activeEngine !== this.dictOnlyEngine) {
+      this.activeEngine.setPersonalWords(words);
+    }
+  }
+}
+
+class WorkerScorerClient {
+  private readonly worker: Worker;
+  private readonly pending = new Map<number, PendingScoreRequest>();
+  private nextRequestId = 1;
+  private disposed = false;
+
+  readonly scorer: AutocorrectScorer;
+
+  constructor(
+    worker: Worker,
+    callbacks: {
+      readonly onReady: (scorer: AutocorrectScorer, status: AutocorrectBackendStatus) => void;
+      readonly onFailure: (status: AutocorrectBackendStatus) => void;
+    },
+  ) {
+    this.worker = worker;
+
+    this.scorer = {
+      logProbs: (texts, signal) => this.score(texts, signal),
+    };
+
+    worker.addEventListener("message", (event: MessageEvent<AutocorrectWorkerResponse>) => {
+      const msg = event.data;
+      if (!msg) return;
+
+      if (msg.type === "ready") {
+        if (!this.disposed) {
+          callbacks.onReady(this.scorer, {
+            backend: normalizeBackend(msg.device),
+            ...(msg.secureContext !== undefined ? { secureContext: msg.secureContext } : {}),
+            ...(msg.hasWebGpu !== undefined ? { hasWebGpu: msg.hasWebGpu } : {}),
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "init-error") {
+        this.failAll(new Error(msg.message));
+        callbacks.onFailure({
+          backend: "dictionary-only",
+          error: msg.message,
+          ...(msg.secureContext !== undefined ? { secureContext: msg.secureContext } : {}),
+          ...(msg.hasWebGpu !== undefined ? { hasWebGpu: msg.hasWebGpu } : {}),
+        });
+        return;
+      }
+
+      if (msg.type === "result") {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          entry.cleanup?.();
+          entry.resolve(msg.scores);
+        }
+        return;
+      }
+
+      if (msg.type === "score-error") {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          entry.cleanup?.();
+          entry.reject(new Error(msg.message));
+        }
+      }
+    });
+
+    worker.addEventListener("error", () => {
+      this.failAll(new Error("Autocorrect worker terminated unexpectedly"));
+      callbacks.onFailure({
+        backend: "dictionary-only",
+        error: "Autocorrect worker terminated unexpectedly",
+      });
+    });
+  }
+
+  init(origin: string): void {
+    const msg: AutocorrectWorkerRequest = {
+      type: "init",
+      origin,
+      modelId: AUTOCORRECT_MODEL_CONFIG.modelId,
+      revision: AUTOCORRECT_MODEL_CONFIG.revision,
+      dtype: AUTOCORRECT_MODEL_CONFIG.dtype,
+      files: AUTOCORRECT_MODEL_CONFIG.files,
+    };
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Dedicated Worker.postMessage does not accept a targetOrigin string.
+    this.worker.postMessage(msg);
+  }
+
+  private score(texts: readonly string[], signal?: AbortSignal): Promise<readonly number[]> {
+    if (this.disposed) {
+      return Promise.reject(new Error("Autocorrect worker is not available"));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+
+    const id = this.nextRequestId++;
+    return new Promise<readonly number[]>((resolve, reject) => {
+      let cleanup: (() => void) | undefined;
+      if (signal) {
+        const onAbort = (): void => {
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          const cancelMsg: AutocorrectWorkerRequest = { type: "cancel", id };
+          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Dedicated Worker.postMessage does not accept a targetOrigin string.
+          this.worker.postMessage(cancelMsg);
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        cleanup = () => signal.removeEventListener("abort", onAbort);
+      }
+
+      this.pending.set(id, { resolve, reject, ...(cleanup ? { cleanup } : {}) });
+      const scoreMsg: AutocorrectWorkerRequest = { type: "score", id, texts };
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Dedicated Worker.postMessage does not accept a targetOrigin string.
+      this.worker.postMessage(scoreMsg);
+    });
+  }
+
+  private failAll(error: Error): void {
+    this.disposed = true;
+    for (const entry of this.pending.values()) {
+      entry.cleanup?.();
+      entry.reject(error);
+    }
+    this.pending.clear();
+  }
+}
+
+async function defaultFetchDictionary(): Promise<string> {
+  const baseUrl =
+    typeof import.meta.env?.BASE_URL === "string"
+      ? import.meta.env.BASE_URL.replace(/\/$/, "")
+      : "";
+  // oxlint-disable-next-line t3code/no-plaintext-environment-io -- Static app-bundled dictionary asset served from public/, not an environment API call.
+  const response = await fetch(`${baseUrl}${AUTOCORRECT_DICTIONARY_PATH}`);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch autocorrect dictionary (${response.status})`);
+  }
+  return response.text();
+}
+
+function defaultCreateWorker(): Worker | null {
+  if (typeof Worker === "undefined") {
+    return null;
+  }
+  try {
+    return new AutocorrectWorker();
+  } catch {
+    return null;
+  }
+}
+
+function resolveOrigin(override?: string): string {
+  if (override) return override;
+  if (typeof window !== "undefined" && window.location?.origin) {
+    return window.location.origin;
+  }
+  if (typeof self !== "undefined" && "location" in self && self.location?.origin) {
+    return self.location.origin;
+  }
+  return "http://localhost";
+}
+
+export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
+  const fetchDictionary = deps.fetchDictionary ?? defaultFetchDictionary;
+  const createWorker = deps.createWorker ?? defaultCreateWorker;
+
+  let enginePromise: Promise<LiveUpgradingAutocorrectEngine> | null = null;
+  let liveEngine: LiveUpgradingAutocorrectEngine | null = null;
+  let readyScorer: AutocorrectScorer | null = null;
+  let readyStatus: AutocorrectBackendStatus | null = null;
+  let workerStarted = false;
+
+  const ensureWorkerStarted = (): void => {
+    if (workerStarted) return;
+    workerStarted = true;
+
+    const worker = createWorker();
+    if (!worker) return;
+
+    const client = new WorkerScorerClient(worker, {
+      onReady: (scorer, status) => {
+        readyScorer = scorer;
+        readyStatus = status;
+        if (liveEngine) {
+          liveEngine.upgrade(scorer, status);
+        }
+      },
+      onFailure: (status) => {
+        readyScorer = null;
+        readyStatus = status;
+        if (liveEngine) {
+          liveEngine.downgradeToDictionaryOnly(status);
+        }
+      },
+    });
+    client.init(resolveOrigin(deps.origin));
+  };
+
+  const getAutocorrectEngine = (): Promise<WebAutocorrectEngine> => {
+    ensureWorkerStarted();
+
+    if (!enginePromise) {
+      enginePromise = fetchDictionary()
+        .then((text) => parseAutocorrectDictionary(text))
+        .catch(() => new Map<string, number>())
+        .then((dictionary) => {
+          const engine = new LiveUpgradingAutocorrectEngine(dictionary);
+          liveEngine = engine;
+          if (readyScorer && readyStatus) {
+            engine.upgrade(readyScorer, readyStatus);
+          } else if (readyStatus) {
+            engine.downgradeToDictionaryOnly(readyStatus);
+          }
+          return engine;
+        });
+    }
+
+    return enginePromise;
+  };
+
+  const prefetchAutocorrect = (): void => {
+    void getAutocorrectEngine();
+  };
+
+  return { getAutocorrectEngine, prefetchAutocorrect };
+}
+
+const defaultLoader = createAutocorrectLoader();
+
+/**
+ * Lazily loads the autocorrect dictionary and starts loading the on-device LM in a Web Worker.
+ * Resolves as soon as the dictionary is ready (never blocks typing) and starts dictionary-only
+ * until the worker signals that the model is warm and ready.
+ */
+export function getAutocorrectEngine(): Promise<WebAutocorrectEngine> {
+  return defaultLoader.getAutocorrectEngine();
+}
+
+/**
+ * Begins loading the dictionary and on-device LM in the background before the user types.
+ */
+export function prefetchAutocorrect(): void {
+  defaultLoader.prefetchAutocorrect();
+}

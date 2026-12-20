@@ -42,7 +42,8 @@ vi.mock("./ThreadSettingsSheet", () => {
   return { useExistingThreadSettingsRoutePresentation: () => presentation };
 });
 vi.mock("../../lib/useCoarseNow", () => ({ useCoarseNow: () => 0 }));
-vi.mock("../../lib/modelOptions", () => ({
+vi.mock("../../lib/modelOptions", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/modelOptions")>()),
   buildModelOptions: () => [],
   groupByProvider: () => [],
 }));

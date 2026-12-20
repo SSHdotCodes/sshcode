@@ -44,11 +44,13 @@ export function threadRelationshipStatusLabel(status: string | null): string {
 
 /** Shared by lineage and timeline links, including the provider glyph and status badge. */
 export function ThreadRelationshipIcon({
+  model,
   driver,
   provider,
   status,
   fallbackIcon: FallbackIcon = BotIcon,
 }: {
+  model?: string | null | undefined;
   driver?: ProviderDriverKind | undefined;
   provider?: ServerProvider | undefined;
   status: string | null;
@@ -59,6 +61,7 @@ export function ThreadRelationshipIcon({
     <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
       {driver ? (
         <ProviderInstanceIcon
+          model={model}
           driverKind={driver}
           displayName={provider?.displayName ?? driver}
           acpRegistryIconUrl={provider?.iconUrl}

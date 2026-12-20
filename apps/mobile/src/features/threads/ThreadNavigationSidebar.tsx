@@ -6,6 +6,8 @@ import { BesideChat } from "./BesideChat";
 import { ThreadSearchResultRow } from "./ThreadSearchResultRow";
 import { ThreadSearchMoreButton } from "./thread-search-match";
 import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
+import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
+import { sessionBoxFaceThreads } from "@t3tools/client-runtime/state/session-boxes";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { DefaultHarnessMascot } from "../../components/DefaultHarnessMascot";
 import { useAndroidControlSizing } from "../../components/useAndroidControlSizing";
@@ -101,7 +103,7 @@ interface ThreadNavigationSidebarProps {
   readonly onOpenEnvironmentSettings: () => void;
   readonly onOpenOverview: () => void;
   readonly onOpenWorkflows: () => void;
-  readonly onOpenUsage: () => void;
+  readonly onOpenUsage: (account?: import("../usage/limitsGlance").RingAccount) => void;
   readonly onOpenStatusSettings: () => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
@@ -199,6 +201,7 @@ function ThreadNavigationSidebarPane(
     archiveThread,
     settleThread,
     unsettleThread,
+    setThreadAutoSettle,
     confirmDeleteThread,
     snoozeThread,
     unsnoozeThread,
@@ -347,6 +350,10 @@ function ThreadNavigationSidebarPane(
     // unchanged: after a clamped fire (wake beyond the 32-bit setTimeout
     // range) the boundary string is identical and the chain would die.
   }, [nextSnoozeWakeAt, snoozeWakeTick]);
+  const allFaceThreads = useMemo(
+    () => groupComparisonThreads(sessionBoxFaceThreads(threads)),
+    [threads],
+  );
   const listItems = useMemo(() => {
     // Queued offline tasks are not thread shells, so the v2 item builder
     // never sees them; the shared splice puts them below live work (mirrors
@@ -367,8 +374,10 @@ function ThreadNavigationSidebarPane(
       queuedThreadKeys,
       moveAvailability: threadMoveAvailability,
       shelfPreferencesLoading: !shelfPreferencesLoaded,
+      faceThreads: allFaceThreads,
     });
   }, [
+    allFaceThreads,
     nowMinute,
     pendingTasks,
     props.searchQuery,
@@ -539,6 +548,7 @@ function ThreadNavigationSidebarPane(
               settlementSupported={settlementEnvironmentIds.has(thread.environmentId)}
               onSettleThread={settleThread}
               onUnsettleThread={unsettleThread}
+              onSetThreadAutoSettle={setThreadAutoSettle}
               pinned={item.item.pinned}
               longRunningStatus={item.item.longRunningStatus}
               snoozeWakeLabelText={item.snoozeWakeLabelText}
@@ -636,6 +646,7 @@ function ThreadNavigationSidebarPane(
       settlementEnvironmentIds,
       settleThread,
       unsettleThread,
+      setThreadAutoSettle,
       toggleSnoozedShelf,
       unpinThread,
       unsnoozeThread,
@@ -800,6 +811,7 @@ function ThreadNavigationSidebarPane(
             <BesideChat
               key={scopedThreadKey(beside.thread.environmentId, beside.thread.id)}
               {...beside}
+              visible={props.visible}
               top={insets.top}
               bottom={insets.bottom}
               left={insets.left}

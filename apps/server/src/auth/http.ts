@@ -2,6 +2,8 @@ import {
   authScopeRequiredResponse,
   AuthAccessReadScope,
   AuthAccessWriteScope,
+  AuthSessionId,
+  AuthSettingsWriteScope,
   AuthStandardClientScopes,
   AuthGrantScope,
   EnvironmentAuthInvalidError,
@@ -25,14 +27,20 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { identity } from "effect/Function";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Cookies from "effect/http/Cookies";
 import * as HttpEffect from "effect/http/HttpEffect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import { sessionCookieOptions } from "../httpSecurity.ts";
+import { ownerMediaRoute } from "../preview/OwnerMediaRoute.ts";
+import {
+  httpRequestProvenance,
+  isDirectOwnerProof,
+  isDirectOwnerRoute,
+} from "../requestProvenance.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as E2eRequestSession from "./E2eRequestSession.ts";
 import * as OwnerSession from "./OwnerSession.ts";
@@ -40,6 +48,12 @@ import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { prepareRequestDpopProof } from "./dpop.ts";
+import {
+  listOwnerKeys,
+  ownerKeyForSession,
+  ownerKeySessions,
+  removeOwnerKey,
+} from "./TrustedOwnerKeys.ts";
 
 const CREDENTIAL_RESPONSE_HEADERS = {
   "cache-control": "no-store",
@@ -124,6 +138,13 @@ export function failEnvironmentInvalidRequest(reason: EnvironmentRequestInvalidR
   );
 }
 
+const DIRECT_OWNER_ROUTE_GUIDANCE =
+  "direct-owner (connect directly as the owner without a relay or proxy, or run t3 pair / t3 auth locally)";
+const DIRECT_OWNER_SESSION_GUIDANCE =
+  "direct-owner (create admin pairing links from desktop, an owner-paired direct session, or run t3 pair / t3 auth locally)";
+const E2E_REQUIRE_OWNER_GUIDANCE =
+  "direct-owner (create pairing links on this Mac while end-to-end encryption is required)";
+
 export function failEnvironmentScopeRequired(requiredScope: AuthEnvironmentScope) {
   return currentEnvironmentTraceId.pipe(
     Effect.flatMap((traceId) =>
@@ -131,6 +152,21 @@ export function failEnvironmentScopeRequired(requiredScope: AuthEnvironmentScope
         new EnvironmentScopeRequiredError({
           code: "insufficient_scope",
           ...authScopeRequiredResponse(requiredScope),
+          traceId,
+        }),
+      ),
+    ),
+  );
+}
+
+function failEnvironmentDirectOwnerRequired(guidance: string) {
+  return currentEnvironmentTraceId.pipe(
+    Effect.flatMap((traceId) =>
+      Effect.fail(
+        new EnvironmentScopeRequiredError({
+          code: "insufficient_scope",
+          requiredScope: AuthAccessWriteScope,
+          requiredPermission: guidance,
           traceId,
         }),
       ),
@@ -469,7 +505,19 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const session = yield* EnvironmentAuthenticatedPrincipal;
             yield* appendCredentialResponseHeaders;
-            return yield* serverAuth.issueWebSocketTicket(session, { use: args.params.use });
+            // Only the authenticated, direct POST can attest the phone's media path.
+            // Encrypted inner requests have no independently verifiable peer address.
+            const binding =
+              args.params.use === "media" && !(yield* E2eRequestSession.isInside)
+                ? ownerMediaRoute(
+                    { ...session, scopes: [...session.scopes] },
+                    yield* HttpServerRequest.HttpServerRequest,
+                  )
+                : undefined;
+            return yield* serverAuth.issueWebSocketTicket(session, {
+              use: args.params.use,
+              ...(binding ? { ownerMediaRoute: binding } : {}),
+            });
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("websocket_ticket_issuance_failed", error),
@@ -494,6 +542,40 @@ export const layer = HttpApiBuilder.group(
                 return yield* failEnvironmentScopeRequired(delegatedScope);
               }
             }
+            if (delegatedScopes.includes(AuthAccessWriteScope)) {
+              const ownerSession = yield* OwnerSession.current;
+              if (!(Option.isSome(ownerSession) && ownerSession.value.source === "control")) {
+                const insideE2e = yield* E2eRequestSession.isInside;
+                const request = yield* HttpServerRequest.HttpServerRequest;
+                const provenance = httpRequestProvenance(request);
+                if (insideE2e || !isDirectOwnerRoute(provenance)) {
+                  return yield* failEnvironmentDirectOwnerRequired(DIRECT_OWNER_ROUTE_GUIDANCE);
+                }
+                const desktopBootstrap =
+                  Option.isSome(ownerSession) && ownerSession.value.source === "desktop-bootstrap"
+                    ? (true as const)
+                    : undefined;
+                const directOwner = isDirectOwnerProof(
+                  {
+                    subject: session.subject,
+                    method: session.method,
+                    scopes: [...session.scopes],
+                    ...(desktopBootstrap ? { desktopBootstrap } : {}),
+                    ...(session.proofKeyThumbprint
+                      ? { proofKeyThumbprint: session.proofKeyThumbprint }
+                      : {}),
+                  },
+                  provenance,
+                );
+                const directStartupBootstrap =
+                  session.subject === EnvironmentAuth.INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT &&
+                  session.scopes.has(AuthSettingsWriteScope) &&
+                  session.scopes.has(AuthAccessWriteScope);
+                if (!directOwner && !directStartupBootstrap) {
+                  return yield* failEnvironmentDirectOwnerRequired(DIRECT_OWNER_SESSION_GUIDANCE);
+                }
+              }
+            }
             return yield* serverAuth.issuePairingCredential(args.payload);
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
@@ -501,7 +583,8 @@ export const layer = HttpApiBuilder.group(
           ),
           // Require mode, no owner session (A-E7a.5): the declared 403, no new error kind.
           Effect.catchTags({
-            ServerAuthOwnerRequiredError: () => failEnvironmentScopeRequired(AuthAccessWriteScope),
+            ServerAuthOwnerRequiredError: () =>
+              failEnvironmentDirectOwnerRequired(E2E_REQUIRE_OWNER_GUIDANCE),
           }),
         ),
       )
@@ -551,10 +634,27 @@ export const layer = HttpApiBuilder.group(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const session = yield* requireEnvironmentScope(AuthAccessWriteScope);
+            const ownerKey = ownerKeyForSession(args.payload.sessionId);
+            const ownerSessions = ownerKey === undefined ? [] : ownerKeySessions(ownerKey);
             const revoked = yield* serverAuth.revokeClientSession(
               session.sessionId,
               args.payload.sessionId,
             );
+            // A revoked owner phone stops being one: it could sign in again through T3 Connect.
+            // Removing the key also ends its encrypted sockets and viewers on any session.
+            if (ownerKey !== undefined) {
+              const removed = removeOwnerKey(ownerKey);
+              // End its other sessions either way, so a failed save leaves it signed out.
+              for (const id of ownerSessions) {
+                if (id === session.sessionId || id === args.payload.sessionId) continue;
+                yield* serverAuth.revokeSession(AuthSessionId.make(id));
+              }
+              if (!removed)
+                return yield* failEnvironmentInternal(
+                  "client_session_revoke_failed",
+                  new Error("Revoked, but the phone is still in Your phones. Remove it there."),
+                );
+            }
             return { revoked };
           },
           Effect.catchTags({
@@ -573,6 +673,13 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const session = yield* requireEnvironmentScope(AuthAccessWriteScope);
             const revokedCount = yield* serverAuth.revokeOtherClientSessions(session.sessionId);
+            // Signing out every other client also stops every added phone being an owner.
+            for (const phone of listOwnerKeys())
+              if (!removeOwnerKey(phone.thumbprint))
+                return yield* failEnvironmentInternal(
+                  "client_session_revoke_failed",
+                  new Error("An owner phone key could not be removed."),
+                );
             return { revokedCount };
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>

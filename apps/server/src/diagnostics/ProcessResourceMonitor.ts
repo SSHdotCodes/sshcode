@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ResourceTelemetry from "../resourceTelemetry/ResourceTelemetry.ts";
+import { sanitizeDiagnosticText, sanitizeProcessCommandForIdentity } from "./commandRedaction.ts";
 
 export class ProcessResourceMonitor extends Context.Service<
   ProcessResourceMonitor,
@@ -40,7 +41,11 @@ export const make = Effect.fn("makeProcessResourceMonitor")(function* () {
             processKey: `${entry.identity.pid}:${entry.identity.startTimeMs}`,
             pid: entry.identity.pid,
             ppid: entry.ppid,
-            command: entry.command || entry.name || "unknown",
+            command:
+              sanitizeProcessCommandForIdentity(
+                entry.identity,
+                entry.command || entry.name || "unknown",
+              ) || "unknown",
             depth: entry.depth,
             isServerRoot: entry.category === "server",
             firstSeenAt: entry.firstSeenAt,
@@ -75,7 +80,7 @@ export const make = Effect.fn("makeProcessResourceMonitor")(function* () {
           error: history.health.native.lastError.pipe(
             Option.map((message) => ({
               failureTag: "ProcessDiagnosticsQueryFailedError" as const,
-              message,
+              message: sanitizeDiagnosticText(message),
             })),
           ),
         };

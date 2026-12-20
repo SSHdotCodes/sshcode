@@ -22,6 +22,7 @@ import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
+import { sessionBoxFaceThreads } from "@t3tools/client-runtime/state/session-boxes";
 import { AppActivityIndicator } from "../../components/AppActivityIndicator";
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
 import { markLoad } from "@t3tools/client-runtime/load-marks";
@@ -45,7 +46,16 @@ import {
 import { useProjects } from "../../state/entities";
 import { useAtomValue } from "@effect/atom-react";
 import { useFocusEffect } from "@react-navigation/native";
-import { use, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import {
+  use,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react";
 import {
   ActionSheetIOS,
   Alert,
@@ -138,6 +148,8 @@ import {
   homeFirstScreenFilterKey,
   homeFirstScreenSignature,
   readHomeBootFirstScreenSync,
+  restorePendingHomeRows,
+  restorePendingHomeCapabilities,
 } from "./home-boot-snapshot";
 import {
   holdLaunchSplashForHomeRows,
@@ -175,6 +187,10 @@ interface HomeScreenProps {
   readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
   readonly onSettleThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
   readonly onUnsettleThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
+  readonly onSetThreadAutoSettle: (
+    thread: EnvironmentThreadShell,
+    enabled: boolean,
+  ) => Promise<boolean>;
   readonly onArchiveThread: (thread: EnvironmentThreadShell) => void;
   readonly onDeleteThread: (thread: EnvironmentThreadShell) => void;
   readonly onSnoozeThread: (
@@ -282,6 +298,10 @@ function renderHomeScrollView(props: ScrollViewProps) {
   return <HomeScrollView {...props} />;
 }
 
+// The gesture hooks memoize on this object, so an inline literal made a new gesture on every
+// Home render, and with it a new prop for every visible row.
+const HOME_SCROLL_GESTURE_CONFIG = { disableReanimated: true } as const;
+
 /* ─── Main screen ────────────────────────────────────────────────────── */
 
 export function HomeScreen(props: HomeScreenProps) {
@@ -350,12 +370,20 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   );
   const chatTabs = useHomeChatTabs(filteredThreads, connectionPhases, selectedMachine);
   const bootFilterKey = homeFirstScreenFilterKey(selectedMachine, chatTabs.selected);
+  // A fast Mac must not erase a remote host's rows while its shell is loading,
+  // including when only one of the two on-disk caches is usable.
+  const beforeCatalog = !allProps.environments.length && !allProps.threads.length;
+  const pendingHosts = beforeCatalog ? undefined : allProps.readOnlyEnvironmentIds;
+  const restoringHome = beforeCatalog || (pendingHosts?.size ?? 0) > 0;
   const bootFirstScreen =
-    allProps.threads.length === 0 && allProps.searchQuery.trim().length === 0
+    restoringHome && allProps.searchQuery.trim().length === 0
       ? readHomeBootFirstScreenSync(bootFilterKey)
       : null;
-  const usingBootFirstScreen = bootFirstScreen !== null;
-  const effectiveThreads = usingBootFirstScreen ? bootFirstScreen.threads : filteredThreads;
+  const effectiveThreads = useMemo(
+    () => restorePendingHomeRows(filteredThreads, bootFirstScreen?.threads, pendingHosts),
+    [filteredThreads, bootFirstScreen, pendingHosts],
+  );
+  const usingBootFirstScreen = effectiveThreads !== filteredThreads;
   const props = { ...allProps, threads: effectiveThreads, pendingTasks: filteredPending };
   const [collapsedCategories, setCollapsedCategories] = useState<ReadonlySet<string>>(
     () => new Set(["Snoozed", "Settled"]),
@@ -384,7 +412,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   // Let trackpad scrolling coexist with each row's horizontal swipe gesture.
   // This gesture only declares the native scroll relation. Keeping its event
   // handler on JS avoids freezing Reanimated handler refs shared with swipe rows.
-  const homeScrollGesture = useNativeGesture({ disableReanimated: true });
+  const homeScrollGesture = useNativeGesture(HOME_SCROLL_GESTURE_CONFIG);
   const insets = useSafeAreaInsets();
   const { fabClearance } = useAndroidControlSizing();
   const screenMetrics = useNativeLayoutMetrics();
@@ -448,8 +476,10 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     [searchMatches],
   );
   const projects = useProjects();
-  const effectiveProjects =
-    projects.length === 0 && bootFirstScreen !== null ? bootFirstScreen.projects : projects;
+  const effectiveProjects = useMemo(
+    () => restorePendingHomeRows(projects, bootFirstScreen?.projects, pendingHosts),
+    [projects, bootFirstScreen, pendingHosts],
+  );
   const projectByKey = useMemo(
     () =>
       new Map(
@@ -761,18 +791,33 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     pinReorderEnvironmentIds,
     titleRegenerationEnvironmentIds,
   } = listEnvironments;
-  const settlementEnvironmentIds =
-    usingBootFirstScreen && liveSettlementEnvironmentIds.size === 0
-      ? bootFirstScreen.settlementEnvironmentIds
-      : liveSettlementEnvironmentIds;
-  const snoozeEnvironmentIds =
-    usingBootFirstScreen && liveSnoozeEnvironmentIds.size === 0
-      ? bootFirstScreen.snoozeEnvironmentIds
-      : liveSnoozeEnvironmentIds;
-  const pinningEnvironmentIds =
-    usingBootFirstScreen && livePinningEnvironmentIds.size === 0
-      ? bootFirstScreen.pinningEnvironmentIds
-      : livePinningEnvironmentIds;
+  const settlementEnvironmentIds = useMemo(
+    () =>
+      restorePendingHomeCapabilities(
+        liveSettlementEnvironmentIds,
+        bootFirstScreen?.settlementEnvironmentIds,
+        pendingHosts,
+      ),
+    [liveSettlementEnvironmentIds, bootFirstScreen, pendingHosts],
+  );
+  const snoozeEnvironmentIds = useMemo(
+    () =>
+      restorePendingHomeCapabilities(
+        liveSnoozeEnvironmentIds,
+        bootFirstScreen?.snoozeEnvironmentIds,
+        pendingHosts,
+      ),
+    [liveSnoozeEnvironmentIds, bootFirstScreen, pendingHosts],
+  );
+  const pinningEnvironmentIds = useMemo(
+    () =>
+      restorePendingHomeCapabilities(
+        livePinningEnvironmentIds,
+        bootFirstScreen?.pinningEnvironmentIds,
+        pendingHosts,
+      ),
+    [livePinningEnvironmentIds, bootFirstScreen, pendingHosts],
+  );
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder(nowMinute, snoozeWakeTick);
   // Up/down menu availability for every pinned row, computed once per rebuild
@@ -906,6 +951,9 @@ function HomeScreenContent(allProps: HomeScreenProps) {
           ),
     [props.pendingTasks, v2SearchQuery],
   );
+  // Topic paintings come from the full unfiltered chat set so switching machines,
+  // chat tabs, search queries, or collapsed shelves never re-picks a chat's picture.
+  const allFaceThreads = useMemo(() => sessionBoxFaceThreads(allProps.threads), [allProps.threads]);
   const threadListV2Items = useMemo(
     () =>
       buildThreadListV2ListItems({
@@ -917,8 +965,10 @@ function HomeScreenContent(allProps: HomeScreenProps) {
         queuedThreadKeys,
         moveAvailability: threadMoveAvailability,
         shelfPreferencesLoading: !shelfPreferencesLoaded,
+        faceThreads: allFaceThreads,
       }),
     [
+      allFaceThreads,
       nowMinute,
       queuedThreadKeys,
       threadMoveAvailability,
@@ -1064,6 +1114,16 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     [props.onSelectThread, props.searchQuery, rememberSearch, threadSearchMatchByKey],
   );
   useThreadJumpShortcuts(searchListItems, selectSearchThread);
+  // Rows get one callback for the screen's lifetime that reads the current search matches when
+  // tapped. Rebuilding it whenever the list changed re-rendered every visible row.
+  const latestSelectSearchThread = useRef(selectSearchThread);
+  useLayoutEffect(() => {
+    latestSelectSearchThread.current = selectSearchThread;
+  });
+  const selectRowThread = useCallback(
+    (thread: EnvironmentThreadShell) => latestSelectSearchThread.current(thread),
+    [],
+  );
   useEffect(() => {
     if (swipeEnabled) activateVisibleRows(homeListItems);
   }, [activateVisibleRows, swipeEnabled, homeListItems]);
@@ -1128,6 +1188,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
           settlementSupported={settlementEnvironmentIds.has(thread.environmentId)}
           onSettleThread={props.onSettleThread}
           onUnsettleThread={props.onUnsettleThread}
+          onSetThreadAutoSettle={props.onSetThreadAutoSettle}
           pinned={item.item.pinned}
           longRunningStatus={item.item.longRunningStatus}
           snoozeWakeLabelText={item.snoozeWakeLabelText}
@@ -1141,7 +1202,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
             }),
           )}
           searchQuery={props.searchQuery}
-          onSelectThread={selectSearchThread}
+          onSelectThread={selectRowThread}
           onDeleteThread={handleDeleteThread}
           onArchiveThread={props.onArchiveThread}
           onRenameThread={handleRenameThread}
@@ -1182,7 +1243,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
       props.readOnlyEnvironmentIds,
       props.onDeletePendingTask,
       props.onSelectPendingTask,
-      selectSearchThread,
+      selectRowThread,
       openBeside,
       props.searchQuery,
       primaryColumn,
@@ -1199,6 +1260,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
       settlementEnvironmentIds,
       props.onSettleThread,
       props.onUnsettleThread,
+      props.onSetThreadAutoSettle,
       props.searchQuery,
     ],
   );
@@ -1381,7 +1443,8 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     }
   }, [hasRenderableHomeRows, usingBootFirstScreen]);
   useEffect(() => {
-    if (usingBootFirstScreen || allProps.threads.length === 0 || hasSearchQuery) return;
+    // A partial list must never replace the complete first frame on disk.
+    if (restoringHome || allProps.threads.length === 0 || hasSearchQuery) return;
     if (threadListV2Items.length === 0) return;
     const snapshot = captureHomeFirstScreenSnapshot({
       filterKey: bootFilterKey,
@@ -1405,7 +1468,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     settlementEnvironmentIds,
     snoozeEnvironmentIds,
     threadListV2Items,
-    usingBootFirstScreen,
+    restoringHome,
   ]);
   // Connection state surfaces in the header title slot
   // (WorkspaceConnectionTitle) — nothing renders inside the list, so

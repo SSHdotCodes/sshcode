@@ -81,8 +81,8 @@ export const clearStaleGpuCaches = Effect.fn("desktop.userData.clearStaleGpuCach
     for (const name of GPU_CACHE_DIRECTORIES) {
       yield* fs.remove(path.join(input.userDataPath, name), { recursive: true, force: true });
     }
-    yield* fs.makeDirectory(input.userDataPath, { recursive: true });
-    yield* fs.writeFileString(markerPath, input.electronVersion);
+    yield* fs.makeDirectory(input.userDataPath, { recursive: true, mode: 0o700 });
+    yield* fs.writeFileString(markerPath, input.electronVersion, { mode: 0o600 });
   },
   (effect, input) =>
     effect.pipe(

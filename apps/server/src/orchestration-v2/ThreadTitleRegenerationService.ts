@@ -1,3 +1,4 @@
+import { lookBatches, readPicks } from "../sessionBoxes/existingLooks.ts";
 import * as BoxFaces from "../sessionBoxes/boxFaces.ts";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -17,6 +18,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 
@@ -33,7 +35,7 @@ import {
   subscribeRetitle,
   type RetitleCandidate,
 } from "../sessionBoxes/boxNamerCache.ts";
-import { faceFromPick, titlePictures } from "../sessionBoxes/boxFaces.ts";
+import { titleAppearance, titlePictures } from "../sessionBoxes/boxFaces.ts";
 import * as ChatTabs from "../sessionBoxes/chatTabs.ts";
 
 import { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
@@ -82,6 +84,7 @@ export class ThreadTitleRegenerationService extends Context.Service<
   }
 >()("t3/orchestration-v2/ThreadTitleRegenerationService") {}
 
+const encodeSelection = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const make = Effect.gen(function* () {
   const chatTabs = Option.getOrElse(
     yield* Effect.serviceOption(ChatTabs.ChatTabs),
@@ -97,27 +100,18 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const textGeneration = yield* TextGeneration.TextGeneration;
 
-  const complete = (input: {
-    readonly threadId: ThreadId;
-    readonly requestId: CommandId;
-    readonly title?: string;
-  }) =>
-    threads
-      .dispatch({
-        type: "thread.title.regeneration.complete",
-        commandId: CommandId.make(`${input.requestId}:title-complete`),
-        threadId: input.threadId,
-        requestId: input.requestId,
-        ...(input.title === undefined ? {} : { title: input.title }),
-      })
-      .pipe(Effect.asVoid);
+  type Outcome =
+    | { readonly type: "stale" }
+    | {
+        readonly type: "complete";
+        readonly title?: string;
+        readonly pick?: ReturnType<typeof titleAppearance>;
+      };
 
   const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
     "ThreadTitleRegenerationService.execute",
   )(function* (input) {
-    const outcome:
-      | { readonly type: "stale" }
-      | { readonly type: "complete"; readonly title?: string } = yield* Effect.gen(function* () {
+    const outcome: Outcome = yield* Effect.gen(function* () {
       const projection = yield* threads.getThreadRecords(
         input.threadId,
         ["messages"],
@@ -175,8 +169,6 @@ const make = Effect.gen(function* () {
         pictures: titlePictures(),
         ...(offerTabs ? { tabs: chatTabs.promptTabs() } : {}),
       });
-      const face = result.icon === undefined ? null : faceFromPick(result.icon);
-      if (face !== null) boxFaces.set(input.threadId, face);
       const generatedTitle = result.title.trim();
       // "No tab" for a vague first message waits for the refined title to decide.
       if (offerTabs && result.tab !== undefined && (result.tab !== "" || !result.needsRefinement)) {
@@ -187,10 +179,18 @@ const make = Effect.gen(function* () {
           now: yield* Clock.currentTimeMillis,
         });
       }
-      return generatedTitle === "New thread" ||
-        (input.kind.type === "regenerate" && generatedTitle === projection.thread.title.trim())
-        ? { type: "complete" as const }
-        : { type: "complete" as const, title: result.title };
+      if (
+        !generatedTitle ||
+        generatedTitle === "New thread" ||
+        generatedTitle === projection.thread.title.trim()
+      ) {
+        return { type: "complete" as const };
+      }
+      return {
+        type: "complete" as const,
+        title: generatedTitle,
+        pick: titleAppearance(result.icon),
+      };
     }).pipe(
       Effect.retry({
         times: input.kind.type === "initial" ? 2 : 0,
@@ -219,10 +219,25 @@ const make = Effect.gen(function* () {
     if (outcome.type === "stale") {
       return;
     }
-    yield* complete({
-      ...input,
+    const { storedEvents } = yield* threads.dispatch({
+      type: "thread.title.regeneration.complete",
+      commandId: CommandId.make(`${input.requestId}:title-complete`),
+      threadId: input.threadId,
+      requestId: input.requestId,
       ...(outcome.title === undefined ? {} : { title: outcome.title }),
+      ...(outcome.pick?.look ? { titleLook: outcome.pick.look } : {}),
     });
+    // A manual rename or newer request may have superseded this one during the model call.
+    if (
+      outcome.pick?.face &&
+      storedEvents.some(
+        ({ event }) =>
+          event.type === "thread.metadata-updated" &&
+          event.payload.id === input.threadId &&
+          event.payload.title === outcome.title,
+      )
+    )
+      boxFaces.set(input.threadId, outcome.pick.face);
   });
 
   // Titles follow the work: when the local box namer reads that a chat has moved on from
@@ -343,6 +358,113 @@ const make = Effect.gen(function* () {
     ),
   );
   yield* Effect.forkScoped(sortExistingChats);
+
+  // No transcripts or project folders in the prompt. Sort the first small
+  // batch for immediate use, then work through the rest one batch at a time.
+  const existingLooks = Effect.gen(function* () {
+    if (chatTabs.looksPicked()) return;
+    const snapshot = yield* threads.getShellSnapshot();
+    const settings = yield* serverSettings.getSettings;
+    type Choice = { selection: typeof settings.textGenerationModelSelection; key: string };
+    const choices = new Map<string, Choice>();
+    let pending = [...snapshot.threads, ...snapshot.archivedThreads];
+    const modelFor = (t: (typeof pending)[number]) => {
+      const cached = choices.get(t.projectId);
+      if (cached) return cached;
+      const selection = resolveProjectSettings(settings, t.projectId).settings
+        .textGenerationModelSelection;
+      const entry = { selection, key: encodeSelection(selection) };
+      choices.set(t.projectId, entry);
+      return entry;
+    };
+    let writes = 0;
+    let calls = 0;
+    let complete = true;
+    // One small head start for each model's pinned/working chats. A miss
+    // gets another chance before the backlog of finished helpers.
+    const initial = lookBatches(pending, modelFor);
+    const priority = initial.filter((b) => b.rank <= 1);
+    pending = initial.filter((b) => b.rank > 1).flatMap((b) => b.rows.flat());
+    const failures = new Map<string, number>();
+    for (const round of ["priority", 50, 20, 10] as const) {
+      const batches = round === "priority" ? priority : lookBatches(pending, modelFor, round);
+      if (round !== "priority") {
+        if (!batches.length) break;
+        pending = [];
+      }
+      if (round === 20 || round === 10) {
+        // Bound calls to a down provider. Retry only unresolved titles,
+        // regrouped into smaller requests, with a longer pause after outages.
+        if ([...failures.values()].some((n) => n >= 3)) yield* Effect.sleep("2 minutes");
+        failures.clear();
+      }
+      for (const { key, selection, rows } of batches) {
+        if ((failures.get(key) ?? 0) >= 3) {
+          pending.push(...rows.flat());
+          continue;
+        }
+        // Prefer a current project. Some old conversations have outlived their folders.
+        let cwd: string | undefined;
+        for (const projectId of new Set(rows.flat().map((t) => t.projectId))) {
+          const project = yield* projects.get(projectId);
+          if (Option.isSome(project) && !project.value.deletedAt) {
+            cwd = project.value.workspaceRoot;
+            break;
+          }
+        }
+        if (!cwd) {
+          complete = false;
+          continue;
+        }
+        if (calls++ > 0) yield* Effect.sleep("20 seconds");
+        const result = yield* textGeneration
+          .generateChatTabs({
+            cwd,
+            modelSelection: selection,
+            tabs: [],
+            looksOnly: true,
+            chats: rows.map(([t], index) => ({
+              id: "c" + (index + 1),
+              title: t!.title.slice(0, 200),
+            })),
+          })
+          .pipe(Effect.timeout(TITLE_GENERATION_LIMIT), Effect.option);
+        const picks = Option.isSome(result) ? readPicks(result.value.assignments, rows.length) : [];
+        failures.set(key, picks.some(Boolean) ? 0 : (failures.get(key) ?? 0) + 1);
+        for (const [i, threadsWithTitle] of rows.entries()) {
+          const code = picks[i];
+          if (!code) {
+            pending.push(...threadsWithTitle);
+            continue;
+          }
+          for (const thread of threadsWithTitle) {
+            const saved = yield* threads
+              .dispatch({
+                type: "thread.metadata.update",
+                threadId: thread.id,
+                commandId: CommandId.make("background-look-v2:" + thread.id),
+                appearancePatch: { suggested: { code, forTitle: thread.title } },
+              })
+              .pipe(Effect.option);
+            if (Option.isNone(saved)) complete = false;
+            // Give the writer time for live turns even if thousands of children share a title.
+            if (++writes % 8 === 0) yield* Effect.sleep("100 millis");
+          }
+        }
+      }
+    }
+    if (complete && !pending.length) chatTabs.markLooksPicked();
+  }).pipe(
+    Effect.delay("15 seconds"),
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.interrupt
+        : Effect.logWarning(
+            "Chat background selection paused. Unfinished chats will resume at the next launch.",
+          ),
+    ),
+  );
+  yield* Effect.forkScoped(existingLooks);
 
   return ThreadTitleRegenerationService.of({ execute });
 });

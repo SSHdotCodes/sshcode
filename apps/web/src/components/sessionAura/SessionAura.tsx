@@ -1,3 +1,4 @@
+import { auraTuning } from "@t3tools/shared/titleLook";
 import {
   type AuraLook,
   auraBolts,
@@ -107,13 +108,17 @@ export function isSessionAuraRendered(presence: "rest" | "live", tone: SessionAu
 const vars = (values: Record<string, string | number>) => values as CSSProperties;
 
 interface LayerProps {
+  readonly density: number;
   readonly seed: string;
   readonly look: AuraLook;
 }
 
-function Lightning({ seed, look }: LayerProps) {
+function Lightning({ density, seed, look }: LayerProps) {
   const bolts = useMemo(() => auraBolts(seed), [seed]);
-  const crackles = useMemo(() => auraCrackles(seed, look), [seed, look]);
+  const crackles = useMemo(
+    () => auraCrackles(seed, look, Math.round(8 * density)),
+    [seed, look, density],
+  );
   return (
     <>
       {crackles.map((crackle, index) => (
@@ -183,8 +188,19 @@ function Aurora({ seed }: LayerProps) {
   );
 }
 
-function Stars({ seed, group }: { readonly seed: string; readonly group: "a" | "b" }) {
-  const stars = useMemo(() => auraSparks(seed, `stars-${group}`, 9), [seed, group]);
+function Stars({
+  seed,
+  group,
+  density,
+}: {
+  readonly density: number;
+  readonly seed: string;
+  readonly group: "a" | "b";
+}) {
+  const stars = useMemo(
+    () => auraSparks(seed, `stars-${group}`, Math.round(9 * density)),
+    [seed, group, density],
+  );
   return (
     <span data-aura={`stars stars-${group}`}>
       {stars.map((star, index) => (
@@ -198,7 +214,7 @@ function Stars({ seed, group }: { readonly seed: string; readonly group: "a" | "
   );
 }
 
-function Nebula({ seed }: LayerProps) {
+function Nebula({ density, seed }: LayerProps) {
   const extras = useMemo(() => {
     const [meteor, ...flares] = auraSparks(seed, "nebula", 3);
     return { meteor: meteor!, flares };
@@ -207,8 +223,8 @@ function Nebula({ seed }: LayerProps) {
     <>
       <span data-aura="cloud cloud-1" />
       <span data-aura="cloud cloud-2" />
-      <Stars seed={seed} group="a" />
-      <Stars seed={seed} group="b" />
+      <Stars seed={seed} density={density} group="a" />
+      <Stars seed={seed} density={density} group="b" />
       {extras.flares.map((flare, index) => (
         <span
           key={index}
@@ -232,8 +248,11 @@ function Nebula({ seed }: LayerProps) {
   );
 }
 
-function Embers({ seed }: LayerProps) {
-  const embers = useMemo(() => auraSparks(seed, "embers", 14), [seed]);
+function Embers({ density, seed }: LayerProps) {
+  const embers = useMemo(
+    () => auraSparks(seed, "embers", Math.round(14 * density)),
+    [seed, density],
+  );
   return (
     <>
       <span data-aura="heat" />
@@ -276,7 +295,7 @@ const WAVE = (height: number, amplitude: number) => {
   return `M0 ${height} ${half(0)} ${half(100)} ${half(200)} ${half(300)}`;
 };
 
-function Waves({ seed }: LayerProps) {
+function Waves({ density, seed }: LayerProps) {
   const shape = useMemo(() => {
     const random = auraRandom(`${seed}:waves`);
     return [
@@ -285,7 +304,10 @@ function Waves({ seed }: LayerProps) {
       { part: "wave wave-front", d: WAVE(43 + random() * 3, 3 + random() * 2) },
     ];
   }, [seed]);
-  const glints = useMemo(() => auraSparks(seed, "glints", 7), [seed]);
+  const glints = useMemo(
+    () => auraSparks(seed, "glints", Math.round(7 * density)),
+    [seed, density],
+  );
   return (
     <>
       {shape.map((wave) => (
@@ -309,8 +331,8 @@ function Waves({ seed }: LayerProps) {
   );
 }
 
-function Glyphs({ seed }: LayerProps) {
-  const columns = useMemo(() => auraGlyphColumns(seed), [seed]);
+function Glyphs({ density, seed }: LayerProps) {
+  const columns = useMemo(() => auraGlyphColumns(seed, Math.round(6 * density)), [seed, density]);
   return (
     <>
       {columns.map((column, index) => (
@@ -330,17 +352,17 @@ function Glyphs({ seed }: LayerProps) {
   );
 }
 
-function Fireflies({ seed }: LayerProps) {
+function Fireflies({ density, seed }: LayerProps) {
   const flies = useMemo(() => {
     const random = auraRandom(`${seed}:fireflies`);
-    return auraSparks(seed, "fireflies", 10).map((fly) => ({
+    return auraSparks(seed, "fireflies", Math.round(10 * density)).map((fly) => ({
       ...fly,
       dx1: Math.round((random() - 0.5) * 34),
       dy1: Math.round((random() - 0.5) * 22),
       dx2: Math.round((random() - 0.5) * 34),
       dy2: Math.round((random() - 0.5) * 22),
     }));
-  }, [seed]);
+  }, [seed, density]);
   return (
     <>
       {flies.map((fly, index) => (
@@ -405,6 +427,7 @@ const LAYERS: Record<SessionAuraEffect, (props: LayerProps) => ReactNode> = {
  */
 export const SessionAura = memo(function SessionAura({
   effect,
+  tuning,
   color,
   seed,
   tone = "quiet",
@@ -413,6 +436,7 @@ export const SessionAura = memo(function SessionAura({
   className,
 }: {
   readonly effect: SessionAuraEffect;
+  readonly tuning?: string | undefined;
   readonly color: string;
   /** Usually the chat's id: keeps its colors, light, bolts and stars its own. */
   readonly seed: string;
@@ -425,6 +449,7 @@ export const SessionAura = memo(function SessionAura({
   readonly emblem?: string | null | undefined;
   readonly className?: string;
 }) {
+  const tune = auraTuning(tuning);
   const rendered = isSessionAuraRendered(presence, tone);
   const rootRef = useRef<HTMLSpanElement | null>(null);
   useAuraPause(rootRef, rendered, presence === "live");
@@ -436,6 +461,7 @@ export const SessionAura = memo(function SessionAura({
       ref={rootRef}
       aria-hidden
       data-session-aura=""
+      data-detailed={tune.accent ? "" : undefined}
       data-presence={presence}
       data-effect={effect}
       data-tone={tone}
@@ -443,8 +469,15 @@ export const SessionAura = memo(function SessionAura({
       className={className}
       style={vars({
         "--aura-src": color,
-        "--aura-shift": look.shift,
-        "--aura-tempo": look.tempo,
+        "--aura-shade": look.shade,
+        "--aura-tempo": look.tempo * tune.tempo,
+        ...(tune.accent
+          ? {
+              "--aura-accent": tune.accent,
+              "--aura-level": tune.strength,
+              "--aura-spacing": 1 / tune.density,
+            }
+          : {}),
         "--lx": `${look.lightX}%`,
         "--ly": `${look.lightY}%`,
         "--sheen-d": `${look.sheenDelay}s`,
@@ -457,7 +490,7 @@ export const SessionAura = memo(function SessionAura({
             <span data-aura="emblem" style={vars({ "--emblem": `url("${emblem}")` })} />
           ) : null}
           <span data-aura="light" />
-          <Layers seed={seed} look={look} />
+          <Layers seed={seed} look={look} density={tune.density} />
           <span data-aura="sheen" />
           <span data-aura="rim" />
         </span>

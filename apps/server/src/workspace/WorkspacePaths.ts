@@ -7,12 +7,18 @@
  * @module WorkspacePaths
  */
 
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -116,8 +122,33 @@ export class WorkspacePaths extends Context.Service<
       { absolutePath: string; relativePath: string },
       WorkspacePathOutsideRootError
     >;
+    /**
+     * Returns the normalized path when `workspaceRoot` is currently known to be
+     * absent (ENOENT), without performing filesystem I/O.
+     */
+    readonly getKnownMissingWorkspaceRoot?: (workspaceRoot: string) => Effect.Effect<string | null>;
   }
 >()("t3/workspace/WorkspacePaths") {}
+
+const MAX_MISSING_ROOTS = 512;
+const MAX_MISSING_ROOT_WATCHERS = 32;
+const MAX_ANCESTOR_WALK_DEPTH = 64;
+const UNWATCHED_MISSING_ROOT_TTL_MS = 15_000;
+
+interface MissingRootEntry {
+  readonly normalizedRoot: string;
+  readonly ancestor: string | null;
+  readonly watchedChildPath: string | null;
+  watched: boolean;
+  expiresAt: number | null;
+}
+
+interface AncestorWatcher {
+  readonly ancestor: string;
+  readonly roots: Set<string>;
+  fiber: Fiber.Fiber<void, never> | undefined;
+  closed: boolean;
+}
 
 function toPosixRelativePath(input: string): string {
   return input.replaceAll("\\", "/");
@@ -126,6 +157,76 @@ function toPosixRelativePath(input: string): string {
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const serviceScope = yield* Effect.serviceOption(Scope.Scope);
+  const platform = yield* HostProcess.Platform;
+  const caseInsensitive = platform === "darwin" || platform === "win32";
+
+  const missingRoots = new Map<string, MissingRootEntry>();
+  const watchers = new Map<string, AncestorWatcher>();
+  const inFlightValidations = new Map<
+    string,
+    Deferred.Deferred<FileSystem.File.Info | null, WorkspaceRootStatFailedError>
+  >();
+  let invalidationEpoch = 0;
+
+  const pathsEqual = (left: string, right: string): boolean =>
+    caseInsensitive ? left.toLowerCase() === right.toLowerCase() : left === right;
+
+  const canonicalizeWorkspaceRoot = (workspaceRoot: string) =>
+    Effect.map(HostProcess.HomeDirectory, (homeDirectory) =>
+      path.resolve(expandHomePath(workspaceRoot.trim(), homeDirectory)),
+    );
+
+  const releaseWatcherIfEmpty = (ancestor: string): Effect.Effect<void> => {
+    const watcher = watchers.get(ancestor);
+    if (!watcher || watcher.roots.size > 0 || watcher.closed) {
+      return Effect.void;
+    }
+    watcher.closed = true;
+    watchers.delete(ancestor);
+    return watcher.fiber ? Fiber.interrupt(watcher.fiber).pipe(Effect.ignore) : Effect.void;
+  };
+
+  const removeMissingEntry = (normalizedRoot: string): Effect.Effect<void> => {
+    const existing = missingRoots.get(normalizedRoot);
+    if (!existing) {
+      return Effect.void;
+    }
+    missingRoots.delete(normalizedRoot);
+    if (existing.ancestor === null) {
+      return Effect.void;
+    }
+    const watcher = watchers.get(existing.ancestor);
+    if (!watcher) {
+      return Effect.void;
+    }
+    watcher.roots.delete(normalizedRoot);
+    return releaseWatcherIfEmpty(existing.ancestor);
+  };
+
+  const clearMissingRootsAtOrAbove = (normalizedRoot: string): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      invalidationEpoch += 1;
+      let current = normalizedRoot;
+      for (let depth = 0; depth <= MAX_ANCESTOR_WALK_DEPTH; depth += 1) {
+        if (missingRoots.has(current)) {
+          yield* removeMissingEntry(current);
+        }
+        const parent = path.dirname(current);
+        if (parent === current) {
+          break;
+        }
+        current = parent;
+      }
+    });
+
+  const evictOldestMissingEntryIfFull = Effect.suspend(() => {
+    if (missingRoots.size < MAX_MISSING_ROOTS) {
+      return Effect.void;
+    }
+    const oldestKey = missingRoots.keys().next().value;
+    return oldestKey === undefined ? Effect.void : removeMissingEntry(oldestKey);
+  });
 
   const statWorkspaceRoot = Effect.fn("WorkspacePaths.statWorkspaceRoot")(function* (
     workspaceRoot: string,
@@ -150,17 +251,333 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const findWatchTarget = (
+    normalizedRoot: string,
+  ): Effect.Effect<
+    | { readonly kind: "ancestor"; readonly ancestor: string; readonly watchedChildPath: string }
+    | { readonly kind: "unwatchable" }
+    | { readonly kind: "error" }
+  > =>
+    Effect.gen(function* () {
+      let child = normalizedRoot;
+      for (let depth = 0; depth < MAX_ANCESTOR_WALK_DEPTH; depth += 1) {
+        const parent = path.dirname(child);
+        if (parent === child) {
+          return { kind: "unwatchable" } as const;
+        }
+        const parentStat = yield* fileSystem.stat(parent).pipe(
+          Effect.match({
+            onFailure: (cause) =>
+              cause.reason._tag === "NotFound"
+                ? ({ kind: "not-found" } as const)
+                : ({ kind: "error" } as const),
+            onSuccess: (info) => ({ kind: "found", info }) as const,
+          }),
+        );
+        if (parentStat.kind === "error") {
+          return { kind: "error" } as const;
+        }
+        if (parentStat.kind === "found") {
+          if (parentStat.info.type === "Directory") {
+            return { kind: "ancestor", ancestor: parent, watchedChildPath: child } as const;
+          }
+          const grandParent = path.dirname(parent);
+          return grandParent !== parent
+            ? ({ kind: "ancestor", ancestor: grandParent, watchedChildPath: parent } as const)
+            : ({ kind: "unwatchable" } as const);
+        }
+        child = parent;
+      }
+      return { kind: "unwatchable" } as const;
+    });
+
+  const handleAncestorEvent = (
+    ancestor: string,
+    event: FileSystem.WatchEvent,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const watcher = watchers.get(ancestor);
+      if (!watcher || watcher.closed) {
+        return;
+      }
+      const changedPath = event.path.length > 0 ? path.resolve(ancestor, event.path) : null;
+      const toClear: Array<string> = [];
+      for (const root of watcher.roots) {
+        const entry = missingRoots.get(root);
+        if (!entry) {
+          watcher.roots.delete(root);
+          continue;
+        }
+        if (
+          changedPath === null ||
+          pathsEqual(changedPath, ancestor) ||
+          pathsEqual(changedPath, entry.normalizedRoot) ||
+          (entry.watchedChildPath !== null && pathsEqual(changedPath, entry.watchedChildPath))
+        ) {
+          toClear.push(root);
+        }
+      }
+      if (toClear.length > 0) {
+        invalidationEpoch += 1;
+        for (const root of toClear) {
+          yield* removeMissingEntry(root);
+        }
+      } else {
+        yield* releaseWatcherIfEmpty(ancestor);
+      }
+    });
+
+  const attachWatcher = (
+    ancestor: string,
+    normalizedRoot: string,
+    watchScope: Scope.Scope,
+  ): Effect.Effect<{ readonly watched: boolean; readonly newlyCreated: boolean }> =>
+    Effect.gen(function* () {
+      const existing = watchers.get(ancestor);
+      if (existing && !existing.closed) {
+        existing.roots.add(normalizedRoot);
+        return { watched: true, newlyCreated: false } as const;
+      }
+      if (watchers.size >= MAX_MISSING_ROOT_WATCHERS) {
+        return { watched: false, newlyCreated: false } as const;
+      }
+      let startupDone = false;
+      let started = false;
+      const watcher: AncestorWatcher = {
+        ancestor,
+        roots: new Set([normalizedRoot]),
+        fiber: undefined,
+        closed: false,
+      };
+      watchers.set(ancestor, watcher);
+      const cleanup = Effect.sync(() => {
+        if (watcher.closed) {
+          return;
+        }
+        watcher.closed = true;
+        if (watchers.get(ancestor) === watcher) {
+          watchers.delete(ancestor);
+        }
+        if (watcher.roots.size > 0) {
+          if (startupDone) {
+            invalidationEpoch += 1;
+          }
+          for (const root of watcher.roots) {
+            const entry = missingRoots.get(root);
+            if (entry?.ancestor === ancestor) {
+              missingRoots.delete(root);
+            }
+          }
+          watcher.roots.clear();
+        }
+      });
+      const fiber = yield* Effect.sync(() => {
+        started = true;
+      }).pipe(
+        Effect.andThen(
+          Stream.runForEach(fileSystem.watch(ancestor), (event) =>
+            handleAncestorEvent(ancestor, event),
+          ),
+        ),
+        Effect.catch(() => Effect.void),
+        Effect.ensuring(cleanup),
+        Effect.forkIn(watchScope, { startImmediately: true }),
+      );
+      watcher.fiber = fiber;
+      startupDone = true;
+      if (!started || watcher.closed) {
+        watcher.closed = true;
+        if (watchers.get(ancestor) === watcher) {
+          watchers.delete(ancestor);
+        }
+        watcher.roots.clear();
+        return { watched: false, newlyCreated: false } as const;
+      }
+      return { watched: true, newlyCreated: true } as const;
+    });
+
+  const getValidMissingEntry = (normalizedRoot: string): Effect.Effect<MissingRootEntry | null> =>
+    Effect.gen(function* () {
+      const entry = missingRoots.get(normalizedRoot);
+      if (!entry) {
+        return null;
+      }
+      if (entry.watched) {
+        // Refresh LRU order.
+        missingRoots.delete(normalizedRoot);
+        missingRoots.set(normalizedRoot, entry);
+        return entry;
+      }
+      const now = yield* Clock.currentTimeMillis;
+      if (entry.expiresAt !== null && now < entry.expiresAt) {
+        missingRoots.delete(normalizedRoot);
+        missingRoots.set(normalizedRoot, entry);
+        return entry;
+      }
+      yield* removeMissingEntry(normalizedRoot);
+      return null;
+    });
+
+  const rememberMissingRoot = (
+    workspaceRoot: string,
+    normalizedRoot: string,
+    startedEpoch: number,
+  ): Effect.Effect<FileSystem.File.Info | null, WorkspaceRootStatFailedError> =>
+    Effect.gen(function* () {
+      if (invalidationEpoch !== startedEpoch) {
+        return null;
+      }
+      const target = yield* findWatchTarget(normalizedRoot);
+      if (target.kind === "error" || invalidationEpoch !== startedEpoch) {
+        return null;
+      }
+      let watched = false;
+      let newlyCreated = false;
+      let ancestor: string | null = null;
+      let watchedChildPath: string | null = null;
+      if (target.kind === "ancestor" && Option.isSome(serviceScope)) {
+        ancestor = target.ancestor;
+        watchedChildPath = target.watchedChildPath;
+        const attached = yield* attachWatcher(ancestor, normalizedRoot, serviceScope.value);
+        watched = attached.watched;
+        newlyCreated = attached.newlyCreated;
+        if (!watched) {
+          ancestor = null;
+          watchedChildPath = null;
+        }
+      }
+      if (newlyCreated) {
+        // Close the race window where the directory was created between the initial
+        // ENOENT stat and the new OS watcher becoming active.
+        const verified = yield* statWorkspaceRoot(
+          workspaceRoot,
+          normalizedRoot,
+          "validate-existing",
+        ).pipe(
+          Effect.tapError(() =>
+            ancestor !== null
+              ? Effect.suspend(() => {
+                  watchers.get(ancestor!)?.roots.delete(normalizedRoot);
+                  return releaseWatcherIfEmpty(ancestor!);
+                })
+              : Effect.void,
+          ),
+        );
+        if (verified !== null) {
+          if (ancestor !== null) {
+            watchers.get(ancestor)?.roots.delete(normalizedRoot);
+            yield* releaseWatcherIfEmpty(ancestor);
+          }
+          yield* clearMissingRootsAtOrAbove(normalizedRoot);
+          return verified;
+        }
+        if (invalidationEpoch !== startedEpoch || watchers.get(ancestor!)?.closed) {
+          if (ancestor !== null) {
+            watchers.get(ancestor)?.roots.delete(normalizedRoot);
+            yield* releaseWatcherIfEmpty(ancestor);
+          }
+          return null;
+        }
+      }
+      if (invalidationEpoch !== startedEpoch) {
+        if (ancestor !== null) {
+          watchers.get(ancestor)?.roots.delete(normalizedRoot);
+          yield* releaseWatcherIfEmpty(ancestor);
+        }
+        return null;
+      }
+      yield* evictOldestMissingEntryIfFull;
+      const now = watched ? 0 : yield* Clock.currentTimeMillis;
+      missingRoots.delete(normalizedRoot);
+      missingRoots.set(normalizedRoot, {
+        normalizedRoot,
+        ancestor,
+        watchedChildPath,
+        watched,
+        expiresAt: watched ? null : now + UNWATCHED_MISSING_ROOT_TTL_MS,
+      });
+      return null;
+    });
+
+  const validateExistingCoalesced = (
+    workspaceRoot: string,
+    normalizedWorkspaceRoot: string,
+  ): Effect.Effect<FileSystem.File.Info | null, WorkspaceRootStatFailedError> =>
+    Effect.suspend(() => {
+      const existing = inFlightValidations.get(normalizedWorkspaceRoot);
+      if (existing) {
+        return Deferred.await(existing).pipe(
+          Effect.mapError((error) =>
+            error.workspaceRoot === workspaceRoot
+              ? error
+              : new WorkspaceRootStatFailedError({
+                  workspaceRoot,
+                  normalizedWorkspaceRoot: error.normalizedWorkspaceRoot,
+                  phase: error.phase,
+                  cause: error.cause,
+                }),
+          ),
+        );
+      }
+      const deferred = Deferred.makeUnsafe<
+        FileSystem.File.Info | null,
+        WorkspaceRootStatFailedError
+      >();
+      inFlightValidations.set(normalizedWorkspaceRoot, deferred);
+      const startedEpoch = invalidationEpoch;
+      const runValidation = statWorkspaceRoot(
+        workspaceRoot,
+        normalizedWorkspaceRoot,
+        "validate-existing",
+      ).pipe(
+        Effect.flatMap((info) =>
+          info !== null
+            ? clearMissingRootsAtOrAbove(normalizedWorkspaceRoot).pipe(Effect.as(info))
+            : rememberMissingRoot(workspaceRoot, normalizedWorkspaceRoot, startedEpoch),
+        ),
+        Effect.onExit((exit) => {
+          if (inFlightValidations.get(normalizedWorkspaceRoot) === deferred) {
+            inFlightValidations.delete(normalizedWorkspaceRoot);
+          }
+          return Deferred.done(deferred, exit).pipe(Effect.asVoid);
+        }),
+      );
+      const forkValidation = Option.isSome(serviceScope)
+        ? Effect.forkIn(runValidation, serviceScope.value, { startImmediately: true })
+        : Effect.forkDetach(runValidation, { startImmediately: true });
+      return forkValidation.pipe(Effect.andThen(Deferred.await(deferred)));
+    });
+
+  const getKnownMissingWorkspaceRoot: NonNullable<
+    WorkspacePaths["Service"]["getKnownMissingWorkspaceRoot"]
+  > = (workspaceRoot) =>
+    canonicalizeWorkspaceRoot(workspaceRoot).pipe(
+      Effect.flatMap((normalizedWorkspaceRoot) =>
+        getValidMissingEntry(normalizedWorkspaceRoot).pipe(
+          Effect.map((entry) => (entry !== null ? normalizedWorkspaceRoot : null)),
+        ),
+      ),
+    );
+
   const normalizeWorkspaceRoot: WorkspacePaths["Service"]["normalizeWorkspaceRoot"] = Effect.fn(
     "WorkspacePaths.normalizeWorkspaceRoot",
   )(function* (workspaceRoot, options) {
-    const normalizedWorkspaceRoot = path.resolve(
-      expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
-    );
-    let workspaceStat = yield* statWorkspaceRoot(
-      workspaceRoot,
-      normalizedWorkspaceRoot,
-      "validate-existing",
-    );
+    const normalizedWorkspaceRoot = yield* canonicalizeWorkspaceRoot(workspaceRoot);
+    if (!options?.createIfMissing) {
+      const knownMissing = yield* getValidMissingEntry(normalizedWorkspaceRoot);
+      if (knownMissing !== null) {
+        return yield* new WorkspaceRootNotExistsError({
+          workspaceRoot,
+          normalizedWorkspaceRoot,
+        });
+      }
+    }
+    let workspaceStat = options?.createIfMissing
+      ? yield* statWorkspaceRoot(workspaceRoot, normalizedWorkspaceRoot, "validate-existing")
+      : yield* validateExistingCoalesced(workspaceRoot, normalizedWorkspaceRoot);
+    if (workspaceStat && options?.createIfMissing) {
+      yield* clearMissingRootsAtOrAbove(normalizedWorkspaceRoot);
+    }
     if (!workspaceStat && options?.createIfMissing) {
       yield* fileSystem.makeDirectory(normalizedWorkspaceRoot, { recursive: true }).pipe(
         Effect.mapError(
@@ -172,6 +589,7 @@ export const make = Effect.gen(function* () {
             }),
         ),
       );
+      yield* clearMissingRootsAtOrAbove(normalizedWorkspaceRoot);
       workspaceStat = yield* statWorkspaceRoot(
         workspaceRoot,
         normalizedWorkspaceRoot,
@@ -224,7 +642,11 @@ export const make = Effect.gen(function* () {
       };
     });
 
-  return WorkspacePaths.of({ normalizeWorkspaceRoot, resolveRelativePathWithinRoot });
+  return WorkspacePaths.of({
+    normalizeWorkspaceRoot,
+    resolveRelativePathWithinRoot,
+    getKnownMissingWorkspaceRoot,
+  });
 });
 
 export const layer = Layer.effect(WorkspacePaths, make);

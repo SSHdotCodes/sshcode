@@ -119,3 +119,39 @@ it("uses popover presentation instead of inline cards whenever split view is sho
   expect(presentations.at(-1)).toBe("popover");
   expect(container.querySelector("aside")).toBeNull();
 });
+
+it("keeps a card the user opened while narrow open once it fits beside chat again", async () => {
+  const wide = canvas.container;
+  // The user closed the inline card, the canvas narrowed, and they opened the popover.
+  useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", false);
+  canvas.container = { width: 1000, height: 900 };
+  try {
+    await renderCard(true);
+    expect(container.querySelector("aside")).toBeNull();
+    await act(async () =>
+      useRightPanelStore.getState().setThreadPanelOpen(threadRef, "popover", true),
+    );
+
+    canvas.container = wide;
+    await renderCard(true);
+    expect(container.querySelector("aside")?.textContent).toBe("Project scripts");
+    const visibility = useRightPanelStore.getState().threadPanelVisibilityByThreadKey["mac:draft"];
+    expect(visibility).toEqual({ inlineOpen: true, popoverOpen: false });
+  } finally {
+    canvas.container = wide;
+  }
+});
+
+it("leaves a closed card closed across a narrow canvas and back", async () => {
+  const wide = canvas.container;
+  useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", false);
+  canvas.container = { width: 1000, height: 900 };
+  try {
+    await renderCard(true);
+    canvas.container = wide;
+    await renderCard(true);
+    expect(container.querySelector("aside")).toBeNull();
+  } finally {
+    canvas.container = wide;
+  }
+});

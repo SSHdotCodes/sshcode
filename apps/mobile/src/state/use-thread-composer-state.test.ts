@@ -69,6 +69,12 @@ const state = vi.hoisted(() => ({
     runtime: null,
     latestRun: null,
     hasPendingUserInput: false,
+    source: {
+      id: "thread",
+      createdBy: "user",
+      creationSource: "mobile",
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "thread" },
+    },
   },
 }));
 

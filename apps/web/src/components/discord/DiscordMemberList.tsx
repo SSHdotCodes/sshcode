@@ -119,6 +119,7 @@ export function DiscordMemberList({
                   <span className="dc-member-avatar">
                     {provider ? (
                       <ProviderInstanceIcon
+                        model={thread.modelSelection.model}
                         driverKind={provider.driverKind}
                         displayName={provider.displayName}
                         className="size-5"

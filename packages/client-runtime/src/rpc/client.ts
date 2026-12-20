@@ -190,7 +190,7 @@ export const getInitialServerConfig = Effect.fn("EnvironmentRpc.getInitialServer
   },
 );
 
-/** Installed by the shared command boundary. A missing boundary denies protected writes. */
+/** A missing session guard denies protected reads and writes. */
 export class RpcPermissionGuard extends Context.Reference<{
   readonly authorize: (
     environmentId: EnvironmentId,
@@ -637,7 +637,7 @@ export function subscribe<TTag extends EnvironmentSubscriptionRpcTag>(
   return subscribeDynamic(tag, () => Effect.succeed(input), options);
 }
 
-/** Protected writes must go through the permission-aware command layer. */
+/** Protected calls must supply the session guard at dispatch. */
 export const request = <TTag extends Exclude<EnvironmentUnaryRpcTag, ClientGuardedRpcTag>>(
   tag: TTag,
   input: EnvironmentRpcInput<TTag>,

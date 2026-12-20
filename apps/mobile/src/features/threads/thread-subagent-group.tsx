@@ -1,3 +1,4 @@
+import { modelIconSource } from "@t3tools/client-runtime/model-makers";
 import { FirstSubagentAsk } from "./FirstSubagentAsk";
 import { SubagentGradeBadge } from "./SubagentGradeBadge";
 import { useAtomValue } from "@effect/atom-react";
@@ -5,33 +6,31 @@ import { connectionWorkLabel, connectionWorkStatus } from "@t3tools/client-runti
 import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
-  type SubagentSpeed,
-  subagentSpeed,
-  summarizeSubagentStatuses,
+  formatSubagentDisplayTitle,
+  SUBAGENT_GROUP_MIN_SIZE,
+  subagentChatsNeedingYou,
+  subagentGroupKeepsShown,
+  subagentGroupName,
+  subagentGroupState,
+  summarizeSubagentGroup,
+  type SubagentGroupState,
   isResearchSubagent,
   researchReportPreview,
   researchSources,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
-import type {
-  EnvironmentId,
-  OrchestrationV2Subagent,
-  OrchestrationV2TurnItem,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, OrchestrationV2Subagent, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { useMemo, type ReactNode } from "react";
 import { Pressable, View, type ColorValue } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { SymbolView } from "../../components/AppSymbol";
-import { SubagentSpeedBadge } from "./SubagentSpeedBadge";
-import { ProviderIcon } from "../../components/ProviderIcon";
 import { cn } from "../../lib/cn";
 import type { ThreadFeedActivity } from "../../lib/threadActivity";
-import { serverEnvironment } from "../../state/server";
-import { environmentThreadDetails } from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import {
   subagentCardDetail,
   subagentCardElapsed,
@@ -39,6 +38,8 @@ import {
   subagentInlineExpansionKey,
 } from "./subagent-card-presentation";
 import { SubagentInlinePanel } from "./SubagentInlinePanel";
+import { SubagentTeamRing } from "./SubagentTeamRing";
+import { useEnvironmentServerConfig } from "../../state/entities";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { liveSubagentThreadId, shouldOverlaySubagentStatus } from "./subagentLiveStatus";
 import {
@@ -68,7 +69,35 @@ function useSubagentRosterAtom(environmentId: EnvironmentId, threadId: ThreadId 
   return useMemo(() => subagentRosterAtom(environmentId, threadId), [environmentId, threadId]);
 }
 
-type SubagentItem = Extract<OrchestrationV2TurnItem, { type: "subagent" }>;
+const NO_PARENT_SHELL = Atom.make<EnvironmentThreadShell | null>(null).pipe(
+  Atom.withLabel("mobile-subagent-group:no-parent"),
+);
+const NO_CHILD_INPUTS = Atom.make<ReadonlyArray<EnvironmentThreadShell>>([]).pipe(
+  Atom.withLabel("mobile-subagent-group:no-inputs"),
+);
+
+/** The parent chat's shell (its open first-subagent ask) and the subagent chats waiting on the owner. */
+function useSubagentAttentionAtoms(environmentId: EnvironmentId, threadId: ThreadId | null) {
+  return useMemo(() => {
+    if (threadId === null) return { shell: NO_PARENT_SHELL, inputs: NO_CHILD_INPUTS };
+    const ref = scopeThreadRef(environmentId, threadId);
+    return {
+      shell: environmentThreadShells.threadShellAtom(ref),
+      inputs: environmentThreadShells.childThreadInputsAtom(ref),
+    };
+  }, [environmentId, threadId]);
+}
+
+/** A settled member's share of the group's compact progress mark, by outcome. */
+const SUBAGENT_GROUP_PROGRESS: ReadonlyArray<{
+  readonly states: ReadonlyArray<SubagentGroupState>;
+  readonly className: string;
+}> = [
+  { states: ["done"], className: "bg-foreground-muted" },
+  { states: ["failed"], className: "bg-adaptive-rose-600-400" },
+  { states: ["stopped", "idle"], className: "bg-foreground-tertiary" },
+];
+
 type AgentTiming = Pick<OrchestrationV2Subagent, "status" | "startedAt" | "completedAt">;
 
 export function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<AgentTiming> }) {
@@ -76,22 +105,6 @@ export function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<Age
   const nowMs = useVisibleSecondClock(live);
   const elapsed = subagentCardElapsed(agents, nowMs);
   return elapsed ? <Text className="shrink-0 text-xs text-foreground-muted">{elapsed}</Text> : null;
-}
-
-function SubagentAvatar(props: {
-  readonly item: SubagentItem;
-  readonly iconUrl?: string | null | undefined;
-  readonly speed?: SubagentSpeed | null | undefined;
-}) {
-  return (
-    <View
-      accessible={false}
-      className="relative h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card"
-    >
-      <ProviderIcon provider={props.item.driver} iconUrl={props.iconUrl} size={15} />
-      {props.speed ? <SubagentSpeedBadge speed={props.speed} /> : null}
-    </View>
-  );
 }
 
 export function ThreadSubagentGroup(props: {
@@ -108,7 +121,6 @@ export function ThreadSubagentGroup(props: {
     title: string | null;
   }) => ReactNode;
 }) {
-  const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const navigation = useNavigation();
   const openLink = useOpenPullRequest();
   const members = props.activities.flatMap(({ id, projectedItem }) =>
@@ -128,23 +140,36 @@ export function ThreadSubagentGroup(props: {
   // that chat's live agents into this one.
   const rosterAtom = useSubagentRosterAtom(props.environmentId, liveThreadId);
   const liveAgents = useAtomValue(rosterAtom);
+  const attention = useSubagentAttentionAtoms(props.environmentId, liveThreadId);
+  // The chat's first subagent can carry a "Use subagents?" ask under its card.
+  const askOpenFor = useAtomValue(attention.shell, (shell) => shell?.source.firstSubagentAsk);
+  const needingYou = subagentChatsNeedingYou(useAtomValue(attention.inputs));
   const agents = members.map((member) => {
     const item = member.item;
     const live = shouldOverlaySubagentStatus(member, liveThreadId)
       ? liveAgents?.find((agent) => agent.id === item.subagentId)
       : undefined;
+    const status = live?.status ?? item.status;
+    const state = subagentGroupState(
+      status,
+      item.childThreadId !== null && needingYou.has(item.childThreadId),
+    );
     return {
       ...item,
       id: item.subagentId,
       item,
       rowId: member.rowId,
       prompt: live?.prompt ?? item.prompt,
-      status: live?.status ?? item.status,
+      status,
+      state,
+      keepsShown:
+        subagentGroupKeepsShown(state) ||
+        (item.subagentId === askOpenFor && isActiveSubagentStatus(status)),
       startedAt: live?.startedAt ?? item.startedAt,
       completedAt: live?.completedAt ?? item.completedAt,
       result: live?.result ?? item.result,
       progress: live?.progress ?? item.progress,
-      model: live?.model ?? null,
+      model: live?.model ?? live?.modelSelection?.model ?? null,
       modelSelection: live?.modelSelection,
       remote: live?.remote,
       nativeType: live?.nativeType,
@@ -153,73 +178,108 @@ export function ThreadSubagentGroup(props: {
     };
   });
   const connection = useRemoteEnvironmentRuntime(props.environmentId);
-  const hasActive = agents.some((agent) => isActiveSubagentStatus(agent.status));
-  const connectionStatus = hasActive ? connectionWorkStatus(connection?.connectionState) : null;
-  const grouped = agents.length > 1;
+  const config = useEnvironmentServerConfig(props.environmentId);
+  const summary = summarizeSubagentGroup(agents);
+  const working = summary.tally.working > 0;
+  const needsYou = summary.tally["needs-you"] > 0;
+  const connectionStatus =
+    working || needsYou ? connectionWorkStatus(connection?.connectionState) : null;
+  // A pair stays as its two cards; a burst folds under one row.
+  const grouped = agents.length >= SUBAGENT_GROUP_MIN_SIZE;
   const label = `${agents.length} subagents`;
-  const summary = connectionStatus
-    ? connectionWorkLabel(connectionStatus)
-    : summarizeSubagentStatuses(agents.map((agent) => agent.status));
+  const name = grouped
+    ? subagentGroupName(
+        agents.map((agent) => formatSubagentDisplayTitle(agent.title ?? "Subagent")),
+      )
+    : null;
   const expanded = props.expandedRows[props.anchorKey] ?? false;
-  const iconUrl = (item: SubagentItem) =>
-    config?.providers.find((provider) => provider.instanceId === item.providerInstanceId)?.iconUrl;
+  const shown = !grouped || expanded ? agents : agents.filter((agent) => agent.keepsShown);
   return (
     <WorkLogBlock>
       {grouped ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${label}, ${summary}`}
+          accessibilityLabel={[
+            label,
+            name,
+            connectionStatus ? connectionWorkLabel(connectionStatus) : summary.label,
+          ]
+            .filter(Boolean)
+            .join(", ")}
           accessibilityState={{ expanded }}
+          accessibilityHint={expanded ? "Folds the subagents into one row" : "Shows every subagent"}
           onPress={() => props.onToggleRow(props.anchorKey, props.anchorKey)}
-          className={cn(
-            "min-h-14 flex-row items-center gap-3 rounded-xl border-continuous px-2.5 py-2 active:bg-subtle-strong",
-            expanded && "mb-1.5 bg-subtle",
-          )}
+          // The card's own frame and avatar size, so the mark lines up with the members' avatars.
+          className="min-h-[44px] flex-row items-center gap-[10px] rounded-xl border-continuous border border-transparent px-2.5 py-1.5 active:bg-subtle"
         >
-          <View className="flex-row items-center">
-            {agents.slice(0, 3).map((agent, index) => (
-              <View key={agent.item.id} style={{ marginLeft: index === 0 ? 0 : -7 }}>
-                <SubagentAvatar
-                  item={agent.item}
-                  iconUrl={iconUrl(agent.item)}
-                  speed={subagentSpeed(agent.modelSelection)}
-                />
-              </View>
-            ))}
-            {agents.length > 3 ? (
-              <View className="-ml-2 h-7 w-7 items-center justify-center rounded-full border border-border bg-card">
-                <Text className="text-2xs text-foreground-muted">+{agents.length - 3}</Text>
-              </View>
-            ) : null}
-          </View>
+          <SubagentTeamRing
+            members={agents.map((agent) => {
+              const provider = config?.providers.find(
+                (provider) => provider.instanceId === agent.item.providerInstanceId,
+              );
+              return {
+                key: agent.item.id,
+                driver: agent.item.driver,
+                model: modelIconSource(agent.model, provider),
+                iconUrl: provider?.iconUrl,
+                settled: agent.state !== "working" && agent.state !== "needs-you",
+              };
+            })}
+            working={working}
+            needsYou={needsYou}
+          />
           <View className="min-w-0 flex-1 gap-0.5">
-            <Text numberOfLines={1} className="font-t3-medium text-sm text-foreground">
-              {label}
-            </Text>
-            <Text
-              numberOfLines={1}
-              className={cn(
-                "text-2xs text-foreground-muted",
-                hasActive && connectionStatus === null
-                  ? "text-adaptive-sky-600-400"
-                  : agents.some((agent) => agent.status === "failed") &&
-                      "text-adaptive-rose-600-400",
-              )}
-            >
-              {summary}
-            </Text>
+            <View className="min-w-0 flex-row items-baseline gap-2">
+              <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-foreground-muted">
+                <Text className="font-t3-medium text-sm text-foreground">{label}</Text>
+                {name ? ` · ${name}` : null}
+              </Text>
+              {connectionStatus === null ? <SubagentElapsed agents={agents} /> : null}
+            </View>
+            <View className="min-w-0 flex-row items-center gap-2">
+              <Text numberOfLines={1} className="min-w-0 flex-1 text-xs text-foreground-muted">
+                {connectionStatus
+                  ? connectionWorkLabel(connectionStatus)
+                  : summary.counts.map(({ state, label: count }, index) => (
+                      <Text
+                        key={state}
+                        className={cn(
+                          "text-xs",
+                          state === "needs-you" && "font-t3-medium text-adaptive-amber-700-400",
+                          state === "working" && "text-adaptive-sky-600-400",
+                          state === "failed" && "text-adaptive-rose-600-400",
+                        )}
+                      >
+                        {index > 0 ? <Text className="text-foreground-tertiary"> · </Text> : null}
+                        {count}
+                      </Text>
+                    ))}
+              </Text>
+              <View className="h-1 w-10 shrink-0 flex-row overflow-hidden rounded-full bg-subtle-strong">
+                {SUBAGENT_GROUP_PROGRESS.map(({ states, className }) => {
+                  const count = states.reduce((total, state) => total + summary.tally[state], 0);
+                  return count === 0 ? null : (
+                    <View
+                      key={className}
+                      className={className}
+                      style={{ width: `${(count / agents.length) * 100}%` }}
+                    />
+                  );
+                })}
+              </View>
+            </View>
           </View>
-          {connectionStatus === null ? <SubagentElapsed agents={agents} /> : null}
           <SymbolView
             name={expanded ? "chevron.up" : "chevron.down"}
-            size={11}
+            size={12}
             tintColor={props.iconSubtleColor}
           />
         </Pressable>
       ) : null}
-      {!grouped || expanded ? (
-        <View className="mb-1 gap-1.5">
-          {agents.map((agent) => {
+      {shown.length > 0 ? (
+        // Nested cards hang from a rule under the team mark.
+        <View className={cn("mb-1 gap-1.5", grouped && "ml-6 border-l border-border-subtle pl-2")}>
+          {shown.map((agent) => {
             const threadId = agent.childThreadId;
             const report =
               isResearchSubagent(agent) && agent.status === "completed" ? agent.result : null;
@@ -274,6 +334,8 @@ export function ThreadSubagentGroup(props: {
                     />
                   ) : isImageGenerator ? (
                     <ImageGenerationRow
+                      environmentId={props.environmentId}
+                      subagent={agent}
                       title={agent.title ?? "Image generation"}
                       status={agent.status}
                       imageCount={agent.imagePaths?.length ?? 0}
@@ -282,6 +344,7 @@ export function ThreadSubagentGroup(props: {
                     />
                   ) : (
                     <SubagentRow
+                      needsYou={agent.state === "needs-you"}
                       environmentId={props.environmentId}
                       subagent={agent}
                       inlineExpanded={inlineExpanded}

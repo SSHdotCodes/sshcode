@@ -1,5 +1,5 @@
 import { ProviderIcon } from "../../components/ProviderIcon";
-import type { ModelOption } from "../../lib/modelOptions";
+import { modelOptionIconSource, type ModelOption } from "../../lib/modelOptions";
 import {
   resolveProviderSkillSourceKind,
   type ProviderSkillSourceKind,
@@ -254,6 +254,7 @@ const CommandRow = memo(function CommandRow(props: {
         <PierreEntryIcon path={props.item.path} kind={props.item.kind} size={16} />
       ) : props.item.type === "model" ? (
         <ProviderIcon
+          model={modelOptionIconSource(props.item.option)}
           provider={props.item.option.providerDriver}
           iconUrl={props.item.option.providerIconUrl}
           size={16}

@@ -335,6 +335,73 @@ describe("pools", () => {
     ).toHaveLength(2);
   });
 
+  it("shows a Google plan once when a workstation signs in to it natively, apart from another plan", () => {
+    const gemini = (fiveHour: number, week: number) => [
+      {
+        ...window,
+        id: "gemini-5h",
+        label: "Gemini · 5-hour",
+        usedPercent: fiveHour,
+        resetsAt: "2026-09-03T12:35:00.000Z",
+      },
+      {
+        ...weekly,
+        id: "gemini-weekly",
+        label: "Gemini · Weekly",
+        usedPercent: week,
+        resetsAt: "2026-09-04T06:23:00.000Z",
+      },
+    ];
+    const googleAuth = {
+      status: "authenticated",
+      type: "oauth-personal",
+      label: "Google account",
+    } as const;
+    const ultra = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      instanceId: ProviderInstanceId.make("antigravity"),
+      displayName: "Google Ultra",
+      auth: googleAuth,
+      usageLimits: { checkedAt, windows: gemini(8.4, 26.9) },
+    });
+    const desktopUltra = provider({
+      ...ultra,
+      usageLimits: { checkedAt: "2026-09-03T11:05:00.000Z", windows: gemini(8.4, 26.9) },
+    });
+    // A plan the user picks between is its own section, even when its numbers match.
+    const pro = provider({
+      ...ultra,
+      instanceId: ProviderInstanceId.make("antigravity_pro"),
+      displayName: "Google Pro",
+      usageLimits: { checkedAt, windows: gemini(8.4, 27) },
+    });
+    const computer = (label: string, providers: readonly ServerProvider[]) =>
+      [
+        EnvironmentId.make(label.toLowerCase()),
+        { entry: { target: { label } }, serverConfig: { providers } },
+      ] as const;
+    const mac = computer("Mac", [ultra, pro]);
+    const workstation = computer("Workstation", [desktopUltra]);
+    for (const presentations of [new Map([mac, workstation]), new Map([workstation, mac])]) {
+      const accounts = collectLimitAccounts(presentations, { withNotices: true });
+      const pools = collectLimitPools(accounts, now);
+      expect(
+        pools.map((pool) => [
+          pool.label,
+          pool.accounts.map((account) => [...account.sourceKeys].sort()),
+        ]),
+      ).toEqual([
+        ["Google Ultra", [["mac:antigravity", "workstation:antigravity"]]],
+        ["Google Pro", [["mac:antigravity_pro"]]],
+      ]);
+      // Work on either computer is that plan's "Using it now".
+      expect(pools[0]?.accounts[0]?.environments.map((e) => e.label).sort()).toEqual([
+        "Mac",
+        "Workstation",
+      ]);
+    }
+  });
+
   it("shows the same instance with no account name once when its readings agree (Devin, Mistral)", () => {
     const devin = provider({
       driver: ProviderDriverKind.make("acpRegistry"),
@@ -485,6 +552,53 @@ describe("pools", () => {
       },
     });
     expect(collectLimitAccounts(input)).toHaveLength(1);
+  });
+
+  it("keeps a console URL out of the card key and scopes a named plan to its workspace", () => {
+    const goWindows = [
+      { ...window, id: "go_rolling", usedPercent: 3 },
+      { ...weekly, id: "go_weekly", usedPercent: 20 },
+    ];
+    const owner = provider({
+      driver: ProviderDriverKind.make("opencode"),
+      instanceId: ProviderInstanceId.make("opencode"),
+      auth: { status: "authenticated", type: "opencode" },
+      usageLimits: { checkedAt, credentialFingerprint: "mac-go-key", windows: goWindows },
+    });
+    const computers = (...entries: Array<readonly [string, readonly ServerProvider[]]>) =>
+      new Map(
+        entries.map(([label, providers]) => [
+          EnvironmentId.make(label.toLowerCase()),
+          { entry: { target: { label } }, serverConfig: { providers } },
+        ]),
+      );
+    const consoleRead = (workspace: string): ServerProvider => ({
+      ...owner,
+      auth: { ...owner.auth, label: "Go" },
+      usageLimits: {
+        checkedAt,
+        windows: goWindows,
+        externalUsage: {
+          label: "Console",
+          url: `https://opencode.ai/console/wrk_${workspace}?tab=PRIVATE_TEXT`,
+        },
+      },
+    });
+    const accounts = collectLimitAccounts(
+      computers(
+        ["Mac", [consoleRead("a")]],
+        ["Laptop", [consoleRead("a")]],
+        ["Desktop", [consoleRead("b")]],
+      ),
+    );
+    expect(accounts.map((a) => a.sourceKeys)).toEqual([
+      ["mac:opencode", "laptop:opencode"],
+      ["desktop:opencode"],
+    ]);
+    for (const account of accounts) {
+      expect(account.key).not.toContain("PRIVATE_TEXT");
+      expect(account.key).not.toContain("opencode.ai");
+    }
   });
 
   it("takes windows from a fresher hub read but credits and redeem from the native instance", () => {

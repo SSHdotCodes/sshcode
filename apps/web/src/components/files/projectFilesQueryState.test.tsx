@@ -538,4 +538,21 @@ describe("project query refresh", () => {
       atomHooks.registry = null;
     }
   });
+
+  it("does not query projects.readFile when relativePath is null", () => {
+    const registry = AtomRegistry.make();
+    atomHooks.registry = registry;
+    projectMocks.optimisticFile.mockReturnValue(Atom.make(null));
+    try {
+      expect(useProjectFileQuery(environmentId, "/repo", null)).toMatchObject({
+        data: null,
+        error: null,
+        isPending: false,
+      });
+      expect(projectMocks.readFile).not.toHaveBeenCalled();
+    } finally {
+      registry.dispose();
+      atomHooks.registry = null;
+    }
+  });
 });

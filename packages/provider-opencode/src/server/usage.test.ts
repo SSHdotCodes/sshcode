@@ -211,6 +211,69 @@ describe("readOpenCodeUsage", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "reuses only unchanged databases and applies both timestamps before deduplicating",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "usage-snapshot-" });
+        const db = yield* openDatabase(path.join(dir, "opencode.db"));
+        const other = yield* openDatabase(path.join(dir, "opencode-b.db"));
+        const message = (output: number, created: number) =>
+          JSON.stringify({
+            role: "assistant",
+            modelID: "test",
+            tokens: { output },
+            time: { created },
+          });
+        for (const store of [db, other]) {
+          yield* store.unsafe(
+            "CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER)",
+          );
+        }
+        yield* db.unsafe("INSERT INTO message VALUES ('shared', 's', ?, 10), ('old', 's', ?, 20)", [
+          message(1, 20),
+          message(9, 10),
+        ]);
+        yield* other.unsafe("INSERT INTO message VALUES ('shared', 's', ?, 20)", [message(2, 20)]);
+        let pageReads = 0;
+        const originalAll = NodeSqlite.StatementSync.prototype.all;
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(NodeSqlite.StatementSync.prototype, "all").mockImplementation(function (
+              this: NodeSqlite.StatementSync,
+              ...params
+            ) {
+              if (this.sourceSQL.includes("SELECT id, session_id, data,")) pageReads++;
+              return originalAll.apply(this, params);
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const values = (since: number) =>
+          readOpenCodeUsage(dir, since).pipe(
+            Effect.map((result) =>
+              result.files.flatMap((file) =>
+                file.records.map((record) => record.totals.outputTokens),
+              ),
+            ),
+          );
+        assert.deepStrictEqual(yield* values(20), [2]);
+        assert.deepStrictEqual(yield* values(0), [1, 9]);
+        assert.strictEqual(pageReads, 4);
+        assert.deepStrictEqual(yield* values(20), [2]);
+        assert.deepStrictEqual(yield* values(0), [1, 9]);
+        assert.strictEqual(pageReads, 4);
+        yield* db.unsafe("DELETE FROM message WHERE id = 'shared'");
+        assert.deepStrictEqual(yield* values(0), [9, 2]);
+        assert.strictEqual(pageReads, 5);
+        yield* other.unsafe("UPDATE message SET data = ?", [message(3, 20)]);
+        assert.deepStrictEqual(yield* values(0), [9, 3]);
+        assert.strictEqual(pageReads, 6);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("counts migrated OpenCode messages once and sees subsequent WAL writes", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

@@ -1,6 +1,6 @@
 import { it } from "@effect/vitest";
 import { describe, expect } from "vite-plus/test";
-import { EnvironmentId, type AuthSessionState } from "@t3tools/contracts";
+import { EnvironmentId, type AuthSessionState, type ServerConfig } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -16,6 +16,7 @@ import {
   PrimaryConnectionTarget,
   type PreparedConnection,
 } from "../connection/model.ts";
+import type { ConnectionOwnerAccess } from "../connection/presentation.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RpcHttp from "../rpc/http.ts";
@@ -207,5 +208,86 @@ describe("environment session state", () => {
       yield* TestClock.adjust("2 seconds");
       expect(yield* harness.nextSettled()).toMatchObject({ _tag: "Success", value: SESSION });
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+});
+
+describe("environment owner access", () => {
+  // 12-19: a phone signed in with T3 Connect was shown no way to add itself. The answer is the
+  // live session's own config and login; a cached config may be another connection's.
+  it.effect("follows the live session's own answer and login", () =>
+    Effect.gen(function* () {
+      const transport = yield* SubscriptionRef.make(Option.none<RpcSession>());
+      const prepared = yield* SubscriptionRef.make(Option.none<PreparedConnection>());
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+        session: transport,
+        prepared,
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+        _environmentId,
+        stream,
+      ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+      const runtime = Atom.runtime(
+        Layer.succeed(
+          EnvironmentRegistry.EnvironmentRegistry,
+          EnvironmentRegistry.EnvironmentRegistry.of({
+            followStream,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+        ),
+      );
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+        Effect.sync(() => registry.dispose()),
+      );
+      const values = yield* Queue.unbounded<ConnectionOwnerAccess>();
+      const unsubscribe = registry.subscribe(
+        createEnvironmentSessionAtoms(runtime).ownerAccessAtom(TARGET.environmentId),
+        (value) => Queue.offerUnsafe(values, value),
+        { immediate: true },
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+      const settlesOn = Effect.fn("TestOwnerAccess.settlesOn")(function* (
+        expected: ConnectionOwnerAccess,
+      ) {
+        while ((yield* Queue.take(values)) !== expected);
+      });
+      const connect = (directOwnerConnection: boolean | undefined, login: PreparedConnection) =>
+        Effect.andThen(
+          SubscriptionRef.set(prepared, Option.some(login)),
+          SubscriptionRef.set(
+            transport,
+            Option.some({
+              closed: Effect.never,
+              initialConfig: Effect.succeed({
+                environment: {
+                  capabilities:
+                    directOwnerConnection === undefined ? {} : { directOwnerConnection },
+                },
+              } as ServerConfig),
+            } as unknown as RpcSession),
+          ),
+        );
+      const t3Connect: PreparedConnection = {
+        ...PREPARED,
+        httpAuthorization: { _tag: "Dpop", accessToken: "access", expiresAtEpochMs: 1 },
+      };
+
+      yield* settlesOn("unknown");
+      // A server without the flag does not hide the way in.
+      yield* connect(undefined, t3Connect);
+      yield* settlesOn("t3-connect");
+      // Added on the Mac: its next connection says owner.
+      yield* connect(true, t3Connect);
+      yield* settlesOn("owner");
+      // Disconnected: the last connection's yes is not kept.
+      yield* SubscriptionRef.set(transport, Option.none());
+      yield* SubscriptionRef.set(prepared, Option.none());
+      yield* settlesOn("unknown");
+      yield* connect(false, PREPARED);
+      yield* settlesOn("not-owner");
+    }),
   );
 });

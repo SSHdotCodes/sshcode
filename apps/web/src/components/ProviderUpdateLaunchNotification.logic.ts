@@ -753,11 +753,13 @@ export function localEnvironmentUpdateNotificationKey(
   const parts = environmentGroupsWithUpdates(groups)
     .map((group) => {
       const providerParts = group.candidates
+        .filter((candidate) => !candidate.automaticUpdates)
         .map((candidate) => `${candidate.instanceId}:${candidate.versionAdvisory.latestVersion}`)
         .toSorted()
         .join(",");
-      return `${group.environmentId}=${providerParts}`;
+      return providerParts.length ? `${group.environmentId}=${providerParts}` : "";
     })
+    .filter(Boolean)
     .toSorted();
   return parts.length > 0 ? parts.join("|") : null;
 }

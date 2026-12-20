@@ -11,9 +11,11 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
 import { parseConfiguredRemoteUrls } from "../git/remoteRefs.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { mayBeInGitWorkTree } from "../vcs/gitWorkTreeHint.ts";
 
 const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
 // Background sweeps resolve every project each minute. A long TTL keeps them
@@ -27,7 +29,10 @@ export interface RepositoryIdentityResolverOptions {
   readonly cacheCapacity?: number;
   readonly positiveCacheTtl?: Duration.Input;
   readonly negativeCacheTtl?: Duration.Input;
-  /** Skip spawning `git` when `cwd` does not exist on disk (e.g. pruned worktrees). */
+  /**
+   * Skip spawning `git` when `cwd` does not exist on disk (e.g. pruned worktrees) or when no
+   * `.git` sits in it or above it, so sweeps over plain folders stay off git.
+   */
   readonly verifyDirectoryExists?: boolean;
   readonly refine?: (
     identity: RepositoryIdentity,
@@ -122,12 +127,17 @@ function buildRepositoryIdentity(input: {
 }
 
 const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.resolveCacheKey")(
-  function* (cwd: string, fileSystem?: FileSystem.FileSystem) {
-    if (fileSystem !== undefined) {
-      const stat = yield* fileSystem.stat(cwd).pipe(Effect.option);
+  function* (cwd: string, disk?: { fileSystem: FileSystem.FileSystem; path: Path.Path }) {
+    if (disk !== undefined) {
+      const stat = yield* disk.fileSystem.stat(cwd).pipe(Effect.option);
       if (stat._tag === "None" || stat.value.type !== "Directory") {
         return null;
       }
+      const maybeRepository = yield* mayBeInGitWorkTree(cwd).pipe(
+        Effect.provideService(FileSystem.FileSystem, disk.fileSystem),
+        Effect.provideService(Path.Path, disk.path),
+      );
+      if (!maybeRepository) return null;
     }
     const processRunner = yield* ProcessRunner.ProcessRunner;
 
@@ -190,6 +200,8 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   const fileSystem = options.verifyDirectoryExists
     ? Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem))
     : undefined;
+  const path = Option.getOrUndefined(yield* Effect.serviceOption(Path.Path));
+  const disk = fileSystem && path ? { fileSystem, path } : undefined;
   const cacheCapacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
   const refine = options.refine ?? Effect.succeed;
   // Git errors and timeouts resolve to null, so they use the negative TTL like
@@ -205,7 +217,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
 
   const repositoryRootCache = yield* Cache.makeWith<string, string | null>(
     (cwd) =>
-      resolveRepositoryIdentityCacheKey(cwd, fileSystem).pipe(
+      resolveRepositoryIdentityCacheKey(cwd, disk).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
       ),
     { capacity: cacheCapacity, timeToLive },

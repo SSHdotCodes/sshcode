@@ -178,3 +178,12 @@ describe("resolveAssistantTextChoice", () => {
     expect(resolveAssistantTextChoice(choices, { index: 1, count: 3 })).toBeNull();
   });
 });
+it("keeps quotes after an embedded video attached to the right occurrence", () => {
+  const text = "Same sentence.\n\n![demo](/tmp/movie.mp4)\n\nSame sentence.";
+  const rows = splitAssistantMarkdown(text);
+  expect(rows.map((row) => row.kind)).toEqual(["markdown", "images", "markdown"]);
+  expect(collectAssistantTextChoices(text, rows[2]!.key, "Same sentence.")[0]).toMatchObject({
+    index: 1,
+    count: 2,
+  });
+});

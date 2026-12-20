@@ -1,11 +1,14 @@
 // View grants (amendments A-E15a). The grant rules run against a TestClock and
 // a fake device store; the socket rules run against the real E2E socket.
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
   AuthStandardClientScopes,
+  AuthOwnerConnectScopes,
+  AuthSessionId,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
 import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
@@ -13,13 +16,19 @@ import { NoiseIdentity } from "@t3tools/shared/e2e/noise";
 import type { RequestHead } from "@t3tools/shared/e2e/streams";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { HttpServerRequest } from "effect/http";
+
+import * as OwnerKeys from "../auth/TrustedOwnerKeys.ts";
+import { canUseOwnerBrowser } from "../preview/OwnerMediaRoute.ts";
 
 // The wildcard handlers' dispatch functions, as the server loads them.
 import "../device/DeviceHubProxy.ts";
@@ -29,6 +38,8 @@ import * as Devices from "./E2eDeviceStore.ts";
 import {
   E2eChannelGrants,
   type ChannelGrant,
+  type SessionLogin,
+  toRpcSession,
   type ChannelTarget,
   type E2eSessionContext,
 } from "./E2eSocket.ts";
@@ -161,6 +172,135 @@ const opened = (result: Effect.Success<ReturnType<typeof openSocket>>) => {
   if (result.opened.kind !== "open") throw new Error(`refused: ${result.opened.reason}`);
   return result.opened.grant;
 };
+
+const thumbprint = "test-phone-owner-thumbprint-123456789";
+const phone = (
+  id: string,
+  proofKeyThumbprint = thumbprint,
+  invalidated: Effect.Effect<void> = Effect.never,
+) => {
+  const login: SessionLogin = {
+    session: {
+      sessionId: AuthSessionId.make(id),
+      subject: "cloud-connect",
+      method: "dpop-access-token",
+      proofKeyThumbprint,
+      scopes: AuthOwnerConnectScopes,
+    },
+    invalidated,
+  };
+  const { device: _, ...base } = sessionOf(id, login.session.scopes);
+  const context = { ...base, session: login.session, subject: login.session.subject };
+  return { login, context };
+};
+const withOwnerPhone = (
+  body: (grants: E2eChannelGrants["Service"]) => Effect.Effect<void, never, Scope.Scope>,
+) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs
+      .makeTempDirectoryScoped({ prefix: "preview-owner-" })
+      .pipe(Effect.orDie);
+    yield* Effect.addFinalizer(() => Effect.sync(OwnerKeys.resetTrustedOwnerKeysForTest));
+    OwnerKeys.loadTrustedOwnerKeys(directory + "/keys.json");
+    const { code } = OwnerKeys.startOwnerPhonePairing();
+    expect(
+      OwnerKeys.claimOwnerPhonePairing(
+        thumbprint,
+        OwnerKeys.ownerPhonePairingProof(code, thumbprint),
+      ),
+    ).toBe("trusted");
+    yield* withGrants(body);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+it.effect("only the encrypted, trusted phone login may mint a preview, never a device view", () =>
+  withOwnerPhone((grants) =>
+    Effect.gen(function* () {
+      const { login, context } = phone("session-a");
+      const other = phone("session-b", "untrusted-cloud-connect-thumbprint-000");
+      const key = newKey();
+      const message = { t: "channel", key, target: preview() };
+      expect((yield* grants.request(context, message))?.t).toBe("channel-refused");
+      expect((yield* grants.request(other.context, message, other.login))?.t).toBe(
+        "channel-refused",
+      );
+      expect((yield* grants.request(context, { ...message, target: hubDevice() }, login))?.t).toBe(
+        "channel-refused",
+      );
+      expect((yield* grants.request(context, message, login))?.t).toBe("channel-ok");
+      const grant = opened(yield* openSocket(grants, key));
+      expect(grant.scopes).toEqual([AuthOrchestrationReadScope]);
+      const request = HttpServerRequest.fromWeb(
+        new Request("https://relay.test/api/preview-stream/ws", {
+          headers: { "x-t3-relay-route": "proxy" },
+        }),
+      );
+      expect(canUseOwnerBrowser(grant.login!.session, request)).toBe(false);
+      expect(canUseOwnerBrowser(grant.login!.session, request, { encrypted: true })).toBe(true);
+      expect(
+        canUseOwnerBrowser(toRpcSession(sessionOf("phone-a")), request, { encrypted: true }),
+      ).toBe(false);
+      const another = phone("session-c");
+      expect((yield* grants.request(another.context, message, another.login))?.reason).toBe("key");
+      yield* grants.request(another.context, { t: "channel-end", key }, another.login);
+      expect(grants.has(Buffer.from(key, "base64"))).toBe(true);
+      yield* grants.request(context, { t: "channel-end", key }, login);
+      yield* grant.revoked;
+    }),
+  ),
+);
+
+it.effect("a phone's login revocation and main socket grace deadline close active grants", () =>
+  withOwnerPhone((grants) =>
+    Effect.gen(function* () {
+      const invalidated = yield* Deferred.make<void>();
+      const start = Effect.fnUntraced(function* (id: string) {
+        const { context, login } = phone(id, thumbprint, Deferred.await(invalidated));
+        const key = newKey();
+        yield* grants.request(context, { t: "channel", key, target: preview() }, login);
+        const grant = opened(yield* openSocket(grants, key));
+        yield* grants.sessionClosed(context.socketId);
+        return { grant, key };
+      });
+      const first = yield* start("first");
+      yield* TestClock.adjust(Channels.MINTING_SESSION_GRACE_MS - 1);
+      expect(grants.has(Buffer.from(first.key, "base64"))).toBe(true);
+      yield* TestClock.adjust(1);
+      yield* first.grant.revoked;
+      expect((yield* openSocket(grants, first.key)).opened.kind).toBe("refused");
+      const second = yield* start("second");
+      yield* Deferred.succeed(invalidated, undefined);
+      yield* second.grant.revoked;
+      expect((yield* openSocket(grants, second.key)).opened.kind).toBe("refused");
+    }),
+  ),
+);
+
+it.effect("separate logins of one trusted phone share the grant and socket caps", () =>
+  withOwnerPhone((grants) =>
+    Effect.gen(function* () {
+      for (let index = 0; index <= Channels.MAX_GRANTS_PER_DEVICE; index++) {
+        const { context, login } = phone("session-" + index);
+        const key = newKey();
+        const reply = yield* grants.request(
+          context,
+          { t: "channel", key, target: preview() },
+          login,
+        );
+        if (index === Channels.MAX_GRANTS_PER_DEVICE) {
+          expect(reply?.reason).toBe("limit");
+          break;
+        }
+        expect(reply?.t).toBe("channel-ok");
+        if (index < 2) {
+          for (let i = 0; i < Channels.MAX_SOCKETS_PER_GRANT; i++)
+            opened(yield* openSocket(grants, key));
+        }
+        expect((yield* openSocket(grants, key)).opened.kind).toBe("refused");
+      }
+    }),
+  ),
+);
 
 // --- Mint ------------------------------------------------------------------------------
 

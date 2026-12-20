@@ -1,8 +1,10 @@
 # Team board
 
-When an agent runs two or more subagents in the same repository at once, they share a team board. Each subagent says which files it is about to change, posts what the others need to know and asks its questions there. Two subagents stop fixing the same bug twice or editing the same file without knowing.
+When two subagents work on the same checkout, a team board helps them avoid duplicate fixes and conflicting edits. Each agent can claim files, share findings and ask its teammates questions.
 
-There is nothing to turn on. The board appears when a second subagent starts in the same repository and closes when the team is done. A chat that never runs subagents side by side has no board and pays no tokens for one.
+Research and review tasks stay independent by default, even in the lead's folder. Separate worktrees also start independent. The lead can pass `teamBoard: true` to `delegate_task` when those tasks need to coordinate, or `teamBoard: false` to keep a shared task independent. Blind council members always work independently.
+
+The board opens when a second participating subagent starts and closes when the team finishes. Independent tasks receive no board instructions or notices.
 
 ## What gets posted
 
@@ -20,10 +22,10 @@ While a board has posts, a **Team board** pill sits above the composer of the le
 
 - **Posts** lists everything, newest first, each with its author, model and provider; clicking an author opens that chat. Filter by **Editing** (what each subagent is working on), **Questions**, **Overlaps** or **Direct**.
 - **Files** lists every file two or more subagents claimed or changed, who touched which lines, and whether their work will conflict when merged.
-- **Message the team** sends your note to every working subagent. Earlier notices can arrive first.
+- **Message the team** sends your note to the working subagents on the board. Earlier notices can arrive first.
 
 The three newest directed or person notes can follow a subagent into its next turn for up to 24 hours while the board stays open. The board shows what each subagent holds right now. After the team finishes, you can reread the board from the chat menu.
 
 ## What it costs
 
-A subagent with siblings gets one extra tool and a sentence of instructions. In our test, three agents on overlapping bug hunts made 33 duplicate fixes and 6 conflicted merges without a board, and none of either with it, for about 4% more token cost.
+An active board adds a tool and coordination instructions for its members. In our test, three agents on overlapping bug hunts made 33 duplicate fixes and 6 conflicted merges without a board, and none of either with it, for about 4% more token cost.

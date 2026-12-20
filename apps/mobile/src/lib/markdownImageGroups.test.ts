@@ -15,6 +15,23 @@ describe("splitMarkdownImageGroups", () => {
     expect(shape(lone)).toEqual([lone]);
   });
 
+  it("reserves a separate video player for each benchmark before thumbnail load", () => {
+    const clip =
+      "### 1. First\n![first](/a.mp4)\n\n### 2. Second\n![second](https://example.com/b.mov?download=1)\n\n### 3. Third\n![third](/c.MP4)\n\n[combined](/full.mp4)";
+    expect(shape(clip)).toEqual([
+      "### 1. First\n",
+      ["/a.mp4"],
+      "\n### 2. Second\n",
+      ["https://example.com/b.mov?download=1"],
+      "\n### 3. Third\n",
+      ["/c.MP4"],
+      "\n[combined](/full.mp4)",
+    ]);
+    expect(shape("A link ![inline](/a.mp4) in prose")).toEqual([
+      "A link ![inline](/a.mp4) in prose",
+    ]);
+  });
+
   it("lifts images that share a paragraph into one group", () => {
     expect(shape("Before\n\n![a](/tmp/a.png) ![b](/tmp/b.png)\n\nAfter")).toEqual([
       "Before\n\n",

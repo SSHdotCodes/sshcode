@@ -40,6 +40,7 @@ import {
 } from "./GitVcsDriverCore.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import { mayBeInGitWorkTree } from "./gitWorkTreeHint.ts";
 
 export interface ExecuteGitInput {
   readonly operation: string;
@@ -602,7 +603,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const detectRepository: VcsDriver.VcsDriver["Service"]["detectRepository"] = Effect.fn(
     "detectRepository",
   )(function* (cwd) {
-    if (!(yield* isInsideWorkTree(cwd))) {
+    const maybeRepository = yield* mayBeInGitWorkTree(cwd).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (!maybeRepository || !(yield* isInsideWorkTree(cwd))) {
       return null;
     }
 

@@ -27,7 +27,10 @@ import {
   turnItemNeedsDetailFetch,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
-import { resumedRestartNoticeIds } from "@t3tools/client-runtime/work-log/restart-notice";
+import {
+  indexTimelineRuns,
+  resumedRestartNoticeIds,
+} from "@t3tools/client-runtime/work-log/restart-notice";
 import {
   teamBoardNote,
   teamBoardNoteAsNotification,
@@ -77,7 +80,12 @@ import type {
   TurnItemId,
   UserInputAttachmentAnswerPayload,
 } from "@t3tools/contracts";
-import { ASSISTANT_TURN_FRAMING_NOTICE_PREFIX, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  AGENT_MODEL_NOTICE_PREFIX,
+  ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import {
   classifyToolActivity,
   collectToolFilePaths,
@@ -297,6 +305,7 @@ type ThreadFeedEntryContent =
     }
   | {
       readonly type: "thinking";
+      readonly hideElapsed?: true;
       readonly id: string;
       readonly createdAt: string;
       readonly runId: RunId | null;
@@ -313,8 +322,9 @@ export interface ThreadFeedLatestRun {
 
 export type ThreadFeedRunTiming = Pick<
   OrchestrationV2Run,
-  "id" | "status" | "startedAt" | "completedAt"
->;
+  "id" | "status" | "startedAt" | "completedAt" | "restartContinuationOfRunId"
+> &
+  Partial<Pick<OrchestrationV2Run, "userMessageId">>;
 
 export interface AgentSpawnSummary {
   readonly title: string;
@@ -672,6 +682,7 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
     case "subagent":
       return "hammer";
     case "system_notice":
+      if (item.id.startsWith(AGENT_MODEL_NOTICE_PREFIX)) return "agent";
       // Link notices ("Linked with “…”", "Unlinked from “…”") carry `link:` ids.
       if (item.id.startsWith("link:"))
         return item.message.startsWith("Unlinked") ? "unlink" : "link";
@@ -1378,8 +1389,7 @@ function deriveThreadFeedRunFolds(
     }
   }
 
-  const runsById =
-    runs && runs.length > 0 ? new Map(runs.map((run) => [run.id, run] as const)) : null;
+  const { runsById, stoppedLabel } = indexTimelineRuns(runs);
   const activeRunId = unsettledRunId(latestRun);
   const foldsByAnchorId = new Map<string, ThreadFeedRunFold>();
   for (const [runId, group] of groupsByRunId) {
@@ -1445,7 +1455,7 @@ function deriveThreadFeedRunFolds(
     const terminalEntry = terminalAssistantId
       ? group.entries.find((entry) => entry.id === terminalAssistantId)
       : null;
-    const run = runsById?.get(runId);
+    const run = runsById.get(runId);
     const latestRunMatches = latestRun?.runId === runId;
     const lastEntryEnd =
       lastEntry.type === "message"
@@ -1489,9 +1499,7 @@ function deriveThreadFeedRunFolds(
       label: botLabel
         ? botLabel
         : interrupted
-          ? duration
-            ? `You stopped after ${duration}`
-            : "You stopped this response"
+          ? stoppedLabel(runId, duration)
           : elapsedMs !== null
             ? `Worked for ${formatWorkDuration(elapsedMs)}`
             : "Worked",
@@ -1525,11 +1533,42 @@ export function deriveThreadFeedPresentation(
   const isWorking = activeWorkStartedAt !== null && latestRun?.status !== "preparing";
   const hasActiveRun = isWorking && (activeRunId !== null || runlessWorkActive);
   let runningTool: ThreadFeedActivity | undefined;
+  let lastWorkChangeMs = 0;
   if (hasActiveRun) {
     for (const entry of sourceFeed) {
+      if (entry.type === "message") {
+        const { message } = entry;
+        if (message.runId !== activeRunId) continue;
+        if (
+          message.inputIntent === "steer" ||
+          message.inputIntent === "promoted_queued_to_steer" ||
+          message.agentWasWaiting
+        ) {
+          lastWorkChangeMs = Math.max(lastWorkChangeMs, Date.parse(message.createdAt) || 0);
+        } else if (message.role === "assistant" && !message.streaming) {
+          const end = message.projectedItem?.item.completedAt;
+          lastWorkChangeMs = Math.max(
+            lastWorkChangeMs,
+            end ? DateTime.toEpochMillis(end) : Date.parse(message.updatedAt) || 0,
+          );
+        }
+        continue;
+      }
       if (entry.type !== "activity-group" || entry.runId !== activeRunId) continue;
       for (const activity of entry.activities) {
         if (isNewerRunningTool(activity.workEntry, runningTool?.workEntry)) runningTool = activity;
+        // The clock belongs to the current stretch of work. Parallel tools can
+        // finish out of order, and a thought's text can keep changing throughout.
+        const item = activity.projectedItem.item;
+        if (
+          (activity.workEntry.tone === "tool" || item.type === "compaction") &&
+          activity.lifecycleStatus !== "inProgress"
+        ) {
+          lastWorkChangeMs = Math.max(
+            lastWorkChangeMs,
+            DateTime.toEpochMillis(item.completedAt ?? item.updatedAt),
+          );
+        }
       }
     }
   }
@@ -1625,17 +1664,20 @@ export function deriveThreadFeedPresentation(
   const runningToolShown =
     runningTool !== undefined && result.some((row) => feedRowShowsRunningTool(row, runningTool));
   const tail = result.at(-1);
-  // The visible reply already represents the live work. Keep the idle
-  // Thinking row out of its end layout so completion adds only the footer.
+  // Keep the same live slot as the reply starts streaming. Once the reply
+  // settles, leave its end layout to the footer without an idle Thinking row.
   const replyAtTail =
     tail?.type === "message" &&
     tail.message.role === "assistant" &&
-    (tail.message.runId ?? null) === activeRunId;
+    (tail.message.runId ?? null) === activeRunId
+      ? tail.message
+      : null;
+  const writing = runningTool === undefined && hasActiveRun && replyAtTail?.streaming === true;
   if (
     isWorking &&
     activeWorkStartedAt !== null &&
     !runningToolShown &&
-    (runningTool !== undefined || !replyAtTail) &&
+    (runningTool !== undefined || !replyAtTail || writing) &&
     !result.some(
       (row) =>
         (row.type === "work-toggle" && row.shimmer) ||
@@ -1645,7 +1687,23 @@ export function deriveThreadFeedPresentation(
           row.activities[0]?.projectedItem.item.status === "running"),
     )
   ) {
-    result.push(thinkingRow(activeWorkStartedAt, activeRunId, runningTool));
+    // A missing message start falls back to the work clock. Using updatedAt
+    // here would restart the clock on every token from such a provider.
+    const startedAt =
+      writing && replyAtTail.projectedItem?.item.startedAt !== null
+        ? replyAtTail.createdAt
+        : lastWorkChangeMs > Date.parse(activeWorkStartedAt)
+          ? new Date(lastWorkChangeMs).toISOString()
+          : activeWorkStartedAt;
+    result.push(
+      thinkingRow(
+        startedAt,
+        activeRunId,
+        runningTool,
+        writing,
+        Date.parse(startedAt) <= Date.parse(activeWorkStartedAt),
+      ),
+    );
   }
   const thinkingRowCount =
     result.length - tailRowsStart > 0 && result.at(-1)?.type === "thinking" ? 1 : 0;
@@ -1796,19 +1854,25 @@ function thinkingRow(
   createdAt: string,
   runId: RunId | null,
   runningTool: ThreadFeedActivity | undefined,
+  writing: boolean,
+  hideElapsed: boolean,
 ) {
   const label = runningTool
     ? runningToolStatusLabel(liveToolActivitySummary(runningTool, true))
-    : "Thinking…";
+    : writing
+      ? "Writing"
+      : "Thinking";
   const shimmer = runningTool === undefined ? undefined : true;
   if (
     cachedThinkingRow?.createdAt !== createdAt ||
     cachedThinkingRow.runId !== runId ||
     cachedThinkingRow.label !== label ||
+    !!cachedThinkingRow.hideElapsed !== hideElapsed ||
     cachedThinkingRow.shimmer !== shimmer
   ) {
     cachedThinkingRow = {
       type: "thinking",
+      ...(hideElapsed ? { hideElapsed: true as const } : {}),
       id: LIVE_ACTIVITY_ROW_ID,
       createdAt,
       runId,
@@ -1980,14 +2044,10 @@ function appendToolGroupRows(
     latestActiveActivity ??
     activities.findLast((activity) => activity.workEntry.itemType !== "reasoning") ??
     activities.at(-1)!;
-  // A successful trailing call remains the live slot until the next activity.
-  // Failed/stopped calls hand that slot to the Working row.
+  // The turn can keep working between tools. Give the live indicator back
+  // to the turn as soon as this call finishes.
   const shimmer =
-    !thoughtsOnly &&
-    activeTail &&
-    (runningTool === undefined
-      ? active || latestActivity.status === "success"
-      : carriesRunningTool);
+    !thoughtsOnly && activeTail && (runningTool === undefined ? active : carriesRunningTool);
   const singleActivity = activities.length === 1 ? latestActivity : null;
   const groupSummary = summarizeToolGroup(activities.map((activity) => activity.workEntry));
   const summary = live
@@ -2294,8 +2354,8 @@ export function buildThreadFeed(
     }
   }
   const resumedRestartNotices = resumedRestartNoticeIds(visibleTurnItems);
-  // The card's own row already says the secret was saved or declined.
-  const repeatedSecretNotices = secretAnswerNoticeIds(visibleTurnItems);
+  // Keep the receipt at save time even when the card belongs to an earlier turn.
+  const redundantSecretRows = secretAnswerNoticeIds(visibleTurnItems);
   // A cut notice is persisted before its reply, so it moves to just after the reply.
   const cutNoticeIndexByReplyId = new Map<string, number>();
   const cutReplyEndByReplyId = new Map<string, number>();
@@ -2306,7 +2366,7 @@ export function buildThreadFeed(
     const row = boardNote === undefined ? sourceRow : boardNoteRow(sourceRow, boardNote);
     const item = row.item;
     if (turnItemIsWorkspacePreparation(item) || turnItemIsWithdrawnReply(item)) continue;
-    if (resumedRestartNotices.has(item.id) || repeatedSecretNotices.has(item.id)) continue;
+    if (resumedRestartNotices.has(item.id) || redundantSecretRows.has(item.id)) continue;
     if (
       item.type === "user_input_request" &&
       item.questionAnswer &&

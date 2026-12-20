@@ -57,18 +57,14 @@ it.effect("does not permanently lose earlier fragments when a concurrent board r
   Effect.gen(function* () {
     const board = yield* TeamBoard.TeamBoard;
     yield* board.updateTeam({ leadId, repo: team.repo, members: [sol, neon] });
-    // Post a finding large enough to split across multiple 500-byte fragments
-    // so Call 1 cannot fit all parts inside RECEIPT_BYTES (1,200 bytes).
+    // A post large enough to split across multiple 500-byte fragments so
+    // Call 1 cannot fit all parts inside RECEIPT_BYTES (1,200 bytes). Agent
+    // posts are clipped to 480 characters, so the long one is the owner's.
     const firstChunk = `PART_ONE_MARKER ${"a".repeat(650)}`;
     const secondChunk = `PART_TWO_MARKER ${"b".repeat(650)}`;
     const tailChunk = `TAIL_MARKER ${"c".repeat(250)}`;
     const text = `${firstChunk} ${secondChunk} ${tailChunk}`;
-    yield* board.access(sol.threadId, {
-      post: {
-        kind: "finding",
-        text,
-      },
-    });
+    yield* board.postUser({ threadId: leadId, text });
 
     const received = new Map<number, string>();
     for (const accepted of [
@@ -145,6 +141,7 @@ it.effect(
 );
 
 const runtimeHarness = (options: {
+  readonly independent?: boolean;
   readonly onSend: (input: {
     readonly threadId: ThreadId;
     readonly mode: string;
@@ -270,6 +267,7 @@ const runtimeHarness = (options: {
           activeProviderThreadId: null,
           lineage: {
             parentThreadId: child ? leadId : null,
+            ...(child && !options.independent ? { teamBoard: true } : {}),
             relationshipToParent: child ? "subagent" : null,
             rootThreadId: leadId,
           },
@@ -331,6 +329,51 @@ const runtimeHarness = (options: {
     });
     return { board, projections, timestamp, startRuntime, create, subagentPayload, runPayload };
   });
+
+it.effect("keeps legacy worktrees independent on startup and when their providers reconnect", () =>
+  Effect.gen(function* () {
+    const { board, projections, timestamp, startRuntime, create, subagentPayload, runPayload } =
+      yield* runtimeHarness({
+        independent: true,
+        onSend: () => Effect.die("Unexpected board delivery"),
+      });
+    yield* create(leadId, false);
+    const ids = [ThreadId.make("blind-a"), ThreadId.make("blind-b")];
+    for (const id of ids) {
+      yield* create(id, true);
+      yield* projections.apply({
+        id: EventId.make(`sub-${id}`),
+        type: "subagent.updated",
+        threadId: leadId,
+        occurredAt: timestamp,
+        payload: subagentPayload(id, "running"),
+      });
+      const run = runPayload(id, "running");
+      yield* projections.apply({
+        id: EventId.make(`start-${id}`),
+        type: "run.created",
+        threadId: id,
+        runId: run.id,
+        occurredAt: timestamp,
+        payload: run,
+      });
+    }
+    yield* startRuntime;
+    for (const id of ids) yield* board.prepareChild(leadId, id);
+    expect(board.activeTeams()).toHaveLength(0);
+    for (const id of [leadId, ...ids]) {
+      expect(board.toolListed(id)).toBe(false);
+      expect(board.reserveNotices(id)).toBeUndefined();
+    }
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+        Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
+        Layer.provideMerge(fixture),
+      ),
+    ),
+  ),
+);
 
 it.effect(
   "re-admits the sole surviving sibling on an already-open board across restart continuation",

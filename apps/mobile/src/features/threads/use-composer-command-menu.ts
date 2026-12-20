@@ -1169,6 +1169,7 @@ export function useComposerCommandMenu({
       ownerKey,
       items,
       loadThreadTranscript,
+      modelProviders,
       onChangeDraftMessage,
       onUpdateInteractionMode,
       onUsageLimits,

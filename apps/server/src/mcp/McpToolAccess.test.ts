@@ -303,6 +303,31 @@ it.effect.each([
   ),
 );
 
+it.effect(
+  "a mid-turn account selection neither revokes the active Claude caller nor gives its replacement access",
+  () =>
+    Effect.gen(function* () {
+      const selected = ProviderInstanceId.make("claudeAgent");
+      const running = ProviderInstanceId.make("claudeAgent_work");
+      const shell = {
+        ...liveThreadShell(fullAccessThreadId),
+        providerInstanceId: selected,
+        activeRunProviderInstanceId: running,
+      };
+      const venue = probeServer(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: () => Effect.succeed(shell),
+        }),
+      );
+      const check = (providerInstanceId: ProviderInstanceId) =>
+        call("acts_as_caller", {
+          ...fullAccess,
+          thread: { ...fullAccess.thread!, providerInstanceId },
+        }).pipe(Effect.provide(venue));
+      expect(yield* check(running)).toBe("ran");
+      expect(yield* check(selected)).toBe("parent_not_active");
+    }),
+);
 it("refuses a declaration or handlers layer built outside McpToolAccess", () => {
   // Private constructors only bind the type checker; Reflect.construct reaches them anyway.
   expect(() => Reflect.construct(McpToolAccess.Declaration, [unchecked])).toThrow(TypeError);

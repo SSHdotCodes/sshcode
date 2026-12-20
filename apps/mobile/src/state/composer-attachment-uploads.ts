@@ -11,8 +11,8 @@ import {
   composerDraftEnvironmentId,
   canUploadComposerAttachment,
   createComposerAttachmentUploadQueue,
-  type ComposerAttachmentUploadState,
 } from "../lib/composerAttachmentUploadQueue";
+import { activeComposerUploads, composerAttachmentUploadsAtom } from "./active-composer-uploads";
 import { appAtomRegistry } from "./atom-registry";
 import { workspaceConnections } from "./workspace";
 import { useServerConfigs } from "./entities";
@@ -34,14 +34,10 @@ export {
   composerAttachmentsStillUploading,
 } from "../lib/composerAttachmentUploadQueue";
 
-export const composerAttachmentUploadsAtom = Atom.make<
-  Readonly<Record<string, ComposerAttachmentUploadState>>
->({}).pipe(Atom.keepAlive);
+export { composerAttachmentUploadsAtom };
 const uploadStateAtom = Atom.family((key: string) =>
   Atom.map(composerAttachmentUploadsAtom, (states) => states[key]),
 );
-let uploadQueue: ReturnType<typeof createComposerAttachmentUploadQueue> | null = null;
-
 export function useComposerAttachmentUploadState(
   environmentId: EnvironmentId | undefined,
   attachmentId: string,
@@ -53,7 +49,7 @@ export function useComposerAttachmentUploadState(
 
 export function retryComposerAttachmentUpload(environmentId: EnvironmentId, attachmentId: string) {
   if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
-  uploadQueue?.retry(environmentId, attachmentId);
+  activeComposerUploads.current?.retry(environmentId, attachmentId);
 }
 
 /** Runs outside mounted composers so a transfer can finish after navigation. */
@@ -101,6 +97,15 @@ export function useComposerAttachmentUploadWorker() {
                   retained = setComposerDraftAttachmentUpload(key, uploaded) || retained;
                 }
               }
+              for (const message of queued) {
+                if (
+                  message.environmentId !== environmentId ||
+                  !message.attachments.some((candidate) => candidate.id === attachment.id)
+                )
+                  continue;
+                const saved = await threadOutboxManager.retainUpload(message.messageId, uploaded);
+                retained = saved || retained;
+              }
               if (!retained) return "abandon";
               // The reference is already in the in-memory draft, and Send copies it into the
               // outbox, which saves on its own. A failed draft save only costs a re-upload after
@@ -119,10 +124,10 @@ export function useComposerAttachmentUploadWorker() {
       },
     });
     queueRef.current = queue;
-    uploadQueue = queue;
+    activeComposerUploads.current = queue;
     return () => {
       queue.dispose();
-      if (uploadQueue === queue) uploadQueue = null;
+      if (activeComposerUploads.current === queue) activeComposerUploads.current = null;
       queueRef.current = null;
     };
   }, []);
@@ -156,6 +161,19 @@ export function useComposerAttachmentUploadWorker() {
         )
         .map((attachment) => ({ environmentId, attachment }));
     });
-    queueRef.current?.sync(requests);
+    // Clearing a sent draft transfers the active request to the outbox.
+    // Removing the attachment from both owners still cancels the transfer.
+    queueRef.current?.sync(
+      requests,
+      new Set(
+        queued.flatMap((message) =>
+          connected.has(message.environmentId) && operableEnvironments.has(message.environmentId)
+            ? message.attachments.map((item) =>
+                composerAttachmentUploadKey(message.environmentId, item.id),
+              )
+            : [],
+        ),
+      ),
+    );
   }, [connectedEnvironments, drafts, operableEnvironments, queuedMessages, serverConfigs]);
 }

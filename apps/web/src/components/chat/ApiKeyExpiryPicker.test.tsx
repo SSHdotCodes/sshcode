@@ -42,6 +42,17 @@ async function click(label: string) {
   await act(async () => button.props.onClick());
 }
 
+it("switches from Never to a year and back", async () => {
+  const onChange = vi.fn();
+  await act(async () => {
+    renderer = create(<ApiKeyExpiryPicker value={null} onChange={onChange} />);
+  });
+  await click("1 year");
+  expect(onChange).toHaveBeenLastCalledWith(Date.now() + 365 * 86_400_000);
+  await click("Never");
+  expect(onChange).toHaveBeenLastCalledWith(null);
+});
+
 it("shows the saved custom deletion date when editing an existing expiry", async () => {
   await render();
   expect(renderer.root.findByType("input").props.value).toBe("2026-12-25");

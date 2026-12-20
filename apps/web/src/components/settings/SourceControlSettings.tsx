@@ -190,6 +190,27 @@ function SourceControlItemMark({
   );
 }
 
+function renderInlineCodeText(text: string): ReactNode {
+  if (!text.includes("`")) return text;
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(/`([^`]+)`/g)) {
+    const start = match.index;
+    if (start > cursor) nodes.push(text.slice(cursor, start));
+    const code = match[1];
+    if (code) {
+      nodes.push(
+        <code key={`${start}:${code}`} className="rounded bg-muted px-1 py-px text-2xs">
+          {code}
+        </code>,
+      );
+    }
+    cursor = start + match[0].length;
+  }
+  if (cursor < text.length) nodes.push(text.slice(cursor));
+  return nodes;
+}
+
 function itemSummary({
   item,
   auth,
@@ -204,7 +225,7 @@ function itemSummary({
   }
 
   if (item.status !== "available") {
-    return <span>Not available on this server: {item.installHint}</span>;
+    return <span>Not available on this server: {renderInlineCodeText(item.installHint)}</span>;
   }
 
   if (auth) {
@@ -229,7 +250,7 @@ function itemSummary({
     // API integrations have no CLI to sign in with; an unverified saved credential falls
     // through to the "could not verify" detail instead of repeating the setup hint.
     if (!item.executable && auth.status === "unauthenticated") {
-      return <span>Available. {item.installHint}</span>;
+      return <span>Available. {renderInlineCodeText(item.installHint)}</span>;
     }
 
     // Signed in, but every login is turned off here: the fix is the switch below, not the CLI.
@@ -249,7 +270,7 @@ function itemSummary({
     const authDetail = optionLabel(auth.detail);
     return (
       <span>
-        Could not verify {item.label}. {authDetail ?? item.installHint}
+        Could not verify {item.label}. {renderInlineCodeText(authDetail ?? item.installHint)}
       </span>
     );
   }

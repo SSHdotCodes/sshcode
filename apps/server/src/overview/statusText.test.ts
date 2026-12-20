@@ -169,6 +169,48 @@ describe("Overview status", () => {
     );
   });
 
+  it("distinguishes quiet turns from running steps, background work and fresh updates", () => {
+    const running = shell("training", {
+      status: "running",
+      activityRunStatus: "running",
+      activityRunStartedAt: at(90),
+      updatedAt: at(60),
+      currentStep: {
+        itemType: "command_execution",
+        detail: "do not include the command",
+        startedAt: at(45),
+        running: true,
+      },
+    });
+    const active = formatOverviewStatus({ now, threads: [running] });
+    assert.notInclude(active, "no new output");
+    assert.notInclude(active, "do not include the command");
+    const quiet = { ...running, currentStep: { ...running.currentStep!, running: false } };
+    assert.include(formatOverviewStatus({ now, threads: [quiet] }), "no new output for 45 min");
+    const busy = shell("monitor", {
+      longRunningWork: { monitorCount: 1, backgroundTaskCount: 0, runningSubagentCount: 0 },
+      updatedAt: at(120),
+    });
+    const text = formatOverviewStatus({
+      now,
+      threads: [
+        busy,
+        {
+          ...quiet,
+          latestVisibleMessage: {
+            id: MessageId.make("update"),
+            role: "assistant",
+            text: "Still testing",
+            updatedAt: at(5),
+          },
+        },
+      ],
+    });
+    assert.include(text, "2 working");
+    assert.notInclude(text, "finished at");
+    assert.notInclude(text, "no new output");
+  });
+
   it("puts a chat whose subagent asks the user under waiting", () => {
     const text = formatOverviewStatus({
       now,

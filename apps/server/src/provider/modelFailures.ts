@@ -71,7 +71,7 @@ function failureKind(
 }
 
 /** Keeps the provider's message, leaving diagnostic payloads and credentials behind. */
-function failureMessage(message: string): string {
+export function modelFailureMessage(message: string): string {
   const http = /\bHTTP(?:\/[\d.]+)?\s+([45]\d{2})\b/iu.exec(message)?.[1];
   const quoted = /"message"\s*:\s*("(?:[^"\\]|\\.)*")/u.exec(message)?.[1];
   let words = message;
@@ -152,7 +152,7 @@ export function makeModelFailureTracker() {
       failures.set(run.key, {
         count,
         at: now,
-        message: failureMessage(failure.message),
+        message: modelFailureMessage(failure.message),
         ...(kind === null ? {} : { kind }),
       });
       if (failures.size > MAX_MODELS) failures.delete(failures.keys().next().value!);

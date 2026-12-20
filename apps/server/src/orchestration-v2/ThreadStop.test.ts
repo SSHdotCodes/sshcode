@@ -18,6 +18,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RuntimeRequestId,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type RunId,
@@ -40,6 +41,7 @@ import * as EventStore from "./EventStore.ts";
 import * as EventSink from "./EventSink.ts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { secretRequestAnswerCommand } from "./secretRequestAnswer.ts";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -100,6 +102,7 @@ const withAdapter = (provider: ProviderAdapter.ProviderAdapterV2["Service"]) =>
 const layerTest = withAdapter(adapter);
 
 const encodeEffectRequest = Schema.encodeSync(Schema.fromJsonString(OrchestrationEffectRequestV2));
+const decodeEffectRequest = Schema.decodeSync(Schema.fromJsonString(OrchestrationEffectRequestV2));
 
 const pullRequest = (number: number) => ({
   host: "github.com",
@@ -1941,6 +1944,107 @@ it.effect("startup dismisses a finished task's open question but leaves a chat's
     assert.equal((yield* request(childThreadId))?.status, "resolved");
     assert.equal((yield* request(childThreadId))?.decision, "cancel");
     assert.equal((yield* request(chatThreadId))?.status, "pending");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a working task still gets its key card answered; a finished task closes it", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const parentThreadId = ThreadId.make("thread:task-key-card-parent");
+    yield* createWatchingThread(parentThreadId, 23);
+    yield* send(parentThreadId, "first", "start_immediately");
+    const now = yield* DateTime.now;
+    const setRun = (threadId: ThreadId, status: "running" | "completed") =>
+      Effect.gen(function* () {
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* projections.apply({
+          id: EventId.make(`event:task-key-card:${status}:${threadId}`),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: {
+            ...run,
+            status,
+            startedAt: now,
+            completedAt: status === "completed" ? now : null,
+          },
+        });
+        return run;
+      });
+    // The card prepare_api_key opens in a subagent chat that has no approval yet.
+    const card = (threadId: ThreadId, run: OrchestrationV2Run) => {
+      const turnItemId = TurnItemId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}${threadId}`);
+      const record = (secretStatus: "pending" | "saved", answerNotice?: string) =>
+        orchestrator.dispatch({
+          type: "secret_request.record",
+          commandId: CommandId.make(`key-card:${threadId}:${secretStatus}`),
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId!,
+          turnItemId,
+          label: "Key access · OpenAI",
+          reason: "Use saved keys in commands.",
+          apiKey: {
+            name: "OPENAI_API_KEY",
+            access: {
+              chat: { device: "Remote", id: threadId, title: "Key task" },
+              keys: [
+                {
+                  name: "OPENAI_API_KEY",
+                  variable: "OPENAI_API_KEY",
+                  savedAs: "OPENAI_API_KEY",
+                  id: "key-openai",
+                  title: "OpenAI",
+                  endpoint: "https://api.openai.com",
+                  once: false,
+                },
+              ],
+            },
+          },
+          secretStatus,
+          ...(answerNotice === undefined ? {} : { answerNotice }),
+        });
+      const status = Effect.map(orchestrator.getThreadProjection(threadId), (projection) => {
+        const item = projection.turnItems.find((candidate) => candidate.id === turnItemId);
+        return item?.type === "secret_request" ? item.secretStatus : undefined;
+      });
+      return { turnItemId, record, status };
+    };
+
+    // Still working: the card stays open, and the owner's answer reaches the task.
+    const workingThreadId = yield* delegate(parentThreadId, "key task still working");
+    const workingRun = yield* setRun(workingThreadId, "running");
+    const open = card(workingThreadId, workingRun);
+    yield* open.record("pending");
+    yield* orchestrator.recoverDelegatedTask(workingThreadId, workingRun.id);
+    assert.equal(yield* open.status, "pending");
+    yield* open.record("saved", "Approved OpenAI for this chat.");
+    assert.equal(yield* open.status, "saved");
+    const [row] = yield* sql<{ payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_effect_outbox
+      WHERE effect_id = ${`effect:secret-request-answer:${open.turnItemId}`}
+    `;
+    const answer = decodeEffectRequest(row!.payload_json);
+    assert.equal(answer.type, "secret-request.answered");
+    if (answer.type !== "secret-request.answered") return;
+    // The effect worker's delivery of that row.
+    yield* orchestrator.dispatch(secretRequestAnswerCommand(workingThreadId, answer));
+    const delivered = (yield* orchestrator.getThreadProjection(workingThreadId)).messages.find(
+      (message) => message.id === `message:secret-request-answer:${open.turnItemId}`,
+    );
+    assert.equal(delivered?.text, "Approved OpenAI for this chat.");
+
+    // Finished first: the card closes with the task, so it can no longer be answered.
+    const finishedThreadId = yield* delegate(parentThreadId, "key task finished");
+    const finishedRun = yield* setRun(finishedThreadId, "running");
+    const closed = card(finishedThreadId, finishedRun);
+    yield* closed.record("pending");
+    yield* setRun(finishedThreadId, "completed");
+    yield* orchestrator.recoverDelegatedTask(finishedThreadId, finishedRun.id);
+    assert.equal(yield* closed.status, "cancelled");
   }).pipe(Effect.provide(layerTest)),
 );
 

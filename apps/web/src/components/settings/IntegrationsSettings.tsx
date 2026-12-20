@@ -1223,6 +1223,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
         imported: result.imported,
         skipped: result.skipped,
         skippedDomains: result.skippedDomains,
+        ...(result.googleSignInSkipped ? { googleSignInSkipped: true } : {}),
         targetName,
       };
     } catch (cause) {

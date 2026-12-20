@@ -654,11 +654,54 @@ export function migrateModelRankings(
 
 /** Route namespaces identify transport, not a different release of a model line. */
 function normalizedFamilyModelId(slug: string): string {
-  return slug
-    .toLowerCase()
-    .split("/")
-    .at(-1)!
-    .replace(/^(?:openai|anthropic|google|xai|moonshot)[.:]/, "");
+  return (
+    slug
+      .toLowerCase()
+      .split("/")
+      .at(-1)!
+      .replace(/^(?:openai|anthropic|google|xai|moonshot)[.:]/, "")
+  );
+}
+
+/**
+ * A dated copy of a release, in the forms the model picker already files behind the
+ * rolling id: `-20261017`, `-2026-10-17`, `-2026`, `-1017`.
+ */
+const DATED_COPY_SUFFIX = /[-_/:,@ ](?:\d{8}|\d{4}(?:[-_/:,@ ]\d{1,2}){0,2})$/;
+/** A quantization: `k3`, `q4`, `3bit`, `fp8`, `nvfp4`. */
+const VARIANT_SUFFIX =
+  /[-_/:,@ ](?:\d+bits?|bf\d{1,2}|(?:nv|mx)?fp\d{1,2}|awq|gptq|int\d+|[kq]\d{1,2})$/i;
+/** The release modes `supersededModelVersions` ignores, stripped here to reach a variant or date beneath them. */
+const RELEASE_MODE_SUFFIX =
+  /[-_:,](?:(?:non-)?(?:reasoning|thinking)|multi-agent|preview|beta|exp|experimental|latest|minimal|low|medium|high|xhigh)$/i;
+/** Whether an id names a release at all before its trailing variant: `kimi-k2` is a version, `flash-k3` a quant. */
+const NAMES_A_RELEASE = /(?:^|[-_/:,@ ])(?:\d+(?:\.\d+)?|[a-z]\d{1,2}(?:\.\d+)*)(?=$|[-_/:,@ ])/i;
+
+/**
+ * The release an id names without how that release was cut or runs. Such suffixes
+ * otherwise read as extra version parts: `-k3` counted as version 3, so a V4 `k3`
+ * retired a V4.1 `k3` and a `q8` retired a `q4`. Dated copies share their release
+ * rather than ordering it (`-1017` and `-1214` coexist), as they do in the picker.
+ */
+function releaseIdentity(identity: string): string {
+  let release = identity;
+  for (let stripped = true; stripped;) {
+    stripped = false;
+    for (const suffix of [DATED_COPY_SUFFIX, RELEASE_MODE_SUFFIX, VARIANT_SUFFIX]) {
+      const match = suffix.exec(release);
+      if (!match) continue;
+      const rest = release.slice(0, match.index);
+      if (
+        suffix === VARIANT_SUFFIX &&
+        /[a-z]\d{1,2}$/i.test(match[0]) &&
+        !NAMES_A_RELEASE.test(rest)
+      )
+        continue;
+      release = rest;
+      stripped = true;
+    }
+  }
+  return release;
 }
 
 export type ModelFamilyReplacement = {
@@ -672,7 +715,7 @@ export function modelFamilySupersessions(providers: ReadonlyArray<ServerProvider
     .flatMap((provider) =>
       provider.models.map((model) => ({
         family: modelRankingFamily(model, provider),
-        identity: normalizedFamilyModelId(model.slug),
+        identity: releaseIdentity(normalizedFamilyModelId(model.slug)),
         generation: sharedGeneration(model, provider),
         instanceId: provider.instanceId,
         model: model.slug,

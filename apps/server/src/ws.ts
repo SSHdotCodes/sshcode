@@ -1,10 +1,11 @@
 import * as ThreadAppearance from "./assets/ThreadAppearance.ts";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
-import { AgentToolsListError } from "@t3tools/contracts";
+import { DraftSyncError, AgentToolsListError } from "@t3tools/contracts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as RemoteLinkService from "./orchestration-v2/RemoteLinkService.ts";
 import * as LinkServices from "./link/LinkServices.ts";
 import { decideAutoModelTask } from "./autoModel/AutoModelDecision.ts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import * as AutoModelFeedback from "./autoModel/AutoModelFeedback.ts";
 import { getBenchmarkFeed } from "./benchmarks/BenchmarkFeed.ts";
@@ -17,6 +18,13 @@ import * as TerminalHandoffService from "./orchestration-v2/TerminalHandoffServi
 import * as ClaudeRcService from "./project/ClaudeRcService.ts";
 import * as CasualVoice from "./textGeneration/CasualVoice.ts";
 import * as ModelManager from "./modelManager/ModelManager.ts";
+import {
+  selectedByOwner,
+  personalEffort,
+  omittedEffort,
+  sentEffort,
+  sentInOwnChat,
+} from "./harnessDefaults/pickerChoice.ts";
 import * as MonitorService from "./monitors/MonitorService.ts";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
@@ -38,6 +46,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
+import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
@@ -53,6 +62,8 @@ import { subscribeCodexAuthCallback } from "./provider/CodexAuthCallback.ts";
 import {
   AuthAccessWriteScope,
   AuthSettingsWriteScope,
+  ApiKeyError,
+  OwnerPhoneError,
   AcpRegistryOperationError,
   CommandId,
   authScopeResponse,
@@ -61,6 +72,7 @@ import {
   AuthOrchestrationOperateScope,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
+  type ScheduledTaskMutationResult,
   AuthSessionId,
   ClientConnectionMethod,
   TerminalHandoffError,
@@ -73,6 +85,7 @@ import {
   type FileManagerRevealKind,
   type OrchestrationClientOrigin,
   type OrchestrationV2Command,
+  type OrchestrationV2ThreadLaunchInput,
   type GitActionProgressEvent,
   type GitManagerServiceError,
   type MessageId,
@@ -84,6 +97,8 @@ import {
   OrchestrationGetFullThreadDiffError,
   OrchestrationSearchThreadsError,
   OrchestrationV2SearchThreadError,
+  OrchestrationV2TakeOverSubagentsError,
+  OrchestratorMcpFailure,
   OrchestrationGetTurnDiffError,
   ORCHESTRATION_V2_WS_METHODS,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
@@ -155,12 +170,15 @@ import { registerRoute } from "./http/routeRegistry.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import { readThreadCatchUp } from "./orchestration-v2/threadCatchUp.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as EventLogCompaction from "./orchestration-v2/EventLogCompaction.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as HarnessDefaultsService from "./harnessDefaults/HarnessDefaultsService.ts";
 import * as ComposerSync from "./drafts/ComposerSync.ts";
+import { makePersonalWordsReader } from "./drafts/personalWords.ts";
+import { makeMacApps } from "./process/macApps.ts";
 import * as NotesService from "./notes/NotesService.ts";
 import { SubagentRankings } from "./subagentRankings/SubagentRankings.ts";
 import { rankedRunTaskIds } from "./subagentRankings/runTaskIds.ts";
@@ -176,7 +194,22 @@ import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts"
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
+import { isOwnerSession } from "./auth/ownerAccess.ts";
+import { privateToolChat } from "./bots/botsRuntime.ts";
+import { canManageApiKeys } from "./secrets/ApiKeyAccess.ts";
+import {
+  claimOwnerPhonePairing,
+  currentOwnerPhonePairing,
+  listOwnerKeys,
+  ownerKeySessions,
+  removeOwnerKey,
+  startOwnerPhonePairing,
+  noteOwnerPhoneSession,
+} from "./auth/TrustedOwnerKeys.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
+import * as E2eRequestSession from "./auth/E2eRequestSession.ts";
+import * as E2eDeviceStore from "./e2e/E2eDeviceStore.ts";
+import { listE2eDevices, removeE2eDevice } from "./e2e/E2eDevicesRpc.ts";
 import {
   archivedShellStreamItemFromThreadShell,
   buildActiveShellSnapshot,
@@ -215,6 +248,7 @@ import {
   isThreadReplayRawPayloadSafe,
   threadReplayEncodedBytes,
   THREAD_RESUME_MAX_SOURCE_EVENTS,
+  THREAD_RESUME_MAX_WINDOW_SOURCE_EVENTS,
   THREAD_RESUME_SNAPSHOT_COMPARE_EVENTS,
 } from "./orchestration-v2/ThreadStream.ts";
 import {
@@ -303,11 +337,11 @@ import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
-import * as BusyChats from "./process/busyChats.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as ThreadUsageService from "./usage/ThreadUsageService.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
+import { resourceTelemetryHandlers } from "./diagnostics/resourceTelemetryHandlers.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
@@ -326,7 +360,7 @@ import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionInvalidation from "./auth/SessionInvalidation.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
-import { httpRequestProvenance } from "./requestProvenance.ts";
+import { httpRequestProvenance, noteOwnerPhone } from "./requestProvenance.ts";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
   sameUsageLimitCommandCoverage,
@@ -1226,13 +1260,61 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           ),
         );
 
+    // A fork shows its sources' items up to each fork point, but their later updates
+    // (such as a secret card answered in the original chat) land on the source's stream.
+    // Returns the latest such change after the cursor (0 for none), or null for a chat that
+    // is not a fork.
+    const latestInheritedChangeAfter = (afterSequence: number) =>
+      Effect.gen(function* () {
+        // A chat or source that can no longer be read has nothing left to change.
+        const seen = new Set([input.threadId]);
+        // The chat's own fork link comes from its shell; each source's link from its records below.
+        const own = yield* Effect.option(threadManagement.getThreadShell(input.threadId));
+        let fork = Option.isSome(own) ? (own.value?.forkedFrom ?? null) : null;
+        const isFork = fork?.type === "run";
+        if (!isFork) return null;
+        let latest = 0;
+        while (fork?.type === "run" && !seen.has(fork.threadId)) {
+          seen.add(fork.threadId);
+          const forkRunId = fork.runId;
+          const read = yield* Effect.option(
+            threadManagement.getThreadRecords(fork.threadId, ["runs"]),
+          );
+          if (Option.isNone(read)) break;
+          const source = read.value;
+          const boundary = source.runs.find((run) => run.id === forkRunId)?.ordinal;
+          if (boundary === undefined) break;
+          const changed = yield* applicationEvents.latestRunEventAfter({
+            threadId: fork.threadId,
+            runIds: source.runs.filter((run) => run.ordinal <= boundary).map((run) => run.id),
+            afterSequence,
+          });
+          latest = Math.max(latest, changed);
+          fork = source.thread.forkedFrom;
+        }
+        return latest;
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new OrchestrationV2GetThreadProjectionError({
+              threadId: input.threadId,
+              message: `Failed to check what orchestration V2 thread ${input.threadId} inherits`,
+              cause,
+            }),
+        ),
+      );
+
+    const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
+    const sourceLimit = useBoundedSnapshot
+      ? THREAD_RESUME_MAX_WINDOW_SOURCE_EVENTS
+      : THREAD_RESUME_MAX_SOURCE_EVENTS;
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
       applicationEvents
         .readAgentEvents({
           threadId: input.threadId,
           afterSequence,
           throughSequence,
-          limit: THREAD_RESUME_MAX_SOURCE_EVENTS + 1,
+          limit: sourceLimit + 1,
           // A row a newer build wrote (e.g. after a downgrade) must not fail
           // every resubscribe. The live tail resumes from `highWater`, so a
           // dropped row never hides later events.
@@ -1252,6 +1334,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               : Effect.succeed(item),
           ),
           Stream.runCollect,
+          NodeSqliteClient.readOnly,
           Effect.map((items) => Array.from(items)),
           Effect.mapError(
             (cause) =>
@@ -1268,9 +1351,11 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     const completionItems =
       input.requestCompletionMarker === true ? [{ kind: "synchronized" as const }] : [];
 
-    const loadSnapshotItem = Effect.fn("ws.orchestrationV2.loadThreadSnapshotItem")(function* () {
-      const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
-      const snapshot = yield* (
+    // `coversThrough` raises the cursor past inherited changes the snapshot already shows.
+    const loadSnapshotItem = Effect.fn("ws.orchestrationV2.loadThreadSnapshotItem")(function* (
+      coversThrough = 0,
+    ) {
+      const read = yield* (
         useBoundedSnapshot
           ? threadManagement.getThreadSnapshotWindow(input.threadId, {
               rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
@@ -1288,7 +1373,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             }),
         ),
       );
-      const { snapshotSequence } = snapshot;
+      const snapshotSequence = Math.max(read.snapshotSequence, coversThrough);
+      const snapshot = { ...read, snapshotSequence };
       const snapshotItem = useBoundedSnapshot
         ? buildBoundedThreadStreamSnapshot({
             ...snapshot,
@@ -1350,6 +1436,12 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       if (!(yield* EventLogCompaction.canReplayAfter(input.afterSequence))) {
         return yield* snapshotThenLive();
       }
+      // Read before the snapshot, so a change after this point still moves past the cursor.
+      // Reading from one below the cursor also tells whether the cursor is such a change.
+      const inherited = yield* latestInheritedChangeAfter(input.afterSequence - 1);
+      if (inherited !== null && inherited > input.afterSequence) {
+        return yield* snapshotThenLive(yield* loadSnapshotItem(inherited));
+      }
       const highWater = yield* applicationEvents.latestAgentSequence(input.threadId).pipe(
         Effect.mapError(
           (cause) =>
@@ -1360,13 +1452,15 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             }),
         ),
       );
-      if (input.afterSequence > highWater) {
+      // A cursor past this chat's events comes from another history, unless it is the
+      // inherited change a fork's snapshot was raised to.
+      if (input.afterSequence > highWater && inherited !== input.afterSequence) {
         return yield* snapshotThenLive();
       }
-      if (input.afterSequence === highWater) {
+      if (input.afterSequence >= highWater) {
         // Caught-up fast path: skip replay stats and event-log scan when no newer events exist.
         return withLiveDedupe(
-          Stream.concat(rpcInitialItems(completionItems), liveTailFrom(highWater)),
+          Stream.concat(rpcInitialItems(completionItems), liveTailFrom(input.afterSequence)),
         );
       }
       const stats = yield* applicationEvents
@@ -1374,7 +1468,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           threadId: input.threadId,
           afterSequence: input.afterSequence,
           throughSequence: highWater,
-          maxEvents: THREAD_RESUME_MAX_SOURCE_EVENTS,
+          maxEvents: sourceLimit,
         })
         .pipe(
           Effect.mapError(
@@ -1389,7 +1483,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       // Bound stored JSON before decoding, then check projected event
       // size separately. Neither byte count is a bound on process memory.
       if (
-        stats.eventCount > THREAD_RESUME_MAX_SOURCE_EVENTS ||
+        stats.eventCount > sourceLimit ||
+        stats.rawPayloadBytes === null ||
         !isThreadReplayRawPayloadSafe(stats.rawPayloadBytes)
       ) {
         return yield* snapshotThenLive();
@@ -1844,9 +1939,12 @@ export const layerWsRpc = (
   previewAutomationBroker: PreviewAutomationBroker.PreviewAutomationBroker["Service"],
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   localTerminalClient = false,
+  privateKeyAccess = false,
+  serverScope?: Scope.Scope,
 ) =>
   Layer.unwrap(
     Effect.gen(function* () {
+      const takeOverBackgroundScope = serverScope ?? (yield* Effect.scope);
       const terminalHandoff = Option.getOrElse(
         yield* Effect.serviceOption(TerminalHandoffService.TerminalHandoffService),
         () =>
@@ -1876,6 +1974,17 @@ export const layerWsRpc = (
       const chatControls = yield* ChatControls.ChatControls;
       const firstSubagentVerdicts = yield* FirstSubagentVerdicts.FirstSubagentVerdicts;
       const currentSessionId = currentSession.sessionId;
+      // How many could not be ended (each is tried twice).
+      const endOwnerPhoneSessions = (sessions: ReadonlyArray<string>) =>
+        Effect.forEach(sessions, (id) =>
+          serverAuth.revokeSession(AuthSessionId.make(id)).pipe(
+            Effect.retry({ times: 1 }),
+            Effect.as(0),
+            Effect.orElseSucceed(() => 1),
+          ),
+        ).pipe(Effect.map((failed) => failed.reduce((sum, one) => sum + one, 0)));
+      const e2eDeviceStore = yield* Effect.serviceOption(E2eDeviceStore.E2eDeviceStore);
+      const e2eRequestSession = yield* Effect.serviceOption(E2eRequestSession.E2eRequestSession);
       const outsideAgents = yield* OutsideAgents.OutsideAgents;
       const monitors = yield* Effect.serviceOption(MonitorService.MonitorService);
       const sql = yield* SqlClient.SqlClient;
@@ -1896,6 +2005,7 @@ export const layerWsRpc = (
       const providerSessionsV2 = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const mcpAppRequests = yield* McpAppRequests.McpAppRequests;
       const drafts = yield* ComposerSync.ComposerSync;
+      const personalWords = yield* makePersonalWordsReader;
       const notes = yield* NotesService.NotesService;
       const subagentRankings = yield* SubagentRankings;
       const teamBoard = yield* Effect.serviceOption(TeamBoard.TeamBoard);
@@ -1972,6 +2082,7 @@ export const layerWsRpc = (
       const keybindings = yield* Keybindings.Keybindings;
       const environmentTheme = yield* EnvironmentTheme.EnvironmentThemeService;
       const externalLauncher = yield* ExternalLauncher.ExternalLauncher;
+      const macApps = makeMacApps();
       const remoteOpenTargets = yield* RemoteOpenTargets.RemoteOpenTargets;
       const directEndpoints = yield* DirectEndpoints.DirectEndpoints;
       const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
@@ -2048,12 +2159,18 @@ export const layerWsRpc = (
       const hostResources = yield* HostResources.HostResources;
       const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
       const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
-      const busyChats = yield* BusyChats.BusyChats;
       const relayClient = yield* RelayClient.RelayClient;
-      // A webhook URL starts agent runs, so only sessions that may operate
-      // see it; read-only sessions still see the task itself.
+      // A webhook URL can start a run. Keep it out of indirect and
+      // read-only sessions, including task edit and run results.
+      const canSeeWebhook =
+        privateKeyAccess && currentSession.scopes.includes(AuthOrchestrationOperateScope);
+      const visibleTaskResult = (result: ScheduledTaskMutationResult) => {
+        if (canSeeWebhook) return result;
+        const { webhook: _, ...task } = result.task;
+        return { task };
+      };
       const withVisibleWebhookUrls = (result: ScheduledTaskListResult): ScheduledTaskListResult =>
-        currentSession.scopes.includes(AuthOrchestrationOperateScope)
+        canSeeWebhook
           ? result
           : {
               tasks: result.tasks.map(({ webhook: _webhook, ...task }) => task),
@@ -2287,7 +2404,10 @@ export const layerWsRpc = (
             yield* Path.Path,
             yield* HostProcess.HomeDirectory,
           );
-          const descriptor = withSessionCapability(yield* serverEnvironment.getDescriptor);
+          const descriptor = RpcAuthorization.descriptorForConnection(
+            withSessionCapability(yield* serverEnvironment.getDescriptor),
+            privateKeyAccess,
+          );
           // Links to other computers run here; the screens also show why invites can't be made.
           const linkCapabilities = LinkServices.remoteLinkCapabilities({
             servicesPresent: Option.isSome(remoteLinks) && Option.isSome(remoteLinkInvites),
@@ -2389,7 +2509,7 @@ export const layerWsRpc = (
             newProjectsRoot: managedFolders.namedProjectsRoot,
             worktreesRoots,
           };
-        });
+        }).pipe(Effect.withSpan("ws.server.loadConfig"));
 
       const refreshGitStatus = (cwd: string) =>
         vcsStatusBroadcaster
@@ -2495,7 +2615,32 @@ export const layerWsRpc = (
         return result;
       });
 
-      const handlers = ServerWsRpcGroup.of({
+      // The owner's own message teaches the level it ran at. Sends without options
+      // stop at once, and only a level that differs from the current default reads the chat.
+      const rememberSentLevel = (
+        send: Parameters<typeof sentEffort>[1],
+        run: Parameters<typeof sentEffort>[2],
+        chat: Effect.Effect<Parameters<typeof sentInOwnChat>[0], Orchestrator.OrchestratorV2Error>,
+      ) =>
+        Effect.gen(function* () {
+          if (
+            !run?.modelSelection.options?.length ||
+            !isOwnerSession(currentSession) ||
+            !harnessDefaults.rememberEfforts
+          )
+            return;
+          const { instanceId, model } = run.modelSelection;
+          const available = (yield* providerRegistry.getProviders)
+            .find((p) => p.enabled && p.instanceId === instanceId)
+            ?.models.find((m) => m.slug === model && !m.isLegacy && !m.unavailableReason);
+          if (!available) return;
+          const current = omittedEffort(available, instanceId, yield* harnessDefaults.get);
+          const effort = sentEffort(currentSession, send, run, available, current);
+          if (effort && sentInOwnChat(yield* chat, run.threadId))
+            yield* harnessDefaults.rememberEfforts(effort);
+        }).pipe(Effect.catchCause(() => Effect.logWarning("Could not save the level of a send.")));
+
+      const unmarkedHandlers = ServerWsRpcGroup.of({
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,
@@ -2536,6 +2681,22 @@ export const layerWsRpc = (
                 )
                 .pipe(
                   Effect.tap(() => recordClientCommandAnalytics(command)),
+                  Effect.tap((result) =>
+                    command.type === "message.dispatch"
+                      ? rememberSentLevel(
+                          { ...command, createdBy: "user" as const },
+                          result.storedEvents.flatMap(({ event }) =>
+                            event.type === "run.created" &&
+                            event.payload.userMessageId === command.messageId
+                              ? [event.payload]
+                              : [],
+                          )[0],
+                          threadManagement
+                            .getThreadRecords(command.threadId, [])
+                            .pipe(Effect.map((records) => records.thread)),
+                        )
+                      : Effect.void,
+                  ),
                   Effect.map((result) => ({ sequence: result.sequence })),
                   Effect.mapError((cause) => {
                     const detail = userFacingDispatchErrorMessage(cause);
@@ -2640,6 +2801,7 @@ export const layerWsRpc = (
           ),
         [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (_input) =>
           getOrchestrationV2ArchivedShellSnapshot,
+        [ORCHESTRATION_V2_WS_METHODS.getThreadCatchUp]: (input) => readThreadCatchUp(sql, input),
         [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: (input) =>
           threadManagement.getThreadShell(input.threadId).pipe(
             Effect.tap((shell) =>
@@ -2701,6 +2863,52 @@ export const layerWsRpc = (
                 ),
             ),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.subagentTakeoverSources]: (input) =>
+          (threadManagement.subagentTakeoverSources?.(input.threadId) ?? Effect.succeed([])).pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestrationV2TakeOverSubagentsError({
+                  threadId: input.threadId,
+                  message: "Couldn't list chats with subagents.",
+                  cause,
+                }),
+            ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.takeOverSubagents]: (input) =>
+          Effect.gen(function* () {
+            const adopt = threadManagement.adoptSubagents;
+            if (adopt === undefined)
+              return yield* new OrchestrationV2TakeOverSubagentsError({
+                threadId: input.threadId,
+                message: "Taking over subagents isn't available here.",
+              });
+            const result = yield* adopt({
+              commandId: input.commandId,
+              threadId: input.threadId,
+              fromThreadId: input.fromThreadId,
+            }).pipe(
+              Effect.mapError(
+                (error) =>
+                  new OrchestrationV2TakeOverSubagentsError({
+                    threadId: input.threadId,
+                    message:
+                      error._tag === "OrchestratorCommandRejectedError"
+                        ? (error.reason ?? "Nothing moved.")
+                        : (userFacingDispatchErrorMessage(error) ??
+                          "Couldn't take over the subagents."),
+                    cause: error,
+                  }),
+              ),
+            );
+            return {
+              moved: new Set(
+                result.moved.flatMap((task) =>
+                  task.childThreadId === null ? [] : [task.childThreadId],
+                ),
+              ).size,
+              skipped: [...new Set(result.skipped.map((entry) => entry.reason))],
+            };
+          }),
         [ORCHESTRATION_V2_WS_METHODS.startSubagent]: (input) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": input.commandId,
@@ -2824,10 +3032,12 @@ export const layerWsRpc = (
           scheduledTasks.list().pipe(Effect.map(withVisibleWebhookUrls)),
         [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
           scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
-        [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),
+        [WS_METHODS.scheduledTasksUpsert]: (input) =>
+          scheduledTasks.upsert(input).pipe(Effect.map(visibleTaskResult)),
         [WS_METHODS.scheduledTasksSetEnabled]: (input) =>
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.setEnabled(input)),
+            Effect.map(visibleTaskResult),
           ),
         [WS_METHODS.scheduledTasksDelete]: (input) =>
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
@@ -2836,16 +3046,97 @@ export const layerWsRpc = (
         [WS_METHODS.scheduledTasksRunNow]: (input) =>
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.runNow(input)),
+            Effect.map(visibleTaskResult),
           ),
         [WS_METHODS.scheduledTasksRotateWebhookToken]: (input) =>
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.rotateWebhookToken(input)),
+            Effect.map(visibleTaskResult),
           ),
-        [WS_METHODS.apiKeysManage]: (input) => secretRequests.manageApiKeys(input),
+        [WS_METHODS.apiKeysManage]: (input) =>
+          privateKeyAccess
+            ? secretRequests.manageApiKeys(input)
+            : Effect.fail(new ApiKeyError({ reason: "owner_required" })),
+        [WS_METHODS.e2eDevicesList]: () =>
+          listE2eDevices({
+            store: Option.getOrUndefined(e2eDeviceStore),
+            session: currentSession,
+            directOwner: privateKeyAccess,
+            devicePublicKey: Option.getOrUndefined(e2eRequestSession)?.devicePublicKey,
+          }),
+        [WS_METHODS.e2eDevicesRemove]: (input) =>
+          removeE2eDevice(input, {
+            store: Option.getOrUndefined(e2eDeviceStore),
+            session: currentSession,
+            directOwner: privateKeyAccess,
+            devicePublicKey: Option.getOrUndefined(e2eRequestSession)?.devicePublicKey,
+          }),
+        // Phones never manage phone keys, even an added one: only the Mac app or the
+        // Local host's own owner connection to a paired remote host, both direct.
+        [WS_METHODS.ownerPhonesList]: () =>
+          privateKeyAccess && currentSession.subject !== "cloud-connect"
+            ? Effect.sync(() => {
+                const pairing = currentOwnerPhonePairing();
+                return {
+                  phones: listOwnerKeys().map(({ thumbprint, label, trustedAt }) => ({
+                    id: thumbprint,
+                    label,
+                    trustedAt,
+                  })),
+                  ...(pairing ? { pairing } : {}),
+                };
+              })
+            : Effect.fail(new OwnerPhoneError({ message: "Manage phones from the Mac app." })),
+        [WS_METHODS.ownerPhonesStartPairing]: () =>
+          privateKeyAccess && currentSession.subject !== "cloud-connect"
+            ? Effect.sync(() => startOwnerPhonePairing())
+            : Effect.fail(new OwnerPhoneError({ message: "Manage phones from the Mac app." })),
+        [WS_METHODS.ownerPhonesRemove]: (input) =>
+          privateKeyAccess && currentSession.subject !== "cloud-connect"
+            ? Effect.gen(function* () {
+                const sessions = ownerKeySessions(input.id);
+                const removed = removeOwnerKey(input.id);
+                // End its live connections now; it signs in again with plain rights.
+                if (removed && (yield* endOwnerPhoneSessions(sessions)) > 0)
+                  return yield* new OwnerPhoneError({
+                    message:
+                      "Removed, but some of its connections are still open. Try Remove again.",
+                  });
+                return { removed };
+              })
+            : Effect.fail(new OwnerPhoneError({ message: "Manage phones from the Mac app." })),
+        // The phone's own key, by the code shown on the Mac. The proof is bound to this
+        // session's key, so even a relay that read it could not use it for another key.
+        // Only inside the encrypted socket: outside it a relay could hold the proof and
+        // guess the code offline before the phone's claim arrives.
+        [WS_METHODS.ownerPhonesClaim]: (input) =>
+          Option.isSome(e2eRequestSession) &&
+          isOwnerSession(currentSession) &&
+          currentSession.subject === "cloud-connect" &&
+          currentSession.method === "dpop-access-token" &&
+          currentSession.proofKeyThumbprint
+            ? Effect.gen(function* () {
+                const key = currentSession.proofKeyThumbprint!;
+                const result = claimOwnerPhonePairing(key, input.proof);
+                // This session is the one to end, even if others pushed it out of memory.
+                if (result === "trusted") noteOwnerPhoneSession(key, currentSession.sessionId);
+                // Reconnect it so its next connection carries owner rights.
+                if (result === "trusted")
+                  yield* Effect.sleep("3 seconds").pipe(
+                    Effect.andThen(endOwnerPhoneSessions(ownerKeySessions(key))),
+                    Effect.forkIn(takeOverBackgroundScope),
+                  );
+                return { result };
+              })
+            : Effect.fail(
+                new OwnerPhoneError({
+                  message: "Add this phone from the phone app over its encrypted connection.",
+                }),
+              ),
         [WS_METHODS.secretsAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
-              secretRequests.answer(input, currentSession.scopes.includes(AuthSettingsWriteScope)),
+              secretRequests.answer(input, privateKeyAccess && privateToolChat(input.threadId)),
             ),
           ),
         [WS_METHODS.scheduledTasksListWebhookDeliveries]: (input) =>
@@ -3061,6 +3352,10 @@ export const layerWsRpc = (
         [WS_METHODS.botsMutate]: (input) => bots.mutate(input),
         [WS_METHODS.draftsSubscribe]: () => drafts.subscribe(),
         [WS_METHODS.draftsWrite]: (input) => drafts.write(input),
+        [WS_METHODS.composerPersonalWords]: () =>
+          personalWords.pipe(
+            Effect.mapError(() => new DraftSyncError({ message: "Could not read your words." })),
+          ),
         [WS_METHODS.notesSubscribe]: () => notes.subscribe(),
         [WS_METHODS.notesMutate]: (input) => notes.mutate(input),
         [WS_METHODS.subagentRankingsSubscribe]: () => subagentRankings.subscribe(),
@@ -3188,7 +3483,12 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.serverUpdateProvider]: (input) =>
-          providerMaintenanceRunner.updateProvider(input),
+          providerMaintenanceRunner.updateProvider({
+            provider: input.provider,
+            instanceId: input.instanceId,
+            targetVersion: input.targetVersion,
+            undoId: input.undoId,
+          }),
         [WS_METHODS.providerConsumeResetCredit]: (input) =>
           Effect.gen(function* () {
             if ("sourceId" in input) return yield* usageLimitSources.consumeResetCredit(input);
@@ -3293,6 +3593,20 @@ export const layerWsRpc = (
               Effect.map((settings) => settings.autoModelDecision),
               Effect.orElseSucceed(() => false),
             ),
+          ).pipe(
+            Effect.flatMap((answer) =>
+              input.personalize
+                ? autoModelFeedback
+                    .preferences(currentSession)
+                    .pipe(
+                      Effect.map((preferences) =>
+                        preferences.length
+                          ? { ...(answer ?? { quick: null, model: null }), preferences }
+                          : answer,
+                      ),
+                    )
+                : Effect.succeed(answer),
+            ),
           ),
         [WS_METHODS.toolsAgentMcpServers]: () =>
           AgentMcpServers.AgentMcpServers.use((service) => service.list).pipe(
@@ -3375,14 +3689,13 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),
-        [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
-          resourceTelemetry.readHistory(input),
+        ...resourceTelemetryHandlers(resourceTelemetry),
         [WS_METHODS.serverGetUsageSummary]: (input) =>
           usage.readSummary(input, { preferCached: true }),
+        [WS_METHODS.serverGetUsageContributors]: (input) => usage.readContributors(input),
         [WS_METHODS.serverGetThreadUsage]: (input) => threadUsage.read(input),
         [WS_METHODS.serverGetAgentTokenCost]: (_input) => agentTokenCost.read,
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
-        [WS_METHODS.serverRetryResourceTelemetry]: (_input) => resourceTelemetry.retry,
         [WS_METHODS.serverCheckOtlpEndpoint]: (input) => otlpEndpointCheck.check(input),
         [WS_METHODS.serverSignalProcess]: (input) => processDiagnostics.signal(input),
         [WS_METHODS.serverReportClientActivity]: (input, metadata) =>
@@ -3603,6 +3916,8 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.shellOpenInEditor]: (input) => externalLauncher.launchEditor(input),
+        [WS_METHODS.shellMacAppStatus]: (input) => macApps.status(input.app),
+        [WS_METHODS.shellOpenMacApp]: (input) => macApps.open(input.app),
         [WS_METHODS.filesystemBrowse]: (input) =>
           workspaceEntries.browse(input).pipe(
             Effect.mapError(
@@ -3929,6 +4244,7 @@ export const layerWsRpc = (
                   ).pipe(
                     Stream.changes,
                     Stream.drop(1),
+                    Stream.debounce(Duration.millis(100)),
                     Stream.mapEffect(() => loadServerConfig({ usageLimitsCommand })),
                     Stream.map((next) => ({
                       version: 1 as const,
@@ -4018,14 +4334,64 @@ export const layerWsRpc = (
               Stream.concat(Stream.make(latest), changes),
             ),
           ),
-        [WS_METHODS.subscribeResourceTelemetry]: (_input) =>
-          Stream.unwrap(
-            Effect.map(resourceTelemetry.subscribe, ({ latest, changes }) =>
-              Stream.concat(Stream.make(latest), changes),
-            ),
-          ),
-        [WS_METHODS.subscribeBusyChats]: (_input) => busyChats.stream,
+        // No client reads busy chats since 12-19. Builds from before still subscribe: they
+        // see an idle Mac, and the server no longer samples `ps` for them.
+        [WS_METHODS.subscribeBusyChats]: (_input) =>
+          Stream.concat(Stream.make({ busy: false, chats: [] }), Stream.never),
       });
+      const rememberChoice = (
+        input: OrchestrationV2Command | OrchestrationV2ThreadLaunchInput,
+        threadId?: ThreadId,
+      ) =>
+        Effect.gen(function* () {
+          if (
+            !("modelPick" in input) ||
+            !input.modelPick ||
+            !isOwnerSession(currentSession) ||
+            !currentSession.scopes.includes(AuthSettingsWriteScope)
+          )
+            return;
+          const id = threadId ?? input.threadId;
+          if (!id) return;
+          const selected = selectedByOwner(input, yield* threadManagement.getThreadShell(id));
+          if (!selected) return;
+          const { instanceId, model } = selected.selection;
+          const provider = (yield* providerRegistry.getProviders).find(
+            (p) => p.enabled && p.instanceId === instanceId,
+          );
+          const available = provider?.models.find(
+            (m) => m.slug === model && !m.isLegacy && !m.unavailableReason,
+          );
+          if (!available) return;
+          const effort = personalEffort(selected, available);
+          if (effort && harnessDefaults.rememberEfforts)
+            yield* harnessDefaults.rememberEfforts(effort);
+        }).pipe(
+          Effect.catchCause(() => Effect.logWarning("Could not save the personal picker choice.")),
+        );
+      const dispatchUnmarked = unmarkedHandlers[ORCHESTRATION_V2_WS_METHODS.dispatchCommand];
+      const launchUnmarked = unmarkedHandlers[ORCHESTRATION_V2_WS_METHODS.launchThread];
+      const handlers: typeof unmarkedHandlers = {
+        ...unmarkedHandlers,
+        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
+          Effect.tap(dispatchUnmarked(command), () => rememberChoice(command)),
+        [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
+          Effect.tap(launchUnmarked(input), (result) =>
+            result.resumed
+              ? Effect.void
+              : rememberChoice(input, result.threadId).pipe(
+                  Effect.andThen(
+                    rememberSentLevel(
+                      input,
+                      result.projection.runs.find(
+                        (run) => run.userMessageId === input.initialMessage?.messageId,
+                      ),
+                      Effect.succeed(result.projection.thread),
+                    ),
+                  ),
+                ),
+          ),
+      };
       // Build the handlers once; infer the requirements for each group separately.
       return Layer.mergeAll(
         ServerOperationsRpcGroup.toLayer(handlers),
@@ -4045,9 +4411,12 @@ export const WS_RPC_SERVER_OPTIONS = {
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
+    const serverScope = yield* Effect.scope;
     const previewAutomationBroker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
     const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
+    const maintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
+    yield* ProviderMaintenanceRunner.startAutoUpdates(maintenance);
     const pullRequests = yield* PullRequestService.PullRequestService;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const sql = yield* SqlClient.SqlClient;
@@ -4094,11 +4463,16 @@ export const layer = Layer.unwrap(
         const clientAnalyticsProps = readClientAnalyticsProps(request);
         yield* sessions.recordClientConnection(session.sessionId, clientOrigin);
         yield* analytics.record("client.connected", clientAnalyticsProps);
+        noteOwnerPhone(session);
+        const directOwner = canManageApiKeys(session, httpRequestProvenance(request));
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
           yield* RpcServer.make(AllWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
             Effect.provide(
-              Layer.mergeAll(RpcAuthorization.layer(session.scopes), rpcInstrumentationLayer),
+              Layer.mergeAll(
+                RpcAuthorization.layer(session.scopes, directOwner),
+                rpcInstrumentationLayer,
+              ),
             ),
             OwnerSession.withAuthenticatedSession(session, "plaintext"),
             Effect.provideService(RpcServer.Protocol, withTerminalOutputWindow(protocol)),
@@ -4125,6 +4499,8 @@ export const layer = Layer.unwrap(
                 connectionMethod: clientAnalyticsProps.connectionMethod,
                 subject: session.subject,
               }),
+              directOwner,
+              serverScope,
             ).pipe(
               Layer.provide(Layer.succeed(ThreadUsageService.ThreadUsageService, threadUsage)),
               Layer.provide(Layer.succeed(AgentTokenCost.AgentTokenCost, agentTokenCost)),
@@ -4136,7 +4512,9 @@ export const layer = Layer.unwrap(
               Layer.provide(AgentSessionScanner.layer),
               Layer.provide(AcpRegistrySessions.layer),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
-              Layer.provide(ProviderMaintenanceRunner.layer),
+              Layer.provide(
+                Layer.succeed(ProviderMaintenanceRunner.ProviderMaintenanceRunner, maintenance),
+              ),
               Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),
               // One server-lifetime service means clients share the same PR caches, and a WS
               // mutation invalidates the HTTP diff cache that every client reads from.

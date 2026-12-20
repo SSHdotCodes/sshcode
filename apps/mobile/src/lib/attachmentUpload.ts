@@ -499,7 +499,6 @@ export async function prepareTurnAttachments(input: {
     attachment: DraftComposerImageAttachment,
     attachmentId: string,
   ): Promise<boolean> => {
-    if (attachment.originalUploaded) return true;
     if (!attachment.original || !attachment.originalFileUri) return false;
     const original = attachment.original;
     const totalBytes = attachment.sizeBytes + original.sizeBytes;
@@ -562,10 +561,11 @@ export async function prepareTurnAttachments(input: {
           throw verification.error;
         }
         if (verification.status === "verified") {
+          // Only a verified upload on this environment can own the earlier original.
           const originalUploaded =
-            attachment.type === "image"
-              ? await uploadOriginal(attachment, attachment.uploadedAttachmentId)
-              : false;
+            attachment.type === "image" &&
+            (attachment.originalUploaded === true ||
+              (await uploadOriginal(attachment, attachment.uploadedAttachmentId)));
           if (controller.signal.aborted) throw new Error("Upload cancelled.");
           pendingAttachmentIds.push(attachment.uploadedAttachmentId);
           uploadedAttachments.push(

@@ -97,6 +97,11 @@ export const AuthAccessReadScope = "access:read" as const;
 export const AuthAccessWriteScope = "access:write" as const;
 export const AuthRelayReadScope = "relay:read" as const;
 export const AuthRelayWriteScope = "relay:write" as const;
+/**
+ * Owner-account capability minted only for T3 Connect logins of the account that linked this
+ * environment; pairing links, the CLI, OAuth and MCP can never grant it. `access:write` includes it.
+ */
+export const AuthSharingWriteScope = "sharing:write" as const;
 export const AuthEnvironmentScope = Schema.Literals([
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
@@ -115,13 +120,16 @@ export const AuthEnvironmentScope = Schema.Literals([
   AuthAccessWriteScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
+  AuthSharingWriteScope,
 ]);
 export type AuthEnvironmentScope = typeof AuthEnvironmentScope.Type;
 export const AuthEnvironmentScopes = Schema.Array(AuthEnvironmentScope);
 export type AuthEnvironmentScopes = typeof AuthEnvironmentScopes.Type;
 
 export const AuthGrantScope = Schema.Literals(
-  AuthEnvironmentScope.literals.filter((scope) => scope !== AuthReviewWriteScope),
+  AuthEnvironmentScope.literals.filter(
+    (scope) => scope !== AuthReviewWriteScope && scope !== AuthSharingWriteScope,
+  ),
 );
 export type AuthGrantScope = typeof AuthGrantScope.Type;
 export const AuthGrantScopes = Schema.Array(AuthGrantScope);
@@ -163,10 +171,16 @@ const legacyParents: Partial<Record<AuthEnvironmentScope, AuthEnvironmentScope>>
   [AuthTerminalReadScope]: AuthTerminalOperateScope,
 };
 
+// A grant of the value includes the key. Unlike the legacy parents, servers apply this too.
+const includedBy: Partial<Record<AuthEnvironmentScope, AuthEnvironmentScope>> = {
+  [AuthSharingWriteScope]: AuthAccessWriteScope,
+};
+
 /** Keep permission denials decodable by clients with the original scope enum. */
 export function authScopeRequiredResponse(requiredPermission: AuthEnvironmentScope) {
   return {
-    requiredScope: legacyParents[requiredPermission] ?? requiredPermission,
+    requiredScope:
+      legacyParents[requiredPermission] ?? includedBy[requiredPermission] ?? requiredPermission,
     requiredPermission,
   };
 }
@@ -178,13 +192,26 @@ export interface SessionGrantInput {
   readonly auth?: { readonly serverUpdateScope?: string | undefined } | undefined;
 }
 
+/**
+ * Whether a grant covers `scope`; the server authorizes with this too. Access administration
+ * includes owner-account sharing scope.
+ */
+export function scopesGrant(
+  granted: ReadonlyArray<AuthEnvironmentScope>,
+  scope: AuthEnvironmentScope,
+): boolean {
+  if (granted.includes(scope)) return true;
+  const including = includedBy[scope];
+  return including !== undefined && granted.includes(including);
+}
+
 export function sessionGrantsScope(
   session: SessionGrantInput,
   scope: AuthEnvironmentScope,
 ): boolean {
   if (!session.authenticated) return false;
-  if (session.permissions !== undefined) return session.permissions.includes(scope);
-  if (session.scopes?.includes(scope)) return true;
+  if (session.permissions !== undefined) return scopesGrant(session.permissions, scope);
+  if (session.scopes !== undefined && scopesGrant(session.scopes, scope)) return true;
   // Also recognize servers from the first granular-scope release.
   if (session.auth?.serverUpdateScope !== undefined) return false;
   const parent = legacyParents[scope];
@@ -223,6 +250,11 @@ export const AuthAdministrativeScopes = [
   AuthAccessWriteScope,
   AuthRelayWriteScope,
 ] as const;
+/**
+ * A T3 Connect login. The environment mints one only for the T3 Connect account that linked it,
+ * so these are the owner's own devices.
+ */
+export const AuthOwnerConnectScopes = [...AuthStandardClientScopes, AuthSharingWriteScope] as const;
 
 export const AuthTokenExchangeGrantType =
   "urn:ietf:params:oauth:grant-type:token-exchange" as const;

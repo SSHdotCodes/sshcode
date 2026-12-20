@@ -193,3 +193,13 @@ describe("Auto model evaluation merge", () => {
     });
   });
 });
+it("distinguishes manual choices from closing an Auto suggestion", async () => {
+  const logic = await import("./autoModel.logic");
+  const shown = {
+    ...logic.EMPTY_AUTO_MODEL_DRAFT,
+    difficulty: { tier: "big" as const, confidence: 0.8 },
+    shown: true,
+  };
+  expect(logic.autoModelOutcome({ ...shown, dismissed: true }).manualPick).toBeUndefined();
+  expect(logic.autoModelOutcome(logic.autoModelAfterManualPick(shown)).manualPick).toBe(true);
+});

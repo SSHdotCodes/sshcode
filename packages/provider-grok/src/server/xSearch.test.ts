@@ -135,6 +135,27 @@ describe("grok X search", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it("accepts an unambiguous no-match answer even with formatting", () => {
+    for (const answer of [
+      "NO_MATCHES",
+      "**NO_MATCHES**.",
+      "`NO_MATCHES`",
+      "No matches.",
+      "No matching posts on X.",
+      "No results found.",
+    ]) {
+      expect(grokXSearchAnswer(answer)).toBe("NO_MATCHES");
+    }
+    for (const answer of [
+      "SEARCH_FAILED",
+      "No matches because the connector failed.",
+      "NO_MATCHES\nhttps://x.com/example/status/123",
+      "",
+    ]) {
+      expect(grokXSearchAnswer(answer)).toBe(answer);
+    }
+  });
+
   it("caps a long answer", () => {
     expect(grokXSearchAnswer("  posts  ")).toBe("posts");
     const long = grokXSearchAnswer("x".repeat(GROK_X_SEARCH_MAX_CHARS + 50));

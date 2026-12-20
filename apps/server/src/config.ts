@@ -188,17 +188,26 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
 
   yield* Effect.all(
     [
-      fs.makeDirectory(derivedPaths.stateDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.logsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.providerLogsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.terminalLogsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.attachmentsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.worktreesDir, { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.keybindingsConfigPath), { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.settingsPath), { recursive: true }),
-      fs.makeDirectory(derivedPaths.providerStatusCacheDir, { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.anonymousIdPath), { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.serverRuntimeStatePath), { recursive: true }),
+      fs.makeDirectory(derivedPaths.stateDir, { recursive: true, mode: 0o700 }),
+      fs.makeDirectory(derivedPaths.logsDir, { recursive: true, mode: 0o700 }),
+      fs.makeDirectory(derivedPaths.providerLogsDir, { recursive: true, mode: 0o700 }),
+      fs.makeDirectory(derivedPaths.terminalLogsDir, { recursive: true, mode: 0o700 }),
+      fs.makeDirectory(derivedPaths.attachmentsDir, { recursive: true, mode: 0o700 }),
+      fs.makeDirectory(derivedPaths.worktreesDir, { recursive: true, mode: 0o700 }),
+      fs.makeDirectory(path.dirname(derivedPaths.keybindingsConfigPath), {
+        recursive: true,
+        mode: 0o700,
+      }),
+      fs.makeDirectory(path.dirname(derivedPaths.settingsPath), { recursive: true, mode: 0o700 }),
+      fs.makeDirectory(derivedPaths.providerStatusCacheDir, { recursive: true, mode: 0o700 }),
+      fs.makeDirectory(path.dirname(derivedPaths.anonymousIdPath), {
+        recursive: true,
+        mode: 0o700,
+      }),
+      fs.makeDirectory(path.dirname(derivedPaths.serverRuntimeStatePath), {
+        recursive: true,
+        mode: 0o700,
+      }),
     ],
     { concurrency: "unbounded" },
   );

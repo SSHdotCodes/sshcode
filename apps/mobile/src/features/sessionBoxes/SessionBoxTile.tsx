@@ -21,23 +21,26 @@ import { HarnessMascot } from "../../components/HarnessMascot";
 import { SESSION_BOX_FALLBACK_ICONS } from "./sessionBoxFallbackIcons";
 import { sessionBoxIconAsset, sessionBoxIconAssets } from "./sessionBoxIconAssets";
 
-/** A box's paint, derived from its hue so a chat keeps one color everywhere. */
+/**
+ * A box's colours. The card itself is neutral, so colour on it means state only (asking,
+ * failed); the chat's hue paints just its picture, so a chat keeps one color everywhere.
+ */
 export function sessionBoxPalette(hue: number, dark: boolean) {
   return dark
     ? {
-        surface: `hsl(${hue}, 20%, 16%)`,
-        edge: `hsl(${hue}, 20%, 27%)`,
-        ink: `hsl(${hue}, 30%, 93%)`,
-        muted: `hsla(${hue}, 20%, 88%, 0.68)`,
+        surface: "hsl(240, 4%, 14%)",
+        edge: "hsl(240, 4%, 24%)",
+        ink: "hsl(0, 0%, 93%)",
+        muted: "hsla(0, 0%, 88%, 0.68)",
         paint: `hsl(${hue}, 58%, 64%)`,
         asking: "hsl(40, 90%, 68%)",
         failed: "hsl(6, 75%, 72%)",
       }
     : {
-        surface: `hsl(${hue}, 70%, 97%)`,
-        edge: `hsl(${hue}, 42%, 86%)`,
-        ink: `hsl(${hue}, 35%, 18%)`,
-        muted: `hsla(${hue}, 25%, 22%, 0.68)`,
+        surface: "hsl(0, 0%, 100%)",
+        edge: "hsl(240, 6%, 90%)",
+        ink: "hsl(240, 6%, 10%)",
+        muted: "hsla(240, 4%, 22%, 0.68)",
         paint: `hsl(${hue}, 55%, 50%)`,
         asking: "hsl(32, 85%, 38%)",
         failed: "hsl(4, 70%, 45%)",

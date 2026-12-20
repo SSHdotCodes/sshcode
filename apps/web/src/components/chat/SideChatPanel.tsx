@@ -58,7 +58,7 @@ export interface SideChatSession {
 const COMMAND_OPTIONS = { reportFailure: false, reportDefect: false } as const;
 
 /** Owns presentation only. Server snapshots survive dismissal, navigation and reloads. */
-export function useSideChat(threadRef: ScopedThreadRef) {
+export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
   const threadKey = scopedThreadKey(threadRef);
   const [pending, setPending] = useState<SideChatSession | null>(null);
   const pendingRef = useRef<SideChatSession | null>(null);
@@ -70,10 +70,12 @@ export function useSideChat(threadRef: ScopedThreadRef) {
   const [quoted, setQuoted] = useState<{ threadKey: string; text: string } | null>(null);
   const openSideChat = useAtomCommand(serverEnvironment.openSideChat, COMMAND_OPTIONS);
   const live = useEnvironmentQuery(
-    serverEnvironment.sideChatState({
-      environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId },
-    }),
+    enabled
+      ? serverEnvironment.sideChatState({
+          environmentId: threadRef.environmentId,
+          input: { threadId: threadRef.threadId },
+        })
+      : null,
   );
   const state = live.data;
   const currentPending = pending?.threadKey === threadKey ? pending : null;

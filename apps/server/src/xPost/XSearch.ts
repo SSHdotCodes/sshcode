@@ -1,9 +1,8 @@
 /**
  * XSearch — searches X for agents.
  *
- * Recent searches use the X API's last-week endpoint. History searches (deep,
- * or a since: day over a week back) use its full archive. Grok answers when the
- * API cannot.
+ * Grok searches first. Use the paid X API only when no enabled account
+ * answers. A successful search with no matches is a complete answer.
  *
  * @module xPost/XSearch
  */
@@ -133,10 +132,15 @@ function dayBounds(query: string): { readonly since?: string; readonly until?: s
 const daysAgo = (now: DateTime.Utc, days: number) =>
   DateTime.formatIso(DateTime.subtract(now, { days })).slice(0, 10);
 
-/** Deep searches and ones whose `since:` day is over a week back search all of X. */
+/** Explicit deep searches and date ranges beyond the recent index use history. */
 export function isXHistorySearch(query: string, now: DateTime.Utc, deep?: boolean): boolean {
-  const { since } = dayBounds(query);
-  return deep === true || (since !== undefined && since < daysAgo(now, RECENT_DAYS));
+  const { since, until } = dayBounds(query);
+  const oldest = daysAgo(now, RECENT_DAYS);
+  return (
+    deep === true ||
+    (since !== undefined && since < oldest) ||
+    (until !== undefined && until <= oldest)
+  );
 }
 
 /**
@@ -311,6 +315,7 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const token = yield* keys.shared(X_API_KEY_NAME).pipe(Effect.orElseSucceed(() => undefined));
       if (token === undefined) return { kind: "no-key" } as const;
+      yield* Effect.annotateCurrentSpan("x.search.paidAttempt", true);
       const reply = yield* Effect.tryPromise(async (signal) => {
         const response = await fetch(xApiSearchUrl(query, archive), {
           signal,
@@ -347,16 +352,30 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const now = yield* DateTime.now;
         const history = isXHistorySearch(query, now, deep);
-        const api = yield* searchApi(query, history);
-        if (api.kind === "answered") {
-          if (!history) {
-            return api.text === X_SEARCH_EMPTY
+        yield* Effect.annotateCurrentSpan({
+          "x.search.history": history,
+          "x.search.paidAttempt": false,
+        });
+        // Keep the key lookup and paid request lazy. A split history search
+        // must exhaust *both* windows before it can make one paid request.
+        const backup = (failure?: XSearchError) =>
+          Effect.gen(function* () {
+            const api = yield* searchApi(query, history);
+            if (api.kind === "no-key") {
+              return yield* (
+                failure ?? new XSearchError({ reason: "unavailable", detail: X_SEARCH_UNAVAILABLE })
+              );
+            }
+            if (api.kind === "failed") {
+              return yield* new XSearchError({
+                reason: "failed",
+                detail: failure ? `${failure.detail} ${api.detail}` : api.detail,
+              });
+            }
+            return history || api.text === X_SEARCH_EMPTY
               ? api.text
               : `${api.text}\n\n${X_SEARCH_RECENT_NOTE}`;
-          }
-          // An empty archive answer still lets Grok try a looser search.
-          if (api.text !== X_SEARCH_NONE) return api.text;
-        }
+          });
         const instances = yield* registry.listInstances;
         const signedIn = instances.flatMap((instance) =>
           instance.enabled && instance.xSearch !== undefined
@@ -370,18 +389,7 @@ const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => false),
         );
         const searchers = balance ? signedIn : signedIn.slice(0, 1);
-        if (searchers.length === 0) {
-          if (api.kind === "answered") return api.text;
-          if (api.kind === "failed") {
-            return yield* new XSearchError({ reason: "failed", detail: api.detail });
-          }
-          return yield* new XSearchError({
-            reason: "unavailable",
-            detail: history
-              ? "Searching older X posts needs Grok Build switched on and signed in (Settings > Providers)."
-              : X_SEARCH_UNAVAILABLE,
-          });
-        }
+        if (searchers.length === 0) return yield* backup();
         // Searches alternate between Grok accounts, and one that fails is retried on the next.
         const grokSearch = Effect.fnUntraced(function* (text: string) {
           const first = nextSearcher++ % searchers.length;
@@ -396,18 +404,19 @@ const make = Effect.gen(function* () {
           }
           return yield* new XSearchError({ reason: "failed", detail: failures.join(" ") });
         });
-        if (!history) {
-          return `${yield* readLinkedPosts(yield* grokSearch(query))}\n\n${X_SEARCH_RECENT_NOTE}`;
+        const olderQuery = history ? grokXSearchQueries(query, now)[1] : undefined;
+        if (olderQuery === undefined) {
+          const result = yield* Effect.result(grokSearch(query));
+          if (Result.isFailure(result)) return yield* backup(result.failure);
+          const posts = yield* readLinkedPosts(result.success);
+          return history ? posts : `${posts}\n\n${X_SEARCH_RECENT_NOTE}`;
         }
-        const [recentQuery, olderQuery] = grokXSearchQueries(query, now);
-        if (olderQuery === undefined)
-          return yield* readLinkedPosts(yield* grokSearch(recentQuery!));
         const [recent, older] = yield* Effect.all(
-          [Effect.result(grokSearch(recentQuery!)), Effect.result(grokSearch(olderQuery))],
+          [Effect.result(grokSearch(query)), Effect.result(grokSearch(olderQuery))],
           { concurrency: "unbounded" },
         );
         if (Result.isFailure(recent) && Result.isFailure(older)) {
-          return yield* recent.failure;
+          return yield* backup(recent.failure);
         }
         const seen = new Set<string>();
         const recentPosts = Result.isSuccess(recent)
@@ -418,7 +427,7 @@ const make = Effect.gen(function* () {
           : `Search failed: ${older.failure.detail}`;
         const olderLabel = `Before ${olderQuery.slice(olderQuery.lastIndexOf("until:") + 6)}:`;
         return ["Last 7 days:", recentPosts, "", olderLabel, olderPosts].join("\n");
-      }),
+      }).pipe(Effect.withSpan("x.search")),
   });
 });
 

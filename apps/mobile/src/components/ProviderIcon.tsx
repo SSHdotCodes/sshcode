@@ -4,6 +4,9 @@ import {
   DEVIN_MARK,
   GEMINI_SPARK,
   isDevinRegistryIcon,
+  isGeminiRegistryIcon,
+  resolveModelIcon,
+  type ModelIconSource,
   type ModelMakerLogo,
 } from "@t3tools/client-runtime/model-makers";
 import { View } from "react-native";
@@ -15,6 +18,7 @@ import { AppText as Text } from "./AppText";
 import { getProviderClient } from "../lib/providerClients";
 
 type ProviderIconProps = {
+  readonly model?: ModelIconSource | null | undefined;
   readonly provider: string | null | undefined;
   readonly iconUrl?: string | null | undefined;
   readonly size?: number;
@@ -44,6 +48,8 @@ function AcpRegistryProviderIcon(props: {
   const currentImage = image?.iconUrl === iconUrl ? image : null;
   const loaded = currentImage?.status === "loaded";
 
+  // Gemini's registry spark is flat too; Google's mark keeps Google's colours.
+  if (isGeminiRegistryIcon(iconUrl)) return <AntigravityProviderIcon size={props.size} />;
   // Devin's registry glyph is one flat colour; it wears its own coloured mark instead.
   if (isDevinRegistryIcon(iconUrl)) {
     return (
@@ -168,19 +174,26 @@ export const ProviderIcon = memo(function ProviderIcon(props: ProviderIconProps)
   const size = props.size ?? 16;
   const mono = isDarkMode ? "#e5e5e5" : "#171717";
 
+  const mark = resolveModelIcon(props.model);
+  if (mark?.logo) return <MakerLogoIcon logo={mark.logo} size={size} />;
+  if (mark?.monogram) {
+    return (
+      <Text style={{ color: mono, fontSize: size * 0.75, fontWeight: "700" }}>{mark.monogram}</Text>
+    );
+  }
+  const provider = mark?.driver ?? props.provider;
+  const iconUrl = mark ? mark.iconUrl : props.iconUrl;
+
   // Antigravity runs Google's models, so it wears Gemini's mark, as Claude Code wears Claude's.
-  if (props.provider?.trim().toLowerCase() === "antigravity") {
+  if (provider?.trim().toLowerCase() === "antigravity") {
     return <AntigravityProviderIcon size={size} />;
   }
   // ACP agents, and other instances that set a registry icon (Qwen on Claude Code).
-  if (
-    props.provider === "acpRegistry" ||
-    resolveOfficialAcpRegistryIconUrl(props.iconUrl) !== null
-  ) {
-    return <AcpRegistryProviderIcon color={mono} iconUrl={props.iconUrl} size={size} />;
+  if (provider === "acpRegistry" || resolveOfficialAcpRegistryIconUrl(iconUrl) !== null) {
+    return <AcpRegistryProviderIcon color={mono} iconUrl={iconUrl} size={size} />;
   }
 
-  if (props.provider === "claudeAgent") {
+  if (provider === "claudeAgent") {
     return (
       <Svg width={size} height={size} viewBox="0 0 256 257" fill="none">
         <Path
@@ -191,7 +204,7 @@ export const ProviderIcon = memo(function ProviderIcon(props: ProviderIconProps)
     );
   }
 
-  const packageIcon = getProviderClient(props.provider)?.icon;
+  const packageIcon = getProviderClient(provider)?.icon;
   if (packageIcon) {
     if (packageIcon.paths.some((path) => path.gradient)) {
       return <GradientPackageIcon icon={packageIcon} isDarkMode={isDarkMode} size={size} />;
@@ -233,19 +246,23 @@ export const ProviderIcon = memo(function ProviderIcon(props: ProviderIconProps)
  * needs-input. Matches `apps/web/src/components/chat/ProviderInstanceIcon.tsx`.
  * The glyph dims to 60% opacity while the mark stays at full strength.
  */
-export function ProviderInstanceIcon(props: {
-  readonly iconUrl?: string | null;
-  readonly provider: string | null | undefined;
-  readonly size?: number;
-  readonly displayName: string;
-  readonly accentColor?: string;
-  readonly showBadge?: boolean;
-  readonly surfaceColor: string;
-}) {
+export function ProviderInstanceIcon(
+  props: ProviderIconProps & {
+    readonly displayName: string;
+    readonly accentColor?: string;
+    readonly showBadge?: boolean;
+    readonly surfaceColor: string;
+  },
+) {
   return (
     <View style={{ position: "relative" }}>
       <View style={{ opacity: 0.6 }}>
-        <ProviderIcon iconUrl={props.iconUrl} provider={props.provider} size={props.size} />
+        <ProviderIcon
+          model={props.model}
+          iconUrl={props.iconUrl}
+          provider={props.provider}
+          size={props.size}
+        />
       </View>
       {props.showBadge ? (
         // The surface-colored backing only clears the glyph's strokes behind the character.

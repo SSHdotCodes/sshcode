@@ -13,7 +13,7 @@ export const CHAT_ROW_DETAILS = [
   { id: "computer", label: "Computer and cloud", web: true, phone: true },
   { id: "pullRequest", label: "Pull request", web: true, phone: true },
   { id: "changes", label: "Lines changed", web: true, phone: false },
-  { id: "activity", label: "Terminals, CPU and GPU", web: true, phone: false },
+  { id: "activity", label: "Running terminals", web: true, phone: false },
   { id: "agent", label: "Agent icon", web: true, phone: true },
 ] as const;
 

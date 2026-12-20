@@ -1,3 +1,4 @@
+import { useSubagentTakeover } from "./useSubagentTakeover";
 import { usePrivacyLabel, usePrivacyMode } from "../../state/use-privacy-mode";
 import { sendToBotLabel } from "@t3tools/client-runtime/state/bots";
 import { BotHeaderTitle, BotParkedHeaderTitle } from "../bots/BotChat";
@@ -36,6 +37,8 @@ import {
   useThreadGitCenterHeaderItems,
   useThreadGitRightHeaderItems,
 } from "./ThreadGitControls";
+import type { ThreadChatMenuItem } from "./threadChatMenu";
+import type { ThreadChatMenu } from "./useThreadChatMenu";
 
 type NativeHeaderItems = ReadonlyArray<Record<string, unknown>>;
 
@@ -77,6 +80,35 @@ function nativeLinkMenuItems(
   );
 }
 
+function nativeChatMenuItems(
+  items: ReadonlyArray<ThreadChatMenuItem>,
+  handle: (id: string) => void,
+): ReadonlyArray<Record<string, unknown>> {
+  return items.map((item) =>
+    item.items
+      ? {
+          type: "submenu" as const,
+          label: item.label,
+          ...(item.icon === undefined
+            ? {}
+            : { icon: { name: item.icon, type: "sfSymbol" as const } }),
+          items: nativeChatMenuItems(item.items, handle),
+        }
+      : {
+          type: "action" as const,
+          label: item.label,
+          ...(item.icon === undefined
+            ? {}
+            : { icon: { name: item.icon, type: "sfSymbol" as const } }),
+          ...(item.subtitle === undefined ? {} : { description: item.subtitle }),
+          ...(item.disabled ? { disabled: true } : {}),
+          ...(item.destructive ? { destructive: true } : {}),
+          ...(item.checked === undefined ? {} : { state: item.checked ? "on" : "off" }),
+          onPress: () => handle(item.id),
+        },
+  );
+}
+
 export function useThreadHeaderOptions(props: {
   readonly title: string;
   readonly subtitle: string;
@@ -88,6 +120,8 @@ export function useThreadHeaderOptions(props: {
   readonly onOpenMedia?: (() => void) | undefined;
   readonly onFindInChat?: (() => void) | undefined;
   readonly onArchiveChat?: (() => void) | undefined;
+  /** The chat's own actions (Pin, Settle, Snooze, Rename…, Delete), as on the Mac's chat menu. */
+  readonly chatMenu?: Pick<ThreadChatMenu, "items" | "deleteItem" | "handle"> | undefined;
 }) {
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
@@ -130,9 +164,16 @@ export function useThreadHeaderOptions(props: {
       : teamBoardHistoryLabel(teamBoardPast, teamBoardSummary?.postCount ?? 0);
   const teamBoardMenuList = teamBoardPast?.kind === "pushes";
   const linkState = useThreadHeaderLink(headerThread);
+  const takeover = useSubagentTakeover(
+    EnvironmentId.make(props.gitControls.environmentId),
+    headerThread,
+  );
   const { linkPeer, linkMenu, openThread } = linkState;
   const peerTitle = linkPeer === null ? null : privateLabel("Chat", linkPeer.id, linkPeer.title);
   const archiveChat = props.onArchiveChat;
+  const chatMenuItems = props.chatMenu?.items;
+  const chatDeleteItem = props.chatMenu?.deleteItem ?? null;
+  const handleChatMenu = props.chatMenu?.handle;
   const linkLine = linkState.linkLine ?? (peerTitle === null ? null : `Linked with “${peerTitle}”`);
   const openLinked =
     linkState.openLinked ??
@@ -162,7 +203,8 @@ export function useThreadHeaderOptions(props: {
   const foldFindInMore = narrowCompactHeader && openFindInChat !== undefined;
   const foldMediaInMore = narrowCompactHeader && openMedia !== undefined;
   // The chat's overflow menu: secondary actions (Find/Media on narrow compact headers),
-  // Send to bot, Link, past team board pushes, and Archive.
+  // Send to bot, Link, past team board pushes, the chat's own actions (Pin,
+  // Settle, Snooze, Rename… as on the Mac), Archive, and Delete.
   const moreHeaderItem = useMemo(
     () =>
       foldFindInMore ||
@@ -170,7 +212,10 @@ export function useThreadHeaderOptions(props: {
       sendTargets.length > 0 ||
       teamBoardMenuLabel !== null ||
       linkMenu.items.length > 0 ||
-      archiveChat !== undefined
+      takeover !== null ||
+      archiveChat !== undefined ||
+      (chatMenuItems?.length ?? 0) > 0 ||
+      chatDeleteItem !== null
         ? {
             accessibilityLabel: "More",
             icon: { name: "ellipsis.circle", type: "sfSymbol" },
@@ -229,6 +274,27 @@ export function useThreadHeaderOptions(props: {
                         type: "action" as const,
                       },
                     ]),
+                ...(takeover === null
+                  ? []
+                  : [
+                      {
+                        type: "action" as const,
+                        label: takeover.label,
+                        icon: { name: "arrow.down.to.line", type: "sfSymbol" as const },
+                        onPress: takeover.onPress,
+                      },
+                    ]),
+                // One section, as the Mac separates the chat's own actions.
+                ...(chatMenuItems && chatMenuItems.length > 0 && handleChatMenu
+                  ? [
+                      {
+                        type: "submenu" as const,
+                        label: "",
+                        inline: true,
+                        items: nativeChatMenuItems(chatMenuItems, handleChatMenu),
+                      },
+                    ]
+                  : []),
                 ...(archiveChat === undefined
                   ? []
                   : [
@@ -239,6 +305,9 @@ export function useThreadHeaderOptions(props: {
                         onPress: archiveChat,
                       },
                     ]),
+                ...(chatDeleteItem !== null && handleChatMenu
+                  ? nativeChatMenuItems([chatDeleteItem], handleChatMenu)
+                  : []),
               ],
             },
             sharesBackground: true,
@@ -255,7 +324,11 @@ export function useThreadHeaderOptions(props: {
       headerEnvironmentId,
       headerThreadId,
       linkMenu,
+      takeover,
       archiveChat,
+      chatMenuItems,
+      chatDeleteItem,
+      handleChatMenu,
       teamBoardMenuLabel,
       teamBoardMenuList,
       navigation,

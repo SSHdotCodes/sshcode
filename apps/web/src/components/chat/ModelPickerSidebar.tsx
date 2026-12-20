@@ -3,7 +3,7 @@ import type { ModelMaker } from "@t3tools/client-runtime/model-makers";
 import { ProviderDriverKind } from "@t3tools/contracts";
 import { memo, type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { ShapesIcon, StarIcon } from "lucide-react";
-import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { MakerLogoIcon, ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "~/lib/utils";
 
@@ -38,19 +38,7 @@ export const ModelMakerIcon = memo(function ModelMakerIcon(props: {
     );
   }
   if (props.maker.logo) {
-    return (
-      <svg
-        viewBox={props.maker.logo.viewBox}
-        className={cn("shrink-0 text-foreground", props.className)}
-        fill="currentColor"
-        aria-hidden
-      >
-        <path
-          d={props.maker.logo.path}
-          fillRule={props.maker.logo.evenOdd ? "evenodd" : "nonzero"}
-        />
-      </svg>
-    );
+    return <MakerLogoIcon logo={props.maker.logo} className={props.className} />;
   }
   if (props.maker.id === "other") {
     return <ShapesIcon className={cn("shrink-0", props.className)} />;

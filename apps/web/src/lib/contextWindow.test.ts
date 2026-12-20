@@ -88,6 +88,26 @@ describe("live provider-turn usage (#8144)", () => {
     expect(snapshot?.usedPercentage).toBe(21);
   });
 
+  it("keeps the provider's compaction trigger separate from its context capacity", () => {
+    const live = { usedTokens: 250_000, maxTokens: 512_000, updatedAt: "2026-08-27T00:00:00.000Z" };
+    expect(
+      deriveLatestContextWindowSnapshot([], {
+        ...live,
+        compactsAutomatically: true,
+        autoCompactThreshold: 479_000,
+      }),
+    ).toMatchObject({
+      maxTokens: 512_000,
+      remainingTokens: 262_000,
+      autoCompactThreshold: 479_000,
+      compactsAutomatically: true,
+    });
+    expect(
+      deriveLatestContextWindowSnapshot([], { ...live, compactsAutomatically: false })
+        ?.compactsAutomatically,
+    ).toBe(false);
+  });
+
   it("handles a report without a known context window", () => {
     const snapshot = deriveLatestContextWindowSnapshot([], {
       usedTokens: 42_000,

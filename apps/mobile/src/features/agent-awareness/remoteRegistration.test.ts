@@ -76,6 +76,35 @@ const backgroundRuntime = vi.hoisted(() => ({
 const appStateMock = vi.hoisted(() => ({
   listeners: [] as Array<(state: string) => void>,
 }));
+const launchIdle = vi.hoisted(() => {
+  let ready = true;
+  const waiting = new Set<() => void>();
+  return {
+    reset: () => {
+      ready = true;
+      waiting.clear();
+    },
+    hold: () => {
+      ready = false;
+    },
+    release: () => {
+      ready = true;
+      const listeners = Array.from(waiting);
+      waiting.clear();
+      for (const listener of listeners) listener();
+    },
+    onReady: (listener: () => void) => {
+      if (ready) {
+        listener();
+        return () => {};
+      }
+      waiting.add(listener);
+      return () => {
+        waiting.delete(listener);
+      };
+    },
+  };
+});
 const registrationRecordStore = vi.hoisted(() => ({
   current: null as {
     readonly identity: string;
@@ -115,8 +144,14 @@ vi.mock("../../state/server", () => ({
   environmentServerConfigsAtom: Symbol("environmentServerConfigsAtom"),
 }));
 
+vi.mock("../home/home-launch-splash", () => ({
+  onPostLaunchIdleReady: launchIdle.onReady,
+}));
+
 vi.mock("expo-notifications", () => ({
   addPushTokenListener: vi.fn(() => ({ remove: vi.fn() })),
+  clearLastNotificationResponseAsync: vi.fn(() => Promise.resolve()),
+  dismissAllNotificationsAsync: vi.fn(() => Promise.resolve()),
   getDevicePushTokenAsync: vi.fn(() => Promise.resolve({ type: "ios", data: "apns-token" })),
   getPermissionsAsync: vi.fn(() => Promise.resolve({ granted: true })),
 }));
@@ -264,6 +299,7 @@ describe("makeRelayDeviceRegistrationRequest", () => {
     Constants.expoConfig!.extra = {};
     __resetAgentAwarenessRemoteRegistrationForTest();
     appStateMock.listeners.length = 0;
+    launchIdle.reset();
     registrationRecordStore.current = null;
     vi.mocked(saveAgentAwarenessRegistrationRecord).mockClear();
     vi.mocked(loadAgentAwarenessRegistrationRecord).mockClear();
@@ -669,6 +705,46 @@ describe("makeRelayDeviceRegistrationRequest", () => {
 
     expect(end).toHaveBeenCalledWith("immediate");
     expect(appStateMock.listeners).toHaveLength(0);
+    expect(Notifications.dismissAllNotificationsAsync).toHaveBeenCalled();
+    expect(Notifications.clearLastNotificationResponseAsync).toHaveBeenCalled();
+  });
+
+  it("waits for launch to settle before ending Live Activities after sign-out", () => {
+    const end = vi.fn(() => Promise.resolve());
+    widgetMocks.getInstances.mockReturnValue([{ end }] as never);
+    launchIdle.hold();
+
+    setAgentAwarenessRelayTokenProvider(null);
+
+    expect(widgetMocks.getInstances).not.toHaveBeenCalled();
+    launchIdle.release();
+    expect(end).toHaveBeenCalledWith("immediate");
+  });
+
+  it("keeps Live Activities when the user signs in again before launch settles", () => {
+    const end = vi.fn(() => Promise.resolve());
+    widgetMocks.getInstances.mockReturnValue([{ end }] as never);
+    launchIdle.hold();
+
+    setAgentAwarenessRelayTokenProvider(null);
+    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token-user-a"));
+    launchIdle.release();
+
+    expect(end).not.toHaveBeenCalled();
+  });
+
+  it.effect("waits for launch to settle before reconciling Live Activities", () => {
+    launchIdle.hold();
+    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token-user-a"));
+    return Effect.gen(function* () {
+      const reconcile = yield* Effect.forkChild(refreshActiveLiveActivityRemoteRegistration());
+      yield* Effect.yieldNow;
+      expect(widgetMocks.getInstances).not.toHaveBeenCalled();
+
+      launchIdle.release();
+      yield* Fiber.join(reconcile);
+      expect(widgetMocks.getInstances).toHaveBeenCalled();
+    }).pipe(Effect.provide(layerRelayTest));
   });
 
   it.effect("refreshes APNs registration for connected environments after settings changes", () => {

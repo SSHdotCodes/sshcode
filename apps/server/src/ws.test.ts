@@ -6,6 +6,7 @@ import {
 import {
   THREAD_RESUME_MAX_RAW_PAYLOAD_BYTES,
   THREAD_RESUME_MAX_SOURCE_EVENTS,
+  THREAD_RESUME_MAX_WINDOW_SOURCE_EVENTS,
 } from "./orchestration-v2/ThreadStream.ts";
 import { assert, expectTypeOf, it } from "@effect/vitest";
 import {
@@ -389,6 +390,7 @@ it.live.each(["thread", "shell"] as const)(
       const items = yield* subscription.pipe(
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
+          getThreadShell: () => Effect.succeed(null),
           streamStoredEventsFrom: (
             input: Parameters<
               ThreadManagement.ThreadManagementService["Service"]["streamStoredEventsFrom"]
@@ -477,6 +479,7 @@ it.live.each(["thread", "shell"] as const)(
         }).pipe(
           Effect.provideService(ThreadManagement.ThreadManagementService, {
             ensureLegacyTranscript: () => Effect.void,
+            getThreadShell: () => Effect.succeed(null),
             getThreadSnapshot: () =>
               Effect.succeed({
                 snapshotSequence: floor!.sequence + 1,
@@ -901,7 +904,14 @@ it.live("a shell subscriber that falls a full live buffer behind gets a fresh sn
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
-it.live.each(["compact", "larger-than-snapshot", "raw-budget", "source-budget"] as const)(
+it.live.each([
+  "compact",
+  "larger-than-snapshot",
+  "raw-budget",
+  "window-budget",
+  "legacy-compact",
+  "source-budget",
+] as const)(
   "thread resume %s uses bounded preflight, compaction, and the requested fallback window",
   (scenario) =>
     Effect.gen(function* () {
@@ -928,12 +938,15 @@ it.live.each(["compact", "larger-than-snapshot", "raw-budget", "source-budget"] 
           ? { padding: "x".repeat(THREAD_RESUME_MAX_RAW_PAYLOAD_BYTES + 1) }
           : {}),
       };
-      const count =
-        scenario === "source-budget"
-          ? THREAD_RESUME_MAX_SOURCE_EVENTS + 1
-          : scenario === "raw-budget"
-            ? 1
-            : 300;
+      const bounded = scenario !== "legacy-compact" && scenario !== "source-budget";
+      const count = {
+        compact: THREAD_RESUME_MAX_WINDOW_SOURCE_EVENTS,
+        "larger-than-snapshot": 300,
+        "raw-budget": 1,
+        "window-budget": THREAD_RESUME_MAX_WINDOW_SOURCE_EVENTS + 1,
+        "legacy-compact": THREAD_RESUME_MAX_WINDOW_SOURCE_EVENTS + 1,
+        "source-budget": THREAD_RESUME_MAX_SOURCE_EVENTS + 1,
+      }[scenario];
       const [baseline] = yield* sql<{ sequence: number }>`
       INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
         event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version)
@@ -962,7 +975,14 @@ it.live.each(["compact", "larger-than-snapshot", "raw-budget", "source-budget"] 
       } as unknown as OrchestrationV2ThreadProjection;
       const management = {
         ensureLegacyTranscript: () => Effect.void,
+        getThreadShell: () => Effect.succeed(null),
+        getThreadSnapshot: () => {
+          assert.isFalse(bounded);
+          snapshotReads++;
+          return Effect.succeed({ snapshotSequence: highWater, projection });
+        },
         getThreadSnapshotWindow: (_threadId: ThreadId, options: { userTurnLimit: number }) => {
+          assert.isTrue(bounded);
           assert.equal(options.userTurnLimit, 3);
           snapshotReads++;
           return Effect.succeed({ snapshotSequence: highWater, projection });
@@ -976,18 +996,21 @@ it.live.each(["compact", "larger-than-snapshot", "raw-budget", "source-budget"] 
         threadId,
         afterSequence: baseline!.sequence,
         requestCompletionMarker: true,
-        acceptBoundedSnapshot: true,
+        acceptBoundedSnapshot: bounded,
         snapshotUserTurnLimit: 3,
       }).pipe(
         Effect.flatMap((stream) => Stream.runCollect(stream)),
         Effect.provideService(ThreadManagement.ThreadManagementService, management),
       );
+      // Identical updates compact well. Right over the window budget we skip
+      // them on a bounded client, but keep compacting for a legacy client.
+      const compact = scenario === "compact" || scenario === "legacy-compact";
       assert.deepEqual(
         items.map((item) => item.kind),
-        scenario === "compact" ? ["event", "event", "synchronized"] : ["snapshot", "synchronized"],
+        compact ? ["event", "event", "synchronized"] : ["snapshot", "synchronized"],
       );
       assert.equal(snapshotReads, 1);
-      if (scenario === "compact") {
+      if (compact) {
         const events = items.filter((item) => item.kind === "event");
         assert.deepEqual(
           events.map((item) => item.sequence),

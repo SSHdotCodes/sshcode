@@ -95,12 +95,15 @@ it.effect("validates IPC and clears on native focus, quit, and disposal", () =>
       Effect.gen(function* () {
         yield* installNotificationBadge();
         const handler = handlers.get("desktop:set-notification-badge")!;
-        const frame = {};
+        const frame = { url: "t3code://app/" };
         const contents = { id: 1, mainFrame: frame, isDestroyed: () => false };
-        yield* (yield* DesktopIpc.DesktopIpc).registerWindow({
-          webContents: contents as Electron.WebContents,
-          isDestroyed: () => false,
-        });
+        yield* (yield* DesktopIpc.DesktopIpc).registerWindow(
+          {
+            webContents: contents as Electron.WebContents,
+            isDestroyed: () => false,
+          },
+          { allowedOriginUrl: "t3code://app/" },
+        );
         const event = { sender: contents, senderFrame: frame };
         for (const invalid of [
           { ...badge, count: -1 },

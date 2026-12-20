@@ -76,19 +76,19 @@ const MEASURED_BUDGET_BYTES: Partial<
   Record<AgentTokenLevel, Partial<Record<AgentTokenHarness, number>>>
 > = {
   low: {
-    claudeCode: 3892,
-    codex: 3892,
-    antigravity: 4932,
+    claudeCode: 3932,
+    codex: 3932,
+    antigravity: 4605,
   },
   default: {
-    claudeCode: 59846,
-    codex: 63901,
-    antigravity: 41601,
+    claudeCode: 57627,
+    codex: 60501,
+    antigravity: 37738,
   },
   high: {
-    claudeCode: 60042,
-    codex: 64097,
-    antigravity: 44847,
+    claudeCode: 57823,
+    codex: 60697,
+    antigravity: 40220,
   },
 };
 

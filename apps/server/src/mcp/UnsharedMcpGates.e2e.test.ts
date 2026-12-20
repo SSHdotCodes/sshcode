@@ -692,7 +692,7 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
                   listRuns: () => Effect.succeed({ runs: [], nextCursor: null }),
                 }),
               ),
-              Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+              Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined })),
               Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
               Layer.provide(
                 Layer.mock(ProjectService.ProjectService)({

@@ -1,4 +1,8 @@
-import { T3_PROJECT_FILE_NAME, type T3ProjectFile } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  T3_PROJECT_FILE_NAME,
+  type T3ProjectFile,
+} from "@t3tools/contracts";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
@@ -6,6 +10,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { createContext, type ReactNode, useContext, useMemo } from "react";
 
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironmentsWithScope } from "../../state/session";
 import { getProjectFileQueryAtom, optimisticFileAtom } from "../files/projectFilesQueryState";
 import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 import { resolveScopedSettingsTargets, selectScopedSettingsEnvironments } from "./scopedSettings";
@@ -19,12 +24,20 @@ import { selectSingleEnvironmentScope } from "./settingsScopeAxis";
  */
 function useMemberProjectFiles(scope: ReturnType<typeof resolveSettingsScope>) {
   const members = scope.kind === "project" || scope.kind === "checkout" ? scope.members : [];
+  const readableEnvironments = useEnvironmentsWithScope(members, AuthFilesystemReadScope);
   return useAtomValue(
     useMemo(
       () =>
         Atom.make((get) => {
           const files = new Map<string, T3ProjectFile | null>();
           for (const member of members) {
+            if (
+              member.workspaceRoot.trim().length === 0 ||
+              !readableEnvironments.has(member.environmentId)
+            ) {
+              files.set(member.physicalProjectKey, null);
+              continue;
+            }
             const result = get(
               getProjectFileQueryAtom(
                 member.environmentId,
@@ -49,7 +62,7 @@ function useMemberProjectFiles(scope: ReturnType<typeof resolveSettingsScope>) {
           }
           return files;
         }),
-      [members],
+      [members, readableEnvironments],
     ),
   );
 }

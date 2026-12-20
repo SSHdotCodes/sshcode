@@ -125,9 +125,22 @@ function endpointOrigin(httpBaseUrl: string) {
   };
 }
 
+function isValidHttpsUrl(value: string): URL | null {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function ensureLinkedEnvironmentMatches(input: {
   readonly expectedEnvironmentId: string;
   readonly expectedProviderKind: RelayManagedEndpointProviderKind;
+  readonly expectedRelayUrl: string;
   readonly link: RelayEnvironmentLinkResponseType;
 }): Effect.Effect<void, CloudEnvironmentLinkError> {
   if (input.link.environmentId !== input.expectedEnvironmentId) {
@@ -138,6 +151,18 @@ function ensureLinkedEnvironmentMatches(input: {
   if (input.link.endpoint.providerKind !== input.expectedProviderKind) {
     return new CloudEnvironmentLinkError({
       message: "Relay returned credentials for a different endpoint provider.",
+    });
+  }
+  const expectedRelay = isValidHttpsUrl(input.expectedRelayUrl);
+  const returnedIssuer = isValidHttpsUrl(input.link.relayIssuer);
+  if (!expectedRelay || !returnedIssuer || returnedIssuer.origin !== expectedRelay.origin) {
+    return new CloudEnvironmentLinkError({
+      message: "Relay returned credentials for an unexpected relay issuer.",
+    });
+  }
+  if (!isValidHttpsUrl(input.link.endpoint.httpBaseUrl)) {
+    return new CloudEnvironmentLinkError({
+      message: "Relay returned an invalid managed endpoint URL.",
     });
   }
   return Effect.void;
@@ -217,6 +242,7 @@ export function linkEnvironmentToCloudWithPreference(
     yield* ensureLinkedEnvironmentMatches({
       expectedEnvironmentId: input.connection.environmentId,
       expectedProviderKind: MANAGED_ENDPOINT_PROVIDER_KIND,
+      expectedRelayUrl: relayUrl,
       link,
     });
 

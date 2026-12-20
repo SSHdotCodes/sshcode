@@ -55,6 +55,7 @@ function RouteIcon({ route }: { readonly route: PickRoute }) {
     const presentation = PROVIDER_PRESENTATION[icon.usage];
     return (
       <ProviderInstanceIcon
+        model={route.model}
         driverKind={presentation.driverKind}
         acpRegistryAgentId={presentation.acpRegistryAgentId}
         displayName={presentation.label}
@@ -64,6 +65,7 @@ function RouteIcon({ route }: { readonly route: PickRoute }) {
   }
   return (
     <ProviderInstanceIcon
+      model={route.model}
       driverKind={icon.driver}
       displayName={route.routeLabel}
       iconClassName="size-4"

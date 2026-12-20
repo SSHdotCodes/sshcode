@@ -16,7 +16,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import { nativeHarnessModelSelection } from "@t3tools/shared/projectSettings";
 import { applyNativeModelDefaults } from "./nativeModelDefaults.ts";
-import { applyHarnessDefaults } from "./harnessDefaults.ts";
+import { applyHarnessDefaults, resolveTurnModelSelection } from "./harnessDefaults.ts";
 
 const id = ProviderInstanceId.make("codex");
 const catalog: ServerProvider["models"] = ["catalog", "native", "app"].map((slug) => ({
@@ -58,6 +58,89 @@ const provider: ServerProvider = {
 };
 
 describe("harness defaults projection", () => {
+  it("applies a personal model level to every account before harness defaults, preserving explicit levels and other options", () => {
+    const model = "gemini-4-neon";
+    const agy = ProviderDriverKind.make("antigravity");
+    const rows = ["antigravity", "agy_2"].map((instance) => ({
+      ...provider,
+      driver: agy,
+      instanceId: ProviderInstanceId.make(instance),
+      models: [model, "other", "unsupported"].map((slug) => ({
+        name: slug,
+        slug,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "thought_level",
+              role: "reasoning" as const,
+              label: "Thinking",
+              type: "select" as const,
+              currentValue: "medium",
+              options: (slug === "unsupported" ? ["medium"] : ["medium", "high", "xhigh"]).map(
+                (id) => ({ id, label: id }),
+              ),
+            },
+          ],
+        },
+      })),
+    }));
+    const defaults = {
+      harnesses: { [rows[0]!.instanceId]: { options: { thought_level: "xhigh" } } },
+      modelEfforts: {
+        [model]: { value: "high", pickedAt: 50 },
+        unsupported: { value: "high", pickedAt: 20 },
+      },
+    };
+    const projected = applyHarnessDefaults(rows, defaults);
+    const otherOption = { id: "mode", value: "default" };
+    for (const item of projected) {
+      const selection = { instanceId: item.instanceId, model, options: [otherOption] };
+      expect(item.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+        currentValue: "high",
+        nativeValue: "medium",
+        effortSource: "personal",
+      });
+      expect(resolveTurnModelSelection(selection, rows, defaults).options).toEqual([
+        otherOption,
+        { id: "thought_level", value: "high" },
+      ]);
+      const explicit = {
+        ...selection,
+        options: [otherOption, { id: "thought_level", value: "xhigh" }],
+      };
+      expect(resolveTurnModelSelection(explicit, rows, defaults)).toBe(explicit);
+      expect(
+        resolveTurnModelSelection({ ...selection, model: "unsupported" }, rows, defaults).options,
+      ).toEqual([otherOption]);
+    }
+    expect(projected[0]?.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+      effortSource: "personal",
+      currentValue: "high",
+      harnessValue: "xhigh",
+    });
+    const reset = applyHarnessDefaults(rows, {
+      harnesses: defaults.harnesses,
+      modelEfforts: { [model]: { value: null, pickedAt: 60 } },
+    });
+    expect(reset[0]?.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+      effortSource: "harness",
+      currentValue: "xhigh",
+    });
+    expect(reset[1]?.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+      effortSource: "native",
+      currentValue: "medium",
+    });
+    expect(projected[0]?.models[1]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+      currentValue: "xhigh",
+      effortSource: "harness",
+    });
+    expect(projected[1]?.models[1]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+      currentValue: "medium",
+    });
+    expect(rows[0]?.models[0]?.capabilities?.optionDescriptors?.[0]?.currentValue).toBe("medium");
+  });
+
   it("applies app > native > catalog and restores native defaults on reset without changing the cache", () => {
     const [applied] = applyHarnessDefaults([provider], {
       defaultHarness: id,
@@ -67,17 +150,19 @@ describe("harness defaults projection", () => {
       model: "native",
       options: { reasoningEffort: "high" },
     });
+    expect(applied?.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+      currentValue: "xhigh",
+      nativeValue: "high",
+    });
     expect(nativeHarnessModelSelection([applied!], null)).toEqual({
       instanceId: id,
       model: "app",
-      options: [{ id: "reasoningEffort", value: "xhigh" }],
     });
     expect(provider.models.find((model) => model.isDefault)?.slug).toBe("native");
     const [reset] = applyHarnessDefaults([provider], { harnesses: {} });
     expect(nativeHarnessModelSelection([reset!], { instanceId: id, model: "app" })).toEqual({
       instanceId: id,
       model: "native",
-      options: [{ id: "reasoningEffort", value: "high" }],
     });
     const [fallback] = applyHarnessDefaults([{ ...provider, models: catalog }], { harnesses: {} });
     expect(fallback?.models.find((model) => model.isDefault)?.slug).toBe("catalog");
@@ -149,6 +234,16 @@ it.effect(
         const snapshots = yield* Fiber.join(updates);
         expect(snapshots[0]?.[0]?.models.find((model) => model.isDefault)?.slug).toBe("app");
         expect((yield* registry.getProviders)[0]?.isHarnessDefault).toBe(true);
+        const selection = { instanceId: id, model: "app" };
+        expect((yield* registry.resolveTurnModelSelection(selection)).options).toEqual([
+          { id: "reasoningEffort", value: "xhigh" },
+        ]);
+        yield* defaults.update({ harnesses: { [id]: { options: { reasoningEffort: "low" } } } });
+        expect((yield* registry.resolveTurnModelSelection(selection)).options).toEqual([
+          { id: "reasoningEffort", value: "low" },
+        ]);
+        yield* defaults.update({ harnesses: { [id]: null } });
+        expect(yield* registry.resolveTurnModelSelection(selection)).toEqual(selection);
         expect(yield* Ref.get(refreshes)).toBe(0);
       }).pipe(
         Effect.provide(

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
@@ -126,6 +127,34 @@ describe("diagnoseLaunchFailure", () => {
       const mac = yield* diagnose({ platform: "darwin", output: "crashed", ldd: "" });
       expect(mac.error).toBeUndefined();
       expect(mac.commands).toEqual([]);
+    }),
+  );
+});
+
+describe("setupAdvised", () => {
+  // Ubuntu 23.10+ before setup: user namespaces restricted, no T3 profile.
+  const restrictedHost = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(
+        FileSystem.FileSystem,
+        FileSystem.makeNoop({
+          readFileString: () => Effect.succeed("1\n"),
+          exists: () => Effect.succeed(false),
+        }),
+      ),
+    );
+
+  it.effect("tells the operator to run setup for T3's own headless shell", () =>
+    Effect.gen(function* () {
+      expect(yield* restrictedHost(PreviewBrowserHost.setupAdvised(false))).toBe(true);
+    }),
+  );
+
+  it.effect("stays quiet on system Chrome, which setup's profile does not cover", () =>
+    Effect.gen(function* () {
+      expect(yield* restrictedHost(PreviewBrowserHost.sandboxBlocked)).toBe(true);
+      expect(yield* restrictedHost(PreviewBrowserHost.setupAdvised(true))).toBe(false);
     }),
   );
 });

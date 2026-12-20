@@ -4,10 +4,10 @@ import {
   officialAcpRegistryIconUrlForAgentId,
 } from "@t3tools/contracts";
 
-import { isDevinRegistryIcon } from "@t3tools/client-runtime/model-makers";
+import { isDevinRegistryIcon, isGeminiRegistryIcon } from "@t3tools/client-runtime/model-makers";
 
 import { cn } from "../../lib/utils";
-import { ACPRegistryIcon, DevinIcon } from "../Icons";
+import { ACPRegistryIcon, DevinIcon, GeminiIcon } from "../Icons";
 
 const ACP_REGISTRY_ICON_CACHE = "t3-acp-registry-icons-v1";
 const MAX_ICON_BYTES = 512 * 1_024;
@@ -85,6 +85,8 @@ export function AcpRegistryAgentIcon({
   const iconUrl = resolveOfficialAcpRegistryIconUrl(icon);
   // Devin's registry glyph is one flat colour; it wears its own coloured mark instead.
   const devin = isDevinRegistryIcon(iconUrl);
+  // So is Gemini's: Google's mark keeps Google's colours, as in the composer.
+  const gemini = isGeminiRegistryIcon(iconUrl);
   const [image, setImage] = useState<{
     readonly iconUrl: string;
     readonly source: string;
@@ -99,7 +101,7 @@ export function AcpRegistryAgentIcon({
   const status = currentImage?.status ?? "loading";
 
   useEffect(() => {
-    if (iconUrl === null || devin) return;
+    if (iconUrl === null || devin || gemini) return;
     let active = true;
     let objectUrl: string | null = null;
     void loadCachedAcpRegistryIcon(iconUrl)
@@ -118,9 +120,9 @@ export function AcpRegistryAgentIcon({
       active = false;
       if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
     };
-  }, [iconUrl, devin]);
+  }, [iconUrl, devin, gemini]);
 
-  if (devin) {
+  if (devin || gemini) {
     return (
       <span
         aria-hidden
@@ -129,7 +131,7 @@ export function AcpRegistryAgentIcon({
           className,
         )}
       >
-        <DevinIcon className="size-full" />
+        {devin ? <DevinIcon className="size-full" /> : <GeminiIcon className="size-full" />}
       </span>
     );
   }

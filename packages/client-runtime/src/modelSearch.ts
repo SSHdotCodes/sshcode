@@ -37,16 +37,30 @@ function scoreModelPickerSearchToken(
   token: string,
   fieldBase: number,
 ): number | null {
-  return scoreQueryMatch({
+  const direct = scoreQueryMatch({
     value: field,
     query: token,
     exactBase: fieldBase,
     prefixBase: fieldBase + 2,
     boundaryBase: fieldBase + 4,
     includesBase: fieldBase + 6,
-    ...(token.length >= 3 ? { fuzzyBase: fieldBase + 100 } : {}),
     ignorePosition: true,
   });
+  if (direct !== null || token.length < 3) return direct;
+  // A typo stays inside one word ("coplt" → Copilot): letters spread across words
+  // ("glimmer" in "Gemini Helium") aren't a match.
+  let best: number | null = null;
+  for (const word of field.split(/\s+/u)) {
+    const fuzzy = scoreQueryMatch({
+      value: word,
+      query: token,
+      exactBase: fieldBase + 100,
+      fuzzyBase: fieldBase + 100,
+      ignorePosition: true,
+    });
+    if (fuzzy !== null && (best === null || fuzzy < best)) best = fuzzy;
+  }
+  return best;
 }
 
 function normalizeModelName(name: string): string {
@@ -213,4 +227,13 @@ export function listMakerRoutesFirst<T>(
     byKey.delete(key);
   }
   return [...own, ...byKey.values()];
+}
+
+/** A model line without its version: "Muse Glimmer 1.5 30B" → "muse glimmer 30b". */
+function modelLine(name: string): string {
+  return name
+    .toLowerCase()
+    .split(/[\s:/()-]+/u)
+    .filter((word) => word && !/^v?\d+(?:\.\d+)*$/u.test(word))
+    .join(" ");
 }

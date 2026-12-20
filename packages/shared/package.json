@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./browserPeer": {
+      "types": "./src/browserPeer.ts",
+      "import": "./src/browserPeer.ts"
+    },
     "./draftFingerprint": {
       "types": "./src/draftFingerprint.ts",
       "import": "./src/draftFingerprint.ts"
@@ -54,6 +58,10 @@
     "./githubLinks": {
       "types": "./src/githubLinks.ts",
       "import": "./src/githubLinks.ts"
+    },
+    "./modelPickerRelease": {
+      "types": "./src/modelPickerRelease.ts",
+      "import": "./src/modelPickerRelease.ts"
     },
     "./modelRefs": {
       "types": "./src/modelRefs.ts",
@@ -483,6 +491,10 @@
       "types": "./src/imageDimensions.ts",
       "import": "./src/imageDimensions.ts"
     },
+    "./audioInput": {
+      "types": "./src/audioInput.ts",
+      "import": "./src/audioInput.ts"
+    },
     "./video": {
       "types": "./src/video.ts",
       "import": "./src/video.ts"
@@ -739,6 +751,10 @@
       "types": "./src/sessionBoxes/index.ts",
       "import": "./src/sessionBoxes/index.ts"
     },
+    "./titleLook": {
+      "types": "./src/sessionBoxes/titleLook.ts",
+      "import": "./src/sessionBoxes/titleLook.ts"
+    },
     "./discordProfile": {
       "types": "./src/discordProfile.ts",
       "import": "./src/discordProfile.ts"
@@ -787,6 +803,10 @@
       "types": "./src/modelLinks.ts",
       "import": "./src/modelLinks.ts"
     },
+    "./autoModel/taskKind": {
+      "types": "./src/autoModel/autoTaskKind.ts",
+      "import": "./src/autoModel/autoTaskKind.ts"
+    },
     "./autoModel/classifyTaskDifficulty": {
       "types": "./src/autoModel/classifyTaskDifficulty.logic.ts",
       "import": "./src/autoModel/classifyTaskDifficulty.logic.ts"
@@ -798,6 +818,10 @@
     "./teamBoardNote": {
       "types": "./src/teamBoardNote.ts",
       "import": "./src/teamBoardNote.ts"
+    },
+    "./autocorrect": {
+      "types": "./src/autocorrect/index.ts",
+      "import": "./src/autocorrect/index.ts"
     }
   },
   "scripts": {
@@ -822,6 +846,7 @@
     "remark-parse": "catalog:",
     "remark-rehype": "catalog:",
     "roughjs": "^4.6.6",
+    "tldts": "catalog:",
     "unified": "catalog:",
     "yaml": "catalog:"
   },

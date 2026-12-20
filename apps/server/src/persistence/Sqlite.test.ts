@@ -77,10 +77,16 @@ it.effect("collects planner statistics for an existing database on open", () => 
       const sql = yield* SqlClient.SqlClient;
       yield* sql`CREATE TABLE stats_probe(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL)`;
       yield* sql`CREATE INDEX stats_probe_thread_idx ON stats_probe(thread_id)`;
+      // PRAGMA optimize bounds the analysis it performs. On a larger probe,
+      // changing the number of unrelated indexes can change the sample and
+      // its selectivity estimate. Keep all rows inside the analysis budget.
       yield* sql`
-        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
         INSERT INTO stats_probe(thread_id) SELECT 'thread-' || (i % 10) FROM n
       `;
+      assert.isEmpty(
+        yield* sql`SELECT stat FROM sqlite_stat1 WHERE idx = 'stats_probe_thread_idx'`,
+      );
     }).pipe(Effect.provide(persistence()));
 
     // A database written before statistics existed gets them on the next open.
@@ -89,7 +95,7 @@ it.effect("collects planner statistics for an existing database on open", () => 
       const rows = yield* sql<{ readonly stat: string }>`
         SELECT stat FROM sqlite_stat1 WHERE idx = 'stats_probe_thread_idx'
       `;
-      assert.deepEqual([...rows], [{ stat: "1000 100" }]);
+      assert.deepEqual([...rows], [{ stat: "200 20" }]);
     }).pipe(Effect.provide(persistence()));
   }).pipe(
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),

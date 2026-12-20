@@ -1,3 +1,30 @@
+/**
+ * Titles of `peerIds` among one environment's listed chats. Returns `previous` while those
+ * titles hold, so a menu that labels linked chats ignores the streaming ticks that rewrite
+ * every other chat's shell.
+ */
+export function linkedPeerTitles<Id extends string>(
+  shells: ReadonlyArray<{
+    readonly environmentId: string;
+    readonly id: Id;
+    readonly title: string;
+  }>,
+  environmentId: string,
+  peerIds: ReadonlyArray<Id>,
+  previous: ReadonlyMap<Id, string>,
+): ReadonlyMap<Id, string> {
+  const next = new Map<Id, string>();
+  for (const shell of shells) {
+    if (shell.environmentId === environmentId && peerIds.includes(shell.id)) {
+      next.set(shell.id, shell.title);
+    }
+  }
+  if (next.size === previous.size && [...next].every(([id, title]) => previous.get(id) === title)) {
+    return previous;
+  }
+  return next;
+}
+
 /** Menu ids that start a new link (open the Link sheet). */
 const LINK_START_IDS = new Set(["link-chat"]);
 

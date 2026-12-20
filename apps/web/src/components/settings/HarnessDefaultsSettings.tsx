@@ -1,3 +1,4 @@
+import { HarnessComparison } from "./HarnessComparison";
 import { HarnessMascot } from "../HarnessMascot";
 import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
 import { useAtomValue } from "@effect/atom-react";
@@ -39,15 +40,20 @@ export function HarnessDefaultsSettings() {
       (environment) => environment.environmentId !== primaryEnvironmentId,
     ),
   ];
-  return environments.map((environment) => (
-    <EnvironmentHarnessDefaults
-      key={environment.environmentId}
-      environmentId={environment.environmentId}
-      label={environment.label}
-      providers={environment.serverConfig?.providers ?? []}
-      instances={environment.serverConfig?.settings.providerInstances ?? {}}
-    />
-  ));
+  return (
+    <>
+      <HarnessComparison />
+      {environments.map((environment) => (
+        <EnvironmentHarnessDefaults
+          key={environment.environmentId}
+          environmentId={environment.environmentId}
+          label={environment.label}
+          providers={environment.serverConfig?.providers ?? []}
+          instances={environment.serverConfig?.settings.providerInstances ?? {}}
+        />
+      ))}
+    </>
+  );
 }
 
 function EnvironmentHarnessDefaults({

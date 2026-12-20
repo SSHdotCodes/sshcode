@@ -78,6 +78,14 @@ Set **Auto-compact after** in the Claude provider settings to an integer between
 300,000 tokens. This changes when compaction happens, not the model's context
 window. Leave it empty for Claude Code's default.
 
+**Background compaction** in **Settings → General** lets SSHCode prepare summaries
+on temporary copies while Claude is working. SSHCode can use a prepared summary
+between turns once the live session reaches its usual compaction threshold. Idle chats
+don't start this work. Claude usage includes each summary, even if the next turn
+never needs it. Set `"precomputeCompactionEnabled": false` in Claude's
+settings to skip this work while keeping automatic and manual compaction.
+SSHCode leaves the conversation in place when it has background tasks to finish.
+
 You can also send `/compact` in an existing conversation. Web and desktop offer
 **Compact context** from the context meter. When you return to a large thread
 after Claude's prompt cache expires, a **Compact** chip with the thread's token count shows

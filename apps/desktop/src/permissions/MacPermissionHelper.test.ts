@@ -19,7 +19,11 @@ const windows = vi.hoisted(
   () =>
     [] as Array<{
       destroyed: boolean;
-      webContents: { mainFrame: object };
+      webContents: {
+        mainFrame: { url: string; isDestroyed: () => boolean };
+        isDestroyed: () => boolean;
+        emit: (event: string, ...args: unknown[]) => boolean;
+      };
       setBounds: ReturnType<typeof vi.fn>;
       hide: ReturnType<typeof vi.fn>;
       showInactive: ReturnType<typeof vi.fn>;
@@ -30,7 +34,11 @@ vi.mock("electron", async () => {
   class MockWindow extends EventEmitter {
     destroyed = false;
     webContents = Object.assign(new EventEmitter(), {
-      mainFrame: {},
+      mainFrame: {
+        url: "data:text/html;charset=utf-8,helper",
+        isDestroyed: () => false,
+      },
+      isDestroyed: () => this.destroyed,
       startDrag: mocks.startDrag,
       send: mocks.send,
       setWindowOpenHandler: vi.fn(),
@@ -131,10 +139,32 @@ describe("macAppBundlePath", () => {
     expect(macAppBundlePath("/Applications/SSHCode.app/other/MacOS/SSHCode")).toBeUndefined();
   });
 });
-it("drags the running app bundle only for the helper's own renderer", async () => {
+it("drags the running app bundle only for the helper's own renderer at its data URL", async () => {
   await open();
+  const window = windows.at(-1)!;
   send("drag", false);
+  // Reject subframes and off-origin frames even on the same webContents.
+  Electron.ipcMain.emit(
+    MAC_PERMISSION_HELPER_CHANNEL,
+    {
+      sender: window.webContents,
+      senderFrame: { url: "data:text/html;charset=utf-8,subframe" },
+    },
+    "drag",
+  );
+  window.webContents.mainFrame.url = "https://evil.example/";
+  send("drag", true);
+  window.webContents.mainFrame.url = "data:text/html;charset=utf-8,helper";
   expect(mocks.startDrag).not.toHaveBeenCalled();
+
+  // Verify redirect and webview attachment are denied on the helper window.
+  const preventRedirect = vi.fn();
+  window.webContents.emit("will-redirect", { preventDefault: preventRedirect });
+  expect(preventRedirect).toHaveBeenCalledOnce();
+  const preventWebview = vi.fn();
+  window.webContents.emit("will-attach-webview", { preventDefault: preventWebview });
+  expect(preventWebview).toHaveBeenCalledOnce();
+
   send("drag");
   expect(mocks.createFromPath).toHaveBeenCalledWith("/bundle/prod-resources/icon.png");
   expect(mocks.startDrag).toHaveBeenCalledWith({

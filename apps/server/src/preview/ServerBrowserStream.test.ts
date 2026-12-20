@@ -7,6 +7,7 @@ import {
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
   AuthSessionId,
+  AuthSettingsWriteScope,
   PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE,
   PreviewStreamHostSetup,
   type AuthEnvironmentScope,
@@ -18,7 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
-import { HttpRouter, HttpServer } from "effect/http";
+import { HttpBody, HttpClient, HttpRouter, HttpServer } from "effect/http";
 
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -32,6 +33,7 @@ const makeAuth = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   error?: EnvironmentAuth.ServerAuthCredentialError,
   invalidated: Effect.Effect<void> = Effect.never,
+  owner = true,
 ) => {
   const requests: string[] = [];
   const layer = Layer.merge(
@@ -48,8 +50,9 @@ const makeAuth = (
           : Effect.succeed({
               sessionId: AuthSessionId.make("stream-test"),
               subject: "stream-test",
+              ...(owner ? { desktopBootstrap: true as const } : {}),
               method: "bearer-access-token",
-              scopes,
+              scopes: [...scopes, AuthSettingsWriteScope],
             });
       },
     }),
@@ -126,7 +129,10 @@ it.effect.each([
       ).pipe(Layer.provideMerge(NodeHttpServer.layerTest), Layer.provide(auth.layer)),
     );
     const server = Context.get(services, HttpServer.HttpServer);
-    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const origin = HttpServer.formatAddress(server.address)
+      .replace(/^http/, "ws")
+      .replace("0.0.0.0", "127.0.0.1")
+      .replace("[::]", "[::1]");
     const resource = `/api/preview-stream/ws?threadId=thread&tabId=tab&wsTicket=one-use-ticket${interactive ? "" : "&interactive=false"}`;
     const received = Promise.withResolvers<void>();
     const socket = yield* Effect.acquireRelease(
@@ -219,6 +225,84 @@ it.effect.each([
   }).pipe(Effect.scoped),
 );
 
+it.effect(
+  "denies non-owner and forwarded clients before attaching a viewer or moving any files",
+  () =>
+    Effect.gen(function* () {
+      const reached: string[] = [];
+      const fail = (name: string) => {
+        reached.push(name);
+        return Effect.die("private operation");
+      };
+      const browser = ServerBrowser.ServerBrowser.of({
+        clearProfile: () => fail("clear"),
+        reportProfiles: () => fail("report"),
+        openDownload: () => fail("download"),
+        answerFileChooser: () => fail("upload"),
+        attachViewer: () => fail("viewer"),
+      });
+      for (const owner of [true, false]) {
+        const auth = makeAuth(
+          [AuthOrchestrationReadScope, AuthPreviewOperateScope],
+          undefined,
+          Effect.never,
+          owner,
+        );
+        const handler = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            HttpRouter.toWebHandler(
+              routeLayer.pipe(
+                Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
+                Layer.provide(platformLayer),
+                Layer.provideMerge(auth.layer),
+              ),
+              { disableLogger: true },
+            ),
+          ),
+          ({ dispose }) => Effect.promise(dispose),
+        );
+        for (const action of ["ws", "upload", "download"]) {
+          const response = yield* Effect.promise(() =>
+            handler.handler(
+              new Request(
+                `http://t3.test/api/preview-stream/${action}?threadId=thread&tabId=tab&id=file&chooser=choice`,
+                {
+                  method: action === "upload" ? "POST" : "GET",
+                  headers: {
+                    ...(action === "ws" ? { upgrade: "websocket" } : {}),
+                    ...(owner ? { "x-forwarded-for": "192.0.2.4" } : {}),
+                  },
+                },
+              ),
+            ),
+          );
+          expect(response.status).toEqual(403);
+        }
+        expect(auth.requests).toHaveLength(3);
+      }
+      expect(reached).toEqual([]);
+    }).pipe(Effect.scoped),
+);
+
+// The owner check depends on both Host and the peer address. Exercise the
+// actual HTTP transport instead of constructing a Request with no socket.
+const mediaClient = (
+  browser: ServerBrowser.ServerBrowser["Service"],
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+) =>
+  Effect.gen(function* () {
+    const services = yield* Layer.build(
+      HttpRouter.serve(
+        routeLayer.pipe(
+          Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
+          Layer.provide(platformLayer),
+        ),
+        { disableListenLog: true },
+      ).pipe(Layer.provideMerge(NodeHttpServer.layerTest), Layer.provide(makeAuth(scopes).layer)),
+    );
+    return Context.get(services, HttpClient.HttpClient);
+  });
+
 it.effect("serves a tab's download only to an authorized session", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -240,31 +324,17 @@ it.effect("serves a tab's download only to an authorized session", () =>
     });
     const serve = (scopes: ReadonlyArray<AuthEnvironmentScope>, url: string) =>
       Effect.gen(function* () {
-        const handler = yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            HttpRouter.toWebHandler(
-              routeLayer.pipe(
-                Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
-                Layer.provide(platformLayer),
-                Layer.provideMerge(makeAuth(scopes, undefined).layer),
-              ),
-              { disableLogger: true },
-            ),
-          ),
-          ({ dispose }) => Effect.promise(dispose),
-        );
-        return yield* Effect.promise(() => handler.handler(new Request(url)));
+        const client = yield* mediaClient(browser, scopes);
+        return yield* client.get(url);
       });
-    const base = "http://t3.test/api/preview-stream/download?threadId=thread&tabId=tab";
+    const base = "/api/preview-stream/download?threadId=thread&tabId=tab";
     const denied = yield* serve([], `${base}&id=download-1`);
     expect(denied.status).toBe(403);
     expect(requests).toEqual([]);
     const response = yield* serve([AuthOrchestrationReadScope], `${base}&id=download-1`);
     expect(response.status).toBe(200);
-    expect(response.headers.get("content-disposition")).toBe(
-      'attachment; filename="Q3 report.csv"',
-    );
-    expect(yield* Effect.promise(() => response.text())).toBe("report contents");
+    expect(response.headers["content-disposition"]).toBe('attachment; filename="Q3 report.csv"');
+    expect(yield* response.text).toBe("report contents");
     const missing = yield* serve([AuthOrchestrationReadScope], `${base}&id=other`);
     expect(missing.status).toBe(404);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -289,28 +359,12 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
     });
     const upload = (scopes: ReadonlyArray<AuthEnvironmentScope>, chooser: string) =>
       Effect.gen(function* () {
-        const handler = yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            HttpRouter.toWebHandler(
-              routeLayer.pipe(
-                Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
-                Layer.provide(platformLayer),
-                Layer.provideMerge(makeAuth(scopes, undefined).layer),
-              ),
-              { disableLogger: true },
-            ),
-          ),
-          ({ dispose }) => Effect.promise(dispose),
-        );
+        const client = yield* mediaClient(browser, scopes);
         const body = new FormData();
         body.append("file", new File(["hello"], "notes.txt", { type: "text/plain" }));
-        return yield* Effect.promise(() =>
-          handler.handler(
-            new Request(
-              `http://t3.test/api/preview-stream/upload?threadId=thread&tabId=tab&chooser=${chooser}`,
-              { method: "POST", body },
-            ),
-          ),
+        return yield* client.post(
+          `/api/preview-stream/upload?threadId=thread&tabId=tab&chooser=${chooser}`,
+          { body: HttpBody.formData(body) },
         );
       });
     expect((yield* upload([AuthOrchestrationReadScope], "chooser-1")).status).toBe(403);
@@ -362,7 +416,10 @@ it.effect.each([
       ),
     );
     const server = Context.get(services, HttpServer.HttpServer);
-    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const origin = HttpServer.formatAddress(server.address)
+      .replace(/^http/, "ws")
+      .replace("0.0.0.0", "127.0.0.1")
+      .replace("[::]", "[::1]");
     const closed = Promise.withResolvers<{ code: number; reason: string }>();
     yield* Effect.acquireRelease(
       Effect.sync(() => {

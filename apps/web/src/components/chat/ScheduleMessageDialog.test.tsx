@@ -52,3 +52,19 @@ it("submits the date field through its form and blocks duplicate submissions", a
   await act(async () => finish!());
   expect(close).toHaveBeenCalledOnce();
 });
+
+it("does not repeat the empty-composer message in both the preview box and alert", async () => {
+  await act(async () =>
+    root.render(
+      <ScheduleMessageDialog
+        prompt=""
+        disabledReason="Write a message in the composer first."
+        onClose={vi.fn()}
+        onSchedule={vi.fn()}
+      />,
+    ),
+  );
+  const bodyText = document.body.textContent ?? "";
+  const matches = bodyText.match(/Write a message in the composer first\./g) ?? [];
+  expect(matches).toHaveLength(1);
+});

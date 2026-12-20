@@ -298,20 +298,66 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
-it.effect("reports the submitted length and limit for an oversized team_board post", () =>
+it.effect("clips oversized team_board post text and file lists instead of rejecting", () =>
   Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
     const decode = Schema.decodeUnknownEffect(TeamBoard.TeamBoardToolInput);
-    // Posts slightly over the old 280-char cap now succeed without a retry round-trip.
-    expect(
-      (yield* decode({ post: { kind: "finding", text: "x".repeat(348) } })).post?.text,
-    ).toHaveLength(348);
-    const input = { post: { kind: "finding", text: "x".repeat(517) } };
-    const error = yield* decode(input).pipe(Effect.flip);
-    expect(error.message).toContain("Post text is 517 characters. Limit is 480.");
-    expect(
-      (yield* decode({ post: { ...input.post, text: input.post.text.slice(0, 480) } })).post?.text,
-    ).toHaveLength(480);
-  }),
+
+    // Posts within the limit pass through unclipped with no clip notice.
+    const exactFiles = Array.from({ length: 10 }, (_, i) => `src/f${i}.ts`);
+    const exactInput = yield* decode({
+      post: { kind: "finding", text: "e".repeat(480), files: exactFiles },
+    });
+    const exactReceipt = yield* board.access(sol.threadId, exactInput);
+    expect(exactReceipt.notice).toBeUndefined();
+
+    // Text over 480 chars is accepted by the schema and clipped with an ellipsis.
+    const longInput = yield* decode({
+      post: { kind: "finding", text: "x".repeat(517) },
+    });
+    const longReceipt = yield* board.access(sol.threadId, longInput);
+    expect(longReceipt.notice).toContain("Clipped text to 480 chars");
+
+    // More than 10 files keeps the first 10 and reports briefly.
+    const manyFiles = Array.from({ length: 13 }, (_, i) => `src/g${i}.ts`);
+    const manyInput = yield* decode({
+      post: { kind: "finding", text: "many files", files: manyFiles },
+    });
+    const manyReceipt = yield* board.access(sol.threadId, manyInput);
+    expect(manyReceipt.notice).toContain("Kept first 10 of 13 files");
+
+    // Both over limit together report both clips cleanly; invalid 11th file is dropped.
+    const bothInput = yield* decode({
+      post: {
+        kind: "finding",
+        text: `${"a".repeat(478)}😀${"b".repeat(20)}`,
+        files: [...Array.from({ length: 10 }, (_, i) => `src/h${i}.ts`), "../invalid.ts"],
+      },
+    });
+    const bothReceipt = yield* board.access(sol.threadId, bothInput);
+    expect(bothReceipt.notice).toContain("Clipped text to 480 chars");
+    expect(bothReceipt.notice).toContain("kept first 10 of 11 files");
+
+    // Neon reads back the stored posts and sees clipped text/files.
+    const posts = [];
+    for (let i = 0; i < 6; i++) {
+      const page = yield* board.access(neon.threadId, {});
+      posts.push(...page.posts);
+      if (page.more === undefined) break;
+    }
+    const longPost = posts.find((post) => post.text.startsWith("xxxx"));
+    expect(longPost?.text).toHaveLength(480);
+    expect(longPost?.text.endsWith("…")).toBe(true);
+    const manyPost = posts.find((post) => post.text === "many files");
+    expect(manyPost?.files).toEqual(manyFiles.slice(0, 10));
+    const bothPost = posts.find((post) => post.text.startsWith("aaaa"));
+    expect(bothPost?.text.endsWith("…")).toBe(true);
+    expect(bothPost?.text.length).toBeLessThanOrEqual(480);
+    // Surrogate pair at the boundary is not split.
+    expect(bothPost?.text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(bothPost?.files).toHaveLength(10);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect("accepts ten realistic repo paths in one claim and bounds oversized lists cleanly", () =>

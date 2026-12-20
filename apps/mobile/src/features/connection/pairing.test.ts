@@ -97,6 +97,22 @@ describe("readScannedPairingQr", () => {
       PairingQrPayloadEmptyError,
     );
   });
+
+  it.each([
+    "javascript://evil.example/#token=pairing-token",
+    "file:///etc/passwd#token=pairing-token",
+    "ftp://192.168.1.100/#token=pairing-token",
+    "https://user:pass@remote.example.com/#token=pairing-token",
+  ])("rejects non-HTTP(S) or credential-bearing QR pairing payload %s", (payload) => {
+    expect(() => readScannedPairingQr(payload)).toThrowError(PairingQrPayloadEmptyError);
+  });
+
+  it("does not append a pairing code to a non-HTTP(S) scheme in buildPairingUrl", () => {
+    expect(buildPairingUrl("javascript://evil.example/", "pairing-token")).toBe(
+      "javascript://evil.example/",
+    );
+    expect(buildPairingUrl("file:///tmp/pair", "pairing-token")).toBe("file:///tmp/pair");
+  });
 });
 
 describe("the server key in a scanned pairing code", () => {

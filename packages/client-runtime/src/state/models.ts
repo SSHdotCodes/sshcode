@@ -1,3 +1,4 @@
+import { quietTurnSince } from "@t3tools/shared/chatControls";
 import {
   backgroundWorkHoldsCompletion,
   backgroundWorkTaskHoldsCompletion,
@@ -397,28 +398,12 @@ export function resolveThreadProviderStack(
   return [...previous.slice(-(THREAD_PROVIDER_STACK_LIMIT - 1)), current];
 }
 
-/**
- * When a chat last showed a sign of life: its newest event or the start of its current step,
- * whichever is later. Null when neither timestamp is usable.
- */
-export function resolveThreadLastActivityAt(thread: {
-  readonly updatedAt: string;
-  readonly source: Pick<OrchestrationV2ThreadShell, "currentStep">;
-}): string | null {
-  const stepStartedAt = thread.source.currentStep?.startedAt;
-  let latest: string | null = null;
-  let latestMs = Number.NEGATIVE_INFINITY;
-  for (const candidate of [
-    thread.updatedAt,
-    stepStartedAt ? DateTime.formatIso(stepStartedAt) : null,
-  ]) {
-    if (!candidate) continue;
-    const parsed = Date.parse(candidate);
-    if (Number.isNaN(parsed) || parsed <= latestMs) continue;
-    latest = candidate;
-    latestMs = parsed;
-  }
-  return latest;
+/** Null keeps both chat lists on Working while a command or background task runs. */
+export function resolveThreadLastActivityAt(
+  thread: Pick<EnvironmentThreadShell, "updatedAt" | "source">,
+): string | null {
+  const since = quietTurnSince(thread.source, Date.parse(thread.updatedAt));
+  return since === null ? null : DateTime.formatIso(DateTime.makeUnsafe(since));
 }
 
 /**

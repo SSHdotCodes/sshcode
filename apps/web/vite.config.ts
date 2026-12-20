@@ -1,3 +1,4 @@
+import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
 import react, { reactCompilerPreset } from "@vitejs/plugin-react";
@@ -17,6 +18,7 @@ import {
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { stripClerkZxcvbnDictionaryPlugin } from "./vite/stripClerkZxcvbn";
+import { autocorrectOrtAssetsPlugin } from "./vite/autocorrectOrtAssets";
 import { tailwindPlugins } from "./vite/tailwind";
 
 const repoEnv = loadRepoEnv();
@@ -163,6 +165,7 @@ export default defineConfig(() => {
     plugins: [
       devCompressionPlugin(),
       stripClerkZxcvbnDictionaryPlugin(),
+      autocorrectOrtAssetsPlugin(),
       // QA dev bundles stay offline; shipped bundles still include their license manifest.
       process.env.T3CODE_QA_SANDBOX
         ? undefined
@@ -190,7 +193,11 @@ export default defineConfig(() => {
       }),
       tailwindPlugins(bundledDev),
     ],
+    worker: {
+      format: "es",
+    },
     optimizeDeps: {
+      exclude: ["@huggingface/transformers", "onnxruntime-web"],
       include: [
         "@clerk/clerk-js",
         "@clerk/react/internal",
@@ -292,6 +299,15 @@ export default defineConfig(() => {
       emptyOutDir: true,
       manifest: true,
       sourcemap: buildSourcemap,
+      rollupOptions: {
+        input: {
+          main: NodeURL.fileURLToPath(new URL("./index.html", import.meta.url)),
+          // The phone's hidden autocorrect WebView loads this page from the server.
+          "autocorrect-host": NodeURL.fileURLToPath(
+            new URL("./autocorrect-host.html", import.meta.url),
+          ),
+        },
+      },
     },
     test: {
       projects: [defineProject(unitTestProject)],

@@ -81,11 +81,16 @@ function foldThreadSearchCase(text: string): string {
   return folded;
 }
 
+// A search scans many segments with the same query. Retain only the latest one.
+let previousQuery: { query: string; folded: string } | undefined;
+
 function scanThreadSearchOccurrences(text: string, query: string, offsets?: number[]): number {
   if (text.length === 0 || query.length === 0) return 0;
 
   const foldedText = foldThreadSearchCase(text);
-  const foldedQuery = foldThreadSearchCase(query);
+  if (previousQuery?.query !== query)
+    previousQuery = { query, folded: foldThreadSearchCase(query) };
+  const foldedQuery = previousQuery.folded;
   let count = 0;
   let cursor = 0;
 

@@ -1,4 +1,5 @@
 import {
+  EventId,
   EnvironmentId,
   NodeId,
   ProviderDriverKind,
@@ -14,6 +15,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
+import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
 import { v2Projection, v2Now } from "./orchestrationV2TestFixtures.ts";
 import { EMPTY_THREAD_HISTORY_META } from "./threadHistoryMerge.ts";
 import { createEnvironmentThreadDetailAtoms } from "./threadDetail.ts";
@@ -142,12 +144,62 @@ it("does not notify queue consumers for streaming text or execution nodes", () =
   const before = registry.get(details.queueWorkflowAtom(ref));
   const disposeCount = registry.mount(details.queuedCountAtom(ref));
   expect(registry.get(details.queuedCountAtom(ref))).toBe(1);
+  const reply = {
+    id: MessageId.make("reply"),
+    threadId: ref.threadId,
+    runId: null,
+    nodeId: null,
+    role: "assistant" as const,
+    createdBy: "agent" as const,
+    creationSource: "web" as const,
+    text: "Working",
+    attachments: [],
+    streaming: true,
+    createdAt: v2Now,
+    updatedAt: v2Now,
+  };
+  let live: OrchestrationV2ThreadProjection = projection;
+  const publish = (payload: OrchestrationV2ThreadProjection["messages"][number]) => {
+    live = applyOrchestrationV2ProjectionEvent(live, {
+      id: EventId.make("message-" + payload.text),
+      type: "message.updated",
+      threadId: ref.threadId,
+      occurredAt: v2Now,
+      payload,
+    })!;
+    registry.set(
+      source,
+      AsyncResult.success(
+        threadState({ data: Option.some(live), status: "live", error: Option.none() }),
+      ),
+    );
+    return registry.get(details.queueWorkflowAtom(ref));
+  };
+  expect(before?.queuedRuns[0]?.awaitingMessage).toBe(true);
+  expect(publish(reply)).toBe(before);
+  const queued = {
+    ...reply,
+    id: projection.runs[0]!.userMessageId,
+    role: "user" as const,
+    createdBy: "user" as const,
+    text: "First",
+    streaming: false,
+  };
+  const delivered = publish(queued);
+  expect(delivered?.queuedRuns[0]?.text).toBe("First");
+  expect(publish({ ...reply, text: "Working on it" })).toBe(delivered);
+  const edited = publish({ ...queued, text: "Edited" });
+  expect(edited?.queuedRuns[0]?.text).toBe("Edited");
+  expect(publish({ ...queued, createdBy: "agent" })?.queuedRuns).toEqual([]);
+  expect(registry.get(details.queuedCountAtom(ref))).toBe(0);
+  const restored = publish(queued);
+  expect(registry.get(details.queuedCountAtom(ref))).toBe(1);
   registry.set(
     source,
     AsyncResult.success(
       threadState({
         data: Option.some({
-          ...projection,
+          ...live,
           nodes: [...v2Projection.nodes],
           turnItems: [...v2Projection.turnItems],
         }),
@@ -156,7 +208,7 @@ it("does not notify queue consumers for streaming text or execution nodes", () =
       }),
     ),
   );
-  expect(registry.get(details.queueWorkflowAtom(ref))).toBe(before);
+  expect(registry.get(details.queueWorkflowAtom(ref))).toBe(restored);
   expect(registry.get(details.queuedCountAtom(ref))).toBe(1);
   registry.set(
     source,
@@ -303,6 +355,50 @@ it("keeps worktree and pending requests stable during output updates, then refle
   );
   expect(registry.get(details.pendingRequestsAtom(ref))).toBe(before);
   expect(registry.get(details.worktreePathAtom(ref))).toBe("/workspace/task");
+  let reads = 0;
+  const output = streaming.turnItems[0]!;
+  if (output.type !== "command_execution") throw new Error("Expected output");
+  const approval = {
+    ...output,
+    id: TurnItemId.make("approval-item"),
+    requestId: projection.runtimeRequests[0]!.id,
+    requestKind: "command" as const,
+    get type(): "approval_request" {
+      reads++;
+      return "approval_request";
+    },
+    prompt: "Allow this command?",
+  };
+  let live = { ...streaming, turnItems: [approval, output] } as OrchestrationV2ThreadProjection;
+  const publish = () => {
+    registry.set(
+      source,
+      AsyncResult.success(
+        threadState({ data: Option.some(live), status: "live", error: Option.none() }),
+      ),
+    );
+    return registry.get(details.pendingRequestsAtom(ref));
+  };
+  const withPrompt = publish();
+  expect(withPrompt?.approvals[0]?.detail).toBe(approval.prompt);
+  const updateItem = (payload: OrchestrationV2ThreadProjection["turnItems"][number]) => {
+    live = applyOrchestrationV2ProjectionEvent(live, {
+      id: EventId.make("item-" + payload.id),
+      type: "turn-item.updated",
+      threadId: ref.threadId,
+      occurredAt: v2Now,
+      payload,
+    })!;
+  };
+  updateItem({ ...output, output: "text" });
+  updateItem({ ...output, output: "more text" });
+  reads = 0;
+  expect(publish()).toBe(withPrompt);
+  expect(reads).toBe(0);
+  updateItem({ ...approval, prompt: "Updated question" });
+  expect(publish()?.approvals[0]?.detail).toBe("Updated question");
+  updateItem({ ...output, id: approval.id });
+  expect(publish()?.approvals[0]?.detail).toBeUndefined();
   registry.set(
     source,
     AsyncResult.success(
@@ -362,6 +458,55 @@ it("updates queue workflow when a stop interrupt request lands in turnItems with
 
   const before = registry.get(details.queueWorkflowAtom(ref));
   expect(before?.canSendSteer).toBe(true);
+
+  let checks = 0;
+  const retained = {
+    id: TurnItemId.make("prior"),
+    threadId: base.thread.id,
+    get runId() {
+      checks++;
+      return activeRunId;
+    },
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    status: "completed" as const,
+    title: null,
+    startedAt: v2Now,
+    completedAt: v2Now,
+    updatedAt: v2Now,
+    type: "command_execution" as const,
+    input: "pwd",
+    output: "",
+    exitCode: 0,
+  };
+  const initial = { ...base, turnItems: [retained] };
+  registry.set(
+    source,
+    AsyncResult.success(
+      threadState({ data: Option.some(initial), status: "live", error: Option.none() }),
+    ),
+  );
+  expect(registry.get(details.queueWorkflowAtom(ref))).toBe(before);
+  const streamed = applyOrchestrationV2ProjectionEvent(initial, {
+    id: EventId.make("delta"),
+    type: "turn-item.updated",
+    threadId: base.thread.id,
+    occurredAt: v2Now,
+    payload: { ...retained, id: TurnItemId.make("streaming"), ordinal: 2, output: "new" },
+  })!;
+  checks = 0;
+  registry.set(
+    source,
+    AsyncResult.success(
+      threadState({ data: Option.some(streamed), status: "live", error: Option.none() }),
+    ),
+  );
+  expect(registry.get(details.queueWorkflowAtom(ref))).toBe(before);
+  expect(checks).toBe(0);
 
   // Account-move interrupts must not disable steering or trigger spurious recomputations.
   registry.set(

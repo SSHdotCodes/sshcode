@@ -7,11 +7,14 @@ import {
   type ChatAttachment,
   type RuntimeMode,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
@@ -266,6 +269,14 @@ const makeAttachmentFixture = Effect.fn("AntigravityAcpSupportTest.makeAttachmen
   },
 );
 
+// The fake encoder only needs a PNG header and enough bytes to qualify for conversion.
+function screenshot() {
+  const png = Buffer.alloc(512 * 1024);
+  Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ", "base64").copy(png);
+  return png;
+}
+const losslessWebp = Buffer.from("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=", "base64");
+
 it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
   it.effect("sends image bytes as native image content alongside the user prompt", () =>
     Effect.gen(function* () {
@@ -285,6 +296,223 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
       expect(prompt).toEqual([
         { type: "text", text: "Explain this image." },
         { type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
+      ]);
+    }),
+  );
+
+  it.effect("fits exactly 16 MiB of base64 audio and sends one more raw byte by path", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const audio = { ...textAttachment, name: "recording.wav", mimeType: "audio/wav" };
+      const { filePath } = yield* fixture.write(audio, "");
+      const input = {
+        input: undefined,
+        attachments: [audio],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { audio: true },
+      };
+      yield* fixture.fs.truncate(filePath, 12 * 1024 * 1024);
+      const [block] = yield* buildAntigravityPrompt(input);
+      expect(block?.type === "audio" && block.data.length).toBe(16 * 1024 * 1024);
+
+      yield* fixture.fs.truncate(filePath, 12 * 1024 * 1024 + 1);
+      const byPath = yield* buildAntigravityPrompt(input).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fixture.fs,
+          stream: () => Stream.die("Audio over budget must stay on disk"),
+        }),
+      );
+      expect(byPath).toEqual([
+        { type: "text", text: expect.stringContaining(`Use read_file on ${filePath}`) },
+      ]);
+    }),
+  );
+
+  it.effect("counts padding per block and leaves room for smaller attachments after a miss", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const audio = { ...textAttachment, name: "voice.m4a", mimeType: "audio/mp4" };
+      const { filePath } = yield* fixture.write(audio, "abcd");
+      const image = yield* fixture.write(imageAttachment, "a");
+      const prompt = yield* buildAntigravityPrompt({
+        input: "Compare.",
+        attachments: [imageAttachment, audio, imageAttachment, imageAttachment],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { image: true, audio: true },
+        remainingInlineMediaBytes: 8,
+      });
+      expect(prompt).toEqual([
+        { type: "text", text: "Compare." },
+        { type: "image", data: "YQ==", mimeType: "image/png" },
+        { type: "text", text: expect.stringContaining(`Use read_file on ${filePath}`) },
+        { type: "image", data: "YQ==", mimeType: "image/png" },
+        { type: "text", text: expect.stringContaining(`Use read_file on ${image.filePath}`) },
+      ]);
+    }),
+  );
+
+  it.effect("checks the encoded size again when a file grows after stat", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const image = yield* fixture.write(imageAttachment, "a");
+      const prompt = yield* buildAntigravityPrompt({
+        input: undefined,
+        attachments: [imageAttachment],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { image: true },
+        remainingInlineMediaBytes: 4,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fixture.fs,
+          stat: (path) =>
+            fixture.fs.stat(path).pipe(Effect.tap(() => fixture.fs.writeFileString(path, "abcd"))),
+        }),
+      );
+      expect(prompt).toEqual([
+        { type: "text", text: expect.stringContaining(`Use read_file on ${image.filePath}`) },
+      ]);
+    }),
+  );
+
+  it.effect("uses original paths without reading or converting media when no budget remains", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const audio = { ...textAttachment, name: "voice.m4a", mimeType: "audio/mp4" };
+      const voice = yield* fixture.write(audio, "a");
+      const screen = yield* fixture.write(imageAttachment, screenshot());
+      const prompt = yield* buildAntigravityPrompt({
+        input: undefined,
+        attachments: [audio, imageAttachment],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { image: true, audio: false },
+        remainingInlineMediaBytes: 0,
+        mediaSpawner: { exitCode: () => Effect.die("Exhausted sessions skip FFmpeg") },
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fixture.fs,
+          stream: () => Stream.die("Exhausted sessions must not read media"),
+        }),
+      );
+      expect(prompt).toEqual([
+        { type: "resource_link", uri: voice.uri, name: audio.name, mimeType: audio.mimeType },
+        { type: "text", text: expect.stringContaining(`Use read_file on ${voice.filePath}`) },
+        { type: "text", text: expect.stringContaining(`Use read_file on ${screen.filePath}`) },
+      ]);
+    }),
+  );
+
+  it.effect("fits a smaller lossless WebP and audio without rewriting the saved screenshot", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const png = screenshot();
+      const original = yield* fixture.write(imageAttachment, png);
+      const audio = { ...textAttachment, name: "voice.wav", mimeType: "audio/wav" };
+      yield* fixture.write(audio, "a");
+      const data = losslessWebp.toString("base64");
+      let output = "";
+      const prompt = yield* buildAntigravityPrompt({
+        input: undefined,
+        attachments: [imageAttachment, audio],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { image: true, audio: true },
+        remainingInlineMediaBytes: data.length + 4,
+        mediaSpawner: {
+          exitCode: (command) =>
+            Effect.gen(function* () {
+              if (command._tag !== "StandardCommand") return yield* Effect.die("Expected FFmpeg");
+              expect(command.command).toBe("ffmpeg");
+              expect(command.args.join(" ")).toContain("-c:v libwebp -pix_fmt bgra -lossless 1");
+              output = command.args.at(-1)!;
+              yield* fixture.fs.writeFile(output, losslessWebp);
+              return ChildProcessSpawner.ExitCode(0);
+            }),
+        },
+      });
+      expect(prompt).toEqual([
+        { type: "image", mimeType: "image/webp", data },
+        { type: "audio", mimeType: "audio/wav", data: "YQ==" },
+      ]);
+      expect(yield* fixture.fs.exists(output)).toBe(false);
+      expect(png.equals(yield* fixture.fs.readFile(original.filePath))).toBe(true);
+    }),
+  );
+
+  it.effect.each(["unavailable", "missing", "larger", "lossy", "resized", "truncated"])(
+    "keeps the original PNG when WebP is %s",
+    (result) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeAttachmentFixture();
+        const png = screenshot();
+        yield* fixture.write(imageAttachment, png);
+        const [block] = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [imageAttachment],
+          attachmentsDir: fixture.attachmentsDir,
+          promptCapabilities: { image: true },
+          mediaSpawner: {
+            exitCode: (command) =>
+              Effect.gen(function* () {
+                if (command._tag !== "StandardCommand") return yield* Effect.die("Expected FFmpeg");
+                if (result === "unavailable") return ChildProcessSpawner.ExitCode(1);
+                if (result === "missing") return ChildProcessSpawner.ExitCode(0);
+                const output = Buffer.from(losslessWebp);
+                if (result === "lossy") output.write("VP8 ", 12);
+                if (result === "resized") output[21] = 1;
+                const dest = command.args.at(-1)!;
+                yield* fixture.fs.writeFile(dest, output);
+                if (result === "larger") yield* fixture.fs.truncate(dest, png.length + 1);
+                if (result === "truncated") yield* fixture.fs.truncate(dest, output.length - 1);
+                return ChildProcessSpawner.ExitCode(0);
+              }),
+          },
+        });
+        expect(block?.type === "image" && block.mimeType).toBe("image/png");
+        expect(block?.type === "image" && block.data === png.toString("base64")).toBe(true);
+      }),
+  );
+
+  it.effect.each(["animation", "16-bit", "profile", "custom gamma", "huge dimensions"])(
+    "skips WebP for a PNG with %s",
+    (kind) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeAttachmentFixture();
+        const png = screenshot();
+        if (kind === "animation") png.write("acTL", 37);
+        if (kind === "16-bit") png[24] = 16;
+        if (kind === "profile") png.write("iCCP", 37);
+        if (kind === "custom gamma") png.write("gAMA", 37);
+        if (kind === "huge dimensions") png.writeUInt32BE(30_000_000, 16);
+        yield* fixture.write(imageAttachment, png);
+        const [block] = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [imageAttachment],
+          attachmentsDir: fixture.attachmentsDir,
+          promptCapabilities: { image: true },
+          mediaSpawner: { exitCode: () => Effect.die("This PNG must not be converted") },
+        });
+        expect(block?.type === "image" && block.mimeType).toBe("image/png");
+      }),
+  );
+
+  it.effect("bounds a stalled encoder and falls back to read_file if the PNG cannot fit", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const original = yield* fixture.write(imageAttachment, screenshot());
+      const started = yield* Deferred.make<void>();
+      const build = yield* buildAntigravityPrompt({
+        input: undefined,
+        attachments: [imageAttachment],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { image: true },
+        remainingInlineMediaBytes: 1024,
+        mediaSpawner: {
+          exitCode: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+        },
+      }).pipe(Effect.forkScoped);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(build)).toEqual([
+        { type: "text", text: expect.stringContaining(`Use read_file on ${original.filePath}`) },
       ]);
     }),
   );
@@ -681,6 +909,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         input: "Read this attachment.",
         attachments: [imageAttachment],
         attachmentsDir: fixture.attachmentsDir,
+        remainingInlineMediaBytes: 0,
         promptCapabilities: { image: true, audio: true, embeddedContext: true },
       }).pipe(Effect.flip);
       expect(error).toMatchObject({
@@ -818,6 +1047,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         input: "Read this image.",
         attachments: [imageAttachment],
         attachmentsDir: fixture.attachmentsDir,
+        remainingInlineMediaBytes: 0,
         promptCapabilities: { image: true, audio: true, embeddedContext: true },
       }).pipe(Effect.flip);
 

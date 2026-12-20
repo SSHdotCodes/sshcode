@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -13,12 +14,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 
-import { createModelCapabilities } from "@t3tools/shared/model";
+import { createModelCapabilities, reportedContextWindow } from "@t3tools/shared/model";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import {
   buildServerProvider,
   COMPACT_SLASH_COMMAND,
   nonEmptyTrimmed,
+  PROVIDER_STAT_CACHE_MAX_AGE_MS,
   providerModelsFromSettings,
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
@@ -217,6 +219,7 @@ function openCodeCapabilitiesForModel(input: {
       : { id: agent.name, label: titleCaseSlug(agent.name) },
   );
   return createModelCapabilities({
+    contextWindow: reportedContextWindow(input.model),
     optionDescriptors: [
       ...variantDescriptors(variantValues, configuredOpenCodeEffort(input.model.options)),
       ...(agentOptions.length > 0
@@ -377,6 +380,7 @@ export const makePendingOpenCodeProvider = (
 
 /** One model an OpenCode 2 server lists, as the status check reads it. */
 export interface OpenCode2Model {
+  readonly contextWindow?: number | undefined;
   readonly providerID: string;
   readonly id: string;
   readonly name: string;
@@ -467,16 +471,42 @@ const LAST_LOADED_KEYS = 8;
  * instead of reporting an old list as just checked. `key` names the instance
  * the list belongs to.
  */
+export const OPENCODE_2_CATALOG_CACHE_MAX_AGE_MS = PROVIDER_STAT_CACHE_MAX_AGE_MS;
+
 export const makeOpenCode2ModelLoader = <E>(
   list: Effect.Effect<ReadonlyArray<OpenCode2Model>, E>,
-  options?: { readonly key?: string },
+  options?: {
+    readonly key?: string;
+    readonly statKey?: Effect.Effect<string | null>;
+    readonly maxAgeMs?: number;
+  },
 ) =>
   Effect.sync(() => {
     const key = options?.key;
+    const maxAgeMs = options?.maxAgeMs ?? OPENCODE_2_CATALOG_CACHE_MAX_AGE_MS;
     let lastLoaded: ReadonlyArray<OpenCode2Model> =
       key === undefined ? [] : (lastLoadedByKey.get(key) ?? []);
-    const loaded = (models: ReadonlyArray<OpenCode2Model>): OpenCode2ModelList => {
+    let cachedFresh:
+      | {
+          readonly fingerprint: string;
+          readonly loadedAt: number;
+          readonly models: ReadonlyArray<OpenCode2Model>;
+        }
+      | undefined;
+    const rememberFresh = (
+      fingerprint: string | null,
+      loadedAt: number,
+      models: ReadonlyArray<OpenCode2Model>,
+    ) => {
+      cachedFresh = fingerprint !== null ? { fingerprint, loadedAt, models } : undefined;
+    };
+    const loaded = (
+      models: ReadonlyArray<OpenCode2Model>,
+      fingerprint: string | null,
+      loadedAt: number,
+    ): OpenCode2ModelList => {
       lastLoaded = models;
+      rememberFresh(fingerprint, loadedAt, models);
       if (key !== undefined) {
         lastLoadedByKey.delete(key);
         lastLoadedByKey.set(key, models);
@@ -488,6 +518,16 @@ export const makeOpenCode2ModelLoader = <E>(
     };
     const remembered = (): OpenCode2ModelList => ({ models: lastLoaded, fresh: false });
     return Effect.gen(function* () {
+      const fingerprint = options?.statKey ? yield* options.statKey : null;
+      const now = yield* Clock.currentTimeMillis;
+      if (
+        fingerprint !== null &&
+        cachedFresh !== undefined &&
+        cachedFresh.fingerprint === fingerprint &&
+        now - cachedFresh.loadedAt < maxAgeMs
+      ) {
+        return { models: cachedFresh.models, fresh: true } satisfies OpenCode2ModelList;
+      }
       const read = Effect.exit(
         list.pipe(
           Effect.timeoutOption(OPENCODE_2_FIRST_ANSWER_TIMEOUT),
@@ -520,7 +560,7 @@ export const makeOpenCode2ModelLoader = <E>(
         return remembered();
       }
       if (first.value._tag === "None") return remembered();
-      if (first.value.value.length > 0) return loaded(first.value.value);
+      if (first.value.value.length > 0) return loaded(first.value.value, fingerprint, now);
       const later = yield* list.pipe(
         Effect.repeat({
           until: (models) => models.length > 0,
@@ -529,9 +569,13 @@ export const makeOpenCode2ModelLoader = <E>(
         Effect.timeoutOption(OPENCODE_2_CATALOG_WAIT),
         Effect.orElseSucceed(() => Option.none<ReadonlyArray<OpenCode2Model>>()),
       );
-      if (later._tag === "Some" && later.value.length > 0) return loaded(later.value);
+      if (later._tag === "Some" && later.value.length > 0) {
+        return loaded(later.value, fingerprint, now);
+      }
       // It answered and lists nothing: fresh if it never listed anything.
-      return lastLoaded.length > 0 ? remembered() : { models: [], fresh: true };
+      if (lastLoaded.length > 0) return remembered();
+      rememberFresh(fingerprint, now, []);
+      return { models: [], fresh: true };
     }).pipe(
       Effect.timeoutOrElse({
         duration: OPENCODE_2_COLD_START_DEADLINE,
@@ -627,6 +671,7 @@ function openCode2ModelCapabilities(model: OpenCode2Model): ModelCapabilities {
   const variants = model.variants.map(({ id }) => id);
   const isSwitch = variants.includes("thinking");
   return createModelCapabilities({
+    contextWindow: model.contextWindow,
     optionDescriptors: isSwitch
       ? variantDescriptors(
           variants.filter((id) => Object.hasOwn(THINKING_SWITCH_VARIANTS, id)),

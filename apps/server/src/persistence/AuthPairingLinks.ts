@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- One-way comparison at the SQL boundary.
+import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -123,8 +125,37 @@ function toPersistenceSqlOrDecodeError(
 }
 
 /** @public Service construction is part of the canonical Effect module API. */
+// Only the issuing client sees the pairing secret. Always digest caller
+// input, even if it looks like a stored identifier. A copied database row
+// is not a valid credential.
+export function pairingDigest(code: string) {
+  return (
+    "pair:v1:" +
+    NodeCrypto.createHash("sha256").update("sshcode/pairing/v1\0").update(code).digest("hex")
+  );
+}
+
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  // Preserve pending codes across upgrades, including hand-entered and
+  // device-bound grants. Do not put the legacy value in a query parameter.
+  const legacy = yield* sql<{ id: string; credential: string }>`
+    SELECT id, credential FROM auth_pairing_links WHERE credential NOT GLOB 'pair:v1:*'
+  `.pipe(Effect.orDie);
+  if (legacy.length) {
+    yield* sql
+      .withTransaction(
+        Effect.forEach(
+          legacy,
+          (row) => sql`
+      UPDATE auth_pairing_links SET credential = ${pairingDigest(row.credential)}
+      WHERE id = ${row.id} AND credential NOT GLOB 'pair:v1:*'
+    `,
+          { discard: true },
+        ),
+      )
+      .pipe(Effect.orDie);
+  }
 
   const createPairingLinkRow = SqlSchema.void({
     Request: CreateAuthPairingLinkInput,
@@ -181,8 +212,12 @@ export const make = Effect.gen(function* () {
           AND consumed_at IS NULL
           AND expires_at > ${now}
           AND (
-            proof_key_thumbprint IS NULL
-            OR proof_key_thumbprint = ${proofKeyThumbprint}
+            (proof_key_thumbprint IS NULL AND subject <> 'cloud-connect')
+            OR (
+              proof_key_thumbprint IS NOT NULL
+              AND trim(proof_key_thumbprint) <> ''
+              AND proof_key_thumbprint = ${proofKeyThumbprint}
+            )
           )
           AND (${requestedScopes === undefined ? 1 : 0} OR EXISTS (
             SELECT 1
@@ -227,6 +262,10 @@ export const make = Effect.gen(function* () {
         WHERE revoked_at IS NULL
           AND consumed_at IS NULL
           AND expires_at > ${now}
+          AND NOT (
+            subject = 'cloud-connect'
+            AND (proof_key_thumbprint IS NULL OR trim(proof_key_thumbprint) = '')
+          )
         ORDER BY created_at DESC, id DESC
       `,
   });
@@ -268,7 +307,7 @@ export const make = Effect.gen(function* () {
   });
 
   const create: AuthPairingLinkRepository["Service"]["create"] = (input) =>
-    createPairingLinkRow(input).pipe(
+    createPairingLinkRow({ ...input, credential: pairingDigest(input.credential) }).pipe(
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.create:query",
@@ -279,7 +318,7 @@ export const make = Effect.gen(function* () {
     );
 
   const consumeAvailable: AuthPairingLinkRepository["Service"]["consumeAvailable"] = (input) =>
-    consumeAvailablePairingLinkRow(input).pipe(
+    consumeAvailablePairingLinkRow({ ...input, credential: pairingDigest(input.credential) }).pipe(
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.consumeAvailable:query",
@@ -340,7 +379,7 @@ export const make = Effect.gen(function* () {
     );
 
   const getByCredential: AuthPairingLinkRepository["Service"]["getByCredential"] = (input) =>
-    getPairingLinkRowByCredential(input).pipe(
+    getPairingLinkRowByCredential({ ...input, credential: pairingDigest(input.credential) }).pipe(
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.getByCredential:query",

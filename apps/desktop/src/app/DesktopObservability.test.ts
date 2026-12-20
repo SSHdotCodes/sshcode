@@ -1,5 +1,6 @@
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -687,4 +688,41 @@ describe("DesktopObservability", () => {
       ),
     );
   });
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "creates log directories and log files with user-private POSIX permissions",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-observability-mode-",
+        });
+        const layerEnvironment = layerEnvironmentFor(baseDir);
+        const { logDir, logPath } = yield* Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          return {
+            logDir: environment.logDir,
+            logPath: environment.path.join(environment.logDir, "server-child.log"),
+          };
+        }).pipe(Effect.provide(layerEnvironment));
+
+        yield* Effect.gen(function* () {
+          const factory = yield* DesktopObservability.DesktopBackendOutputLogFactory;
+          const outputLog = yield* factory.forInstance("primary");
+          yield* outputLog.beginSession({ details: "pid=1" });
+          yield* outputLog.writeOutputChunk("stdout", new TextEncoder().encode("line\n"));
+          yield* outputLog.persistFailure({ details: "code=1" });
+        }).pipe(
+          Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(layerEnvironment))),
+        );
+
+        const dirInfo = yield* fileSystem.stat(logDir);
+        const fileInfo = yield* fileSystem.stat(logPath);
+        assert.equal(dirInfo.mode & 0o777, 0o700);
+        assert.equal(fileInfo.mode & 0o777, 0o600);
+      }).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici)),
+        Effect.scoped,
+      ),
+  );
 });

@@ -1,5 +1,5 @@
 import { useNavigation } from "@react-navigation/native";
-import { use, useCallback, useMemo } from "react";
+import { use, useCallback, useEffect, useMemo } from "react";
 import { Platform, View, useWindowDimensions } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import {
@@ -17,6 +17,7 @@ import {
   useNativeLayoutMetrics,
 } from "../../native/native-layout-metrics";
 import { HomeRouteScreen } from "../home/HomeRouteScreen";
+import { markLaunchHomeRoutePainted } from "../home/home-launch-splash";
 import { useChatSearchHistory } from "../home/useChatSearchHistory";
 import { dispatchHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { WorkspaceConnectionTitle } from "../home/WorkspaceConnectionTitle";
@@ -216,6 +217,8 @@ function WorkspaceRootContent() {
 export function WorkspaceRootScreen() {
   const { layout } = useAdaptiveWorkspaceLayout();
   const workspace = useWorkspaceTabs();
+  // Runs after Home's own effects, which hold the splash while its rows lay out.
+  useEffect(markLaunchHomeRoutePainted, []);
   return Platform.OS === "android" && layout.usesSplitView ? (
     <HomeRouteScreen />
   ) : workspace ? (

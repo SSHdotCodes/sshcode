@@ -41,6 +41,7 @@ const claude = provider("claudeAgent", "claudeAgent", [
 ]);
 const grok = provider("grok_grok_build", "grok", [{ slug: "grok-4.7", name: "Grok 4.7" }]);
 const kimi = provider("kimi", "acp", [{ slug: "kimi-k3", name: "Kimi K3" }]);
+const workstation = provider("workstation_opencode", "opencode", [{ slug: "workstation-1", name: "Workstation 1" }]);
 
 const settings = {
   ...DEFAULT_UNIFIED_SETTINGS,
@@ -49,6 +50,11 @@ const settings = {
     ...DEFAULT_UNIFIED_SETTINGS.providerInstances,
     grok_grok_build: { driver: ProviderDriverKind.make("grok"), enabled: true, config: {} },
     kimi: { driver: ProviderDriverKind.make("acp"), config: {} },
+    workstation_opencode: {
+      driver: ProviderDriverKind.make("opencode"),
+      enabled: true,
+      config: {},
+    },
     claudeAgent_work: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
   },
 };
@@ -244,6 +250,7 @@ describe("continueOnModelCandidates", () => {
     const candidates = continueOnModelCandidates({
       providers: [
         claude,
+        workstation,
         { ...grok, enabled: false },
         { ...kimi, status: "error" },
         {
@@ -258,7 +265,24 @@ describe("continueOnModelCandidates", () => {
       settings,
       failedInstanceId: ProviderInstanceId.make("claudeAgent"),
     });
-    expect(candidates).toEqual([]);
+    expect(candidates.map((candidate) => [candidate.instanceId, candidate.model])).toEqual([
+      ["workstation_opencode", "workstation-1"],
+    ]);
+  });
+
+  it("skips both Workstation and Codex when their last runs failed", () => {
+    const recentFailure = {
+      kind: "provider_error",
+      message: "Model failed to start",
+      occurredAt: "2026-11-04T00:00:00.000Z",
+    } as const;
+    const candidates = continueOnModelCandidates({
+      providers: [claude, { ...workstation, recentFailure }, { ...codex, recentFailure }, grok],
+      settings,
+      failedInstanceId: claude.instanceId,
+      now: Date.parse(recentFailure.occurredAt),
+    });
+    expect(candidates.map((candidate) => candidate.instanceId)).toEqual([grok.instanceId]);
   });
 });
 
@@ -376,6 +400,22 @@ describe("resolveContinueOnModelDispatch", () => {
         },
       } as never,
     ]);
+    const onDefault = resolveContinueOnModelDispatch({
+      providers: [target],
+      candidate: {
+        instanceId: target.instanceId,
+        model: "claude-opus-5-5",
+        label: "Max 2",
+        providerLabel: "Max 2",
+      },
+      rememberedOptions: undefined,
+      interactionMode: "plan",
+      planModeEnabled: true,
+    });
+    expect(onDefault.modelSelection).toEqual({
+      instanceId: target.instanceId,
+      model: "claude-opus-5-5",
+    });
     const dispatch = resolveContinueOnModelDispatch({
       providers: [target],
       candidate: {

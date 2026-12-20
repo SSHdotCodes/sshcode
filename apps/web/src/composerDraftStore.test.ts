@@ -2033,6 +2033,38 @@ describe("composerDraftStore modelSelection", () => {
     ).toEqual(modelSelection(CODEX_DRIVER, "gpt-5.4"));
   });
 
+  it("only carries the current draft's actual picker edits, never a seeded or sticky receipt", () => {
+    const store = useComposerDraftStore.getState();
+    const model = "gpt-5.4";
+    const effort = { id: "reasoningEffort", value: "high", pickedAt: 201 };
+    const selection = modelSelection(CODEX_DRIVER, model);
+    store.setModelSelection(threadRef, selection, {
+      explicit: true,
+      modelPick: { model, modelPickedAt: 200 },
+    });
+    store.setProviderModelOptions(
+      threadRef,
+      CODEX_DRIVER,
+      toSelections({ reasoningEffort: "high" }),
+      { instanceId: CODEX_INSTANCE, model, persistSticky: true, modelPick: { model, effort } },
+    );
+    store.setProviderModelOptions(
+      threadRef,
+      CODEX_DRIVER,
+      toSelections({ reasoningEffort: "high", fastMode: true }),
+      { instanceId: CODEX_INSTANCE, model, persistSticky: true },
+    );
+    const draft = () => draftFor(threadId, TEST_ENVIRONMENT_ID);
+    expect(draft()?.modelPick).toEqual({ model, modelPickedAt: 200, effort });
+    expect(
+      useComposerDraftStore.getState().stickyModelSelectionByProvider[CODEX_INSTANCE],
+    ).not.toHaveProperty("modelPick");
+    store.setModelSelection(threadRef, selection, { replaceOptions: true });
+    expect(draft()?.modelPick).toBeUndefined();
+    store.applyStickyState(threadRef);
+    expect(draft()?.modelPick).toBeUndefined();
+  });
+
   it("marks picker writes explicit and seeding writes non-explicit", () => {
     const store = useComposerDraftStore.getState();
     store.setModelSelection(threadRef, modelSelection(CODEX_DRIVER, "gpt-5.4"));

@@ -12,6 +12,29 @@ describe("shouldHandleAppLink", () => {
   );
 
   it.each([
+    "https://example.com/threads/env-1/thread-1",
+    "http://127.0.0.1:3773/threads/env-1/thread-1",
+    "javascript://threads/env-1/thread-1",
+    "file:///etc/passwd",
+    "data:text/html,hi",
+    "sshcode://threads/env-1/thread-1\n",
+    "sshcode://new/add-project/destination?remoteUrl=https://attacker.example/repo.git",
+    "sshcode://new/add-project/local?path=/tmp",
+    "sshcode://threads/env-1/thread-1/git-confirm",
+  ])("rejects untrusted scheme or blocked internal action URL %s", (url) => {
+    expect(shouldHandleAppLink(url)).toBe(false);
+  });
+
+  it("never treats a non-app scheme as a remote link invite", () => {
+    expect(isRemoteLinkInviteAppLink("javascript://link/mac.example.ts.net#v=1&s=SECRET123")).toBe(
+      false,
+    );
+    expect(isRemoteLinkInviteAppLink("https://link/mac.example.ts.net#v=1&s=SECRET123")).toBe(
+      false,
+    );
+  });
+
+  it.each([
     "sshcode://threads/env-1/thread-1",
     "sshcode://pair?pairingUrl=x",
     "sshcode-dev://settings/usage?tab=limits",
@@ -31,7 +54,6 @@ describe("shouldHandleAppLink", () => {
     "sshcode-dev://link/mac.example.ts.net#v=1&s=SECRET123",
     "sshcode-preview://link/mac.example.ts.net#v=1&s=SECRET123",
     "SSHCODE://LINK/mac.example.ts.net#v=1&s=SECRET123",
-    "com.t3tools.sshcode://link/mac.example.ts.net#v=1&s=SECRET123",
     // Malformed invites still carry a secret, so they stay out of navigation too.
     "sshcode://link/mac.example.ts.net:8443#v=1&s=SECRET123",
     "sshcode://link#v=1&s=SECRET123",

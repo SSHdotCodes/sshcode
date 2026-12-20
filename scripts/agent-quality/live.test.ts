@@ -17,6 +17,7 @@ let path: string;
 let db: NodeSqlite.DatabaseSync;
 
 const schema = `
+CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,payload_json TEXT);
 CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,stream_id TEXT,occurred_at TEXT,application_event_version INTEGER,aggregate_kind TEXT);
 CREATE INDEX idx_orchestration_events_application_sequence ON orchestration_events(application_event_version,sequence);
 CREATE TABLE orchestration_v2_projection_subagents(subagent_id TEXT PRIMARY KEY,thread_id TEXT,provider TEXT,provider_thread_id TEXT,child_thread_id TEXT,origin TEXT,status TEXT,started_at TEXT,completed_at TEXT,payload_json TEXT);
@@ -173,6 +174,65 @@ const read = (options: LiveReportOptions = {}) =>
   readLiveReport({ dbPath: path, now: NOW, ...options });
 
 describe("live delegated-task metrics", () => {
+  it("attributes only an original run proven by the parent and fork node, without a follow-up id", () => {
+    const putThread = db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?,?)");
+    for (const id of ["owned", "other-parent", "other-node", "other-run", "reused", "remote"]) {
+      task(id);
+      putThread.run(
+        "child-" + id,
+        JSON.stringify({
+          lineage: {
+            relationshipToParent: "subagent",
+            parentThreadId: id === "other-parent" ? "other" : "parent",
+            ...(id === "remote" ? { parentEnvironmentId: "remote" } : {}),
+          },
+          forkedFrom: { type: "node", nodeId: id === "other-node" ? "other" : id },
+        }),
+      );
+      const initial = run(id, id === "other-run" ? 2 : 1, { tokens: 34 });
+      db.prepare(
+        "UPDATE orchestration_v2_projection_runs SET payload_json=json_remove(payload_json,'$.delegatedTaskId') WHERE run_id=?",
+      ).run(initial.runId);
+      if (id === "reused") {
+        const extra = run(id, 2, { tokens: 999 });
+        db.prepare(
+          "UPDATE orchestration_v2_projection_runs SET payload_json=json_remove(payload_json,'$.delegatedTaskId') WHERE run_id=?",
+        ).run(extra.runId);
+      }
+    }
+    const report = read();
+    expect(report.groups[0]!.tokens).toEqual({ known: 1, unknown: 5, median: 34, p90: 34 });
+    expect(
+      report.queryPlans.find((plan) => plan.query === "original-task-owner")?.details[0],
+    ).toContain("SEARCH");
+    expect(JSON.stringify(report)).not.toContain(SECRET);
+  });
+
+  it("counts app tools recorded under their native t3-code name without counting shell commands", () => {
+    task("m");
+    const initial = run("m");
+    item(initial.runId, 16, "dynamic_tool", "completed", {
+      toolName: "t3-code.task_status",
+      input: SECRET,
+    });
+    item(initial.runId, 17, "dynamic_tool", "failed", { toolName: "t3-code.task_status" });
+    item(initial.runId, 18, "dynamic_tool", "completed", { toolName: "t3-codeXtask_status" });
+    expect(read().groups[0]!.mcpErrors).toEqual([
+      { tool: "t3-code.task_status", errors: 1, denominator: 2, unknown: 0, rate: 0.5 },
+    ]);
+  });
+
+  it("keeps unrelated command logs out of the parse budget without dropping them from partition counts", () => {
+    task("many");
+    const r = run("many");
+    for (let i = 20; i < 40; i++)
+      item(r.runId, i, "command_execution", "completed", { output: SECRET.repeat(300) });
+    const result = read({ maxTotalPayloadBytes: 8192 });
+    expect(result.coverage.skippedPayloads).toBe(0);
+    expect(result.groups[0]?.tokens.known).toBe(1);
+    expect(read({ maxRowsPerQuery: 20 }).coverage.capped).toBe(true);
+  });
+
   it("computes median/p90, separates models, and reports daily completion trends without bodies", () => {
     for (let i = 1; i <= 10; i++) {
       task(`t${i}`);

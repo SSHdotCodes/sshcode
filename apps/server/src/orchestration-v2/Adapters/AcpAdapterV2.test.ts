@@ -3077,8 +3077,12 @@ describe("AcpAdapterV2", () => {
         // The agent MCP surface serves no preview tools.
         assert.notInclude(firstDefault.prompt, "SSHCode collaborative browser");
         assert.include(firstDefault.prompt, "SSHCode orchestration");
-        assert.include(firstDefault.prompt, isSubagent ? "You are a subagent" : "you lead");
-        if (isSubagent) assert.notInclude(firstDefault.prompt, "you lead");
+        assert.include(
+          firstDefault.prompt,
+          isSubagent ? "You are a subagent" : "The user picked your model to lead",
+        );
+        if (isSubagent)
+          assert.notInclude(firstDefault.prompt, "The user picked your model to lead");
         assert.include(firstDefault.prompt, "<runtime_info>");
         assert.notInclude(
           firstDefault.methods,

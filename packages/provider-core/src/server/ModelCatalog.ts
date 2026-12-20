@@ -22,6 +22,7 @@ import type { ServerProviderDraft } from "./snapshotProbe.ts";
 export interface ProviderCatalogModel {
   readonly slug: string;
   readonly name: string;
+  readonly releasedAt?: string;
   readonly shortName?: string;
   readonly subProvider?: string;
   readonly aliases?: ReadonlyArray<string>;
@@ -67,6 +68,7 @@ export const catalogServerModel = (
 ): ServerProviderModel => ({
   slug: entry.slug,
   name: entry.name,
+  ...(entry.releasedAt ? { releasedAt: entry.releasedAt } : {}),
   ...(entry.shortName ? { shortName: entry.shortName } : {}),
   ...(entry.subProvider ? { subProvider: entry.subProvider } : {}),
   ...(entry.aliases ? { aliases: entry.aliases } : {}),
@@ -103,10 +105,14 @@ export function classifyCatalogModels(
     const entry =
       catalog?.models.find((candidate) => candidate.slug === model.slug) ??
       catalog?.models.find((candidate) => candidate.slug === familyOf(matching, model.slug));
-    if (entry?.status === "legacy") return model.isLegacy ? model : { ...model, isLegacy: true };
-    if (!model.isLegacy) return model;
-    const { isLegacy: _isLegacy, ...rest } = model;
-    return rest;
+    const isLegacy = entry?.status === "legacy";
+    if (!!model.isLegacy === isLegacy && model.releasedAt === entry?.releasedAt) return model;
+    const { isLegacy: _isLegacy, releasedAt: _releasedAt, ...rest } = model;
+    return {
+      ...rest,
+      ...(isLegacy ? { isLegacy: true } : {}),
+      ...(entry?.releasedAt ? { releasedAt: entry.releasedAt } : {}),
+    };
   });
 }
 

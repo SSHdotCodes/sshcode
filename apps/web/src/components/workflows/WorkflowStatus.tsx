@@ -363,6 +363,7 @@ export function ModelChip({
   return (
     <span className={cn("inline-flex min-w-0 items-center gap-1.5", className)}>
       <ProviderInstanceIcon
+        model={description.model}
         driverKind={description.driverKind}
         displayName={description.instanceName}
         className="size-4"

@@ -61,13 +61,16 @@ describe("DesktopIpc", () => {
           },
         }),
       );
-      const frame = {};
+      const frame = { url: "t3code://app/" };
       const contents = { id: 7, mainFrame: frame, isDestroyed: () => false };
       const sender = { sender: contents, senderFrame: frame };
-      yield* ipc.registerWindow({
-        webContents: contents as Electron.WebContents,
-        isDestroyed: () => false,
-      });
+      yield* ipc.registerWindow(
+        {
+          webContents: contents as Electron.WebContents,
+          isDestroyed: () => false,
+        },
+        { allowedOriginUrl: "t3code://app/" },
+      );
       let received: DesktopIpc.DesktopIpcInvokeEvent | undefined;
 
       yield* Effect.scoped(
@@ -114,14 +117,14 @@ describe("DesktopIpc", () => {
 });
 
 it.effect(
-  "denies privileged invoke and sync IPC from foreign contents, subframes and destroyed windows",
+  "denies privileged invoke, sync, and trusted checks from foreign contents, subframes, untrusted origins, and destroyed windows",
   () =>
     Effect.gen(function* () {
       let invoke: DesktopIpc.DesktopIpcHandleListener | undefined;
       let sync: DesktopIpc.DesktopIpcSyncListener | undefined;
       let calls = 0;
       let destroyed = false;
-      const frame = {};
+      const frame = { url: "t3code://app/chat", isDestroyed: () => false };
       const contents = { id: 1, mainFrame: frame, isDestroyed: () => false };
       const ipc = DesktopIpc.make(
         makeIpcMain({
@@ -133,22 +136,27 @@ it.effect(
           },
         }),
       );
-      yield* ipc.registerWindow({
-        webContents: contents as Electron.WebContents,
-        isDestroyed: () => destroyed,
-      });
+      yield* ipc.registerWindow(
+        {
+          webContents: contents as Electron.WebContents,
+          isDestroyed: () => destroyed,
+        },
+        { allowedOriginUrl: "t3code://app/" },
+      );
       yield* ipc.handle({ channel: "invoke", handler: () => Effect.sync(() => ++calls) });
       yield* ipc.handleSync({ channel: "sync", handler: () => Effect.sync(() => ++calls) });
       const valid = { sender: contents, senderFrame: frame };
+      assert.isTrue(ipc.isTrustedEvent(valid));
       assert.equal(yield* Effect.promise(async () => invoke!(valid, undefined)), 1);
       const validSync = { ...valid, returnValue: undefined as unknown };
       sync!(validSync);
       assert.equal(validSync.returnValue, 2);
       for (const event of [
         { sender: { id: 1 }, senderFrame: frame },
-        { sender: contents, senderFrame: {} },
+        { sender: contents, senderFrame: { url: "t3code://app/chat" } },
         { sender: contents },
       ]) {
+        assert.isFalse(ipc.isTrustedEvent(event));
         yield* Effect.promise(() =>
           Promise.resolve(invoke!(event, undefined)).then(
             () => assert.fail("untrusted invoke succeeded"),
@@ -159,7 +167,33 @@ it.effect(
         sync!(syncEvent);
         assert.isUndefined(syncEvent.returnValue);
       }
+
+      // Main frame navigated to an untrusted URL (including opaque-origin schemes and dev scheme).
+      for (const untrustedUrl of [
+        "https://evil.example/",
+        "file:///etc/passwd",
+        "data:text/html,hi",
+        "javascript:void(0)",
+        "about:blank",
+        "t3code://evil/",
+        "t3code-dev://app/",
+      ]) {
+        frame.url = untrustedUrl;
+        assert.isFalse(ipc.isTrustedEvent(valid));
+        yield* Effect.promise(() =>
+          Promise.resolve(invoke!(valid, undefined)).then(
+            () => assert.fail(`untrusted origin invoke succeeded for ${untrustedUrl}`),
+            () => {},
+          ),
+        );
+        const syncEvent = { ...valid, returnValue: undefined as unknown };
+        sync!(syncEvent);
+        assert.isUndefined(syncEvent.returnValue);
+      }
+
+      frame.url = "t3code://app/chat";
       destroyed = true;
+      assert.isFalse(ipc.isTrustedEvent(valid));
       yield* Effect.promise(() =>
         Promise.resolve(invoke!(valid, undefined)).then(
           () => assert.fail("destroyed window invoked"),
@@ -167,5 +201,62 @@ it.effect(
         ),
       );
       assert.equal(calls, 2);
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "allows initial preload sync IPC only while the registered main frame is loading its trusted origin",
+  () =>
+    Effect.gen(function* () {
+      let sync: DesktopIpc.DesktopIpcSyncListener | undefined;
+      let loading = true;
+      let pendingUrl = "t3code://app/";
+      const frame = { url: "", isDestroyed: () => false };
+      const contents = {
+        id: 2,
+        mainFrame: frame,
+        isDestroyed: () => false,
+        isLoadingMainFrame: () => loading,
+        getURL: () => pendingUrl,
+      };
+      const ipc = DesktopIpc.make(
+        makeIpcMain({
+          on: (_, listener) => {
+            sync = listener;
+          },
+        }),
+      );
+      yield* ipc.registerWindow(
+        {
+          webContents: contents as unknown as Electron.WebContents,
+          isDestroyed: () => false,
+        },
+        { allowedOriginUrl: "t3code://app/" },
+      );
+      yield* ipc.handleSync({
+        channel: "desktop:take-legacy-local-storage",
+        handler: () => Effect.succeed({ theme: "dark" }),
+      });
+
+      const firstLoad = { sender: contents, senderFrame: frame, returnValue: undefined as unknown };
+      sync!(firstLoad);
+      assert.deepEqual(firstLoad.returnValue, { theme: "dark" });
+
+      // Denied once loading finishes with an uncommitted empty frame URL.
+      loading = false;
+      const idleEmpty = { sender: contents, senderFrame: frame, returnValue: undefined as unknown };
+      sync!(idleEmpty);
+      assert.isUndefined(idleEmpty.returnValue);
+
+      // Denied when loading an untrusted pending URL.
+      loading = true;
+      pendingUrl = "https://evil.example/";
+      const untrustedPending = {
+        sender: contents,
+        senderFrame: frame,
+        returnValue: undefined as unknown,
+      };
+      sync!(untrustedPending);
+      assert.isUndefined(untrustedPending.returnValue);
     }).pipe(Effect.scoped),
 );

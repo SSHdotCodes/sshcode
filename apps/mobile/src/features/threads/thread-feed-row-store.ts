@@ -86,7 +86,13 @@ export interface ThreadFeedRowVolatileSlice {
   readonly avatar: ReturnType<typeof discordAvatarIdentity> | undefined;
   readonly copiedRowId: string | null;
   readonly searchJumpHighlighted: boolean;
+  /** Which of this row's work rows are open; changes whenever `expandedWorkRows` does for it. */
   readonly expandedRowsKey: string;
+  /**
+   * The open work rows to render this row with. Equality checks `expandedRowsKey` instead, so an
+   * unrelated row's toggle keeps this slice; read only the keys that `expandedRowsKey` covers.
+   */
+  readonly expandedWorkRows: Readonly<Record<string, boolean>>;
   readonly userMessageExpanded: boolean;
   readonly isEditingUserMessage: boolean;
   readonly isDispatching: boolean;
@@ -138,6 +144,7 @@ export function selectRowVolatileSlice(
     copiedRowId,
     searchJumpHighlighted: state.searchJumpRowId === item.id,
     expandedRowsKey,
+    expandedWorkRows: state.expandedWorkRows,
     userMessageExpanded:
       isMessage &&
       item.message.role === "user" &&

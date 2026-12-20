@@ -7,7 +7,7 @@ import {
   type ServerProviderModel,
   type ServerProviderSlashCommand,
 } from "@t3tools/contracts";
-import { createModelCapabilities } from "@t3tools/shared/model";
+import { createModelCapabilities, reportedContextWindow } from "@t3tools/shared/model";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { unavailableGoogleLimits } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
@@ -35,6 +35,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 
 import { antigravityThinkingConfig } from "./acp/AntigravityAcpSupport.ts";
+import { antigravityCompaction } from "./modelCompaction.ts";
 import { agyUsageToLimits, type AgyUsageRead } from "./antigravityCliUsageLimits.ts";
 
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
@@ -140,10 +141,14 @@ export function buildAntigravityModelsFromSession(
     const baseName = entry.name.trim() ? entry.name : entry.value;
     const name = names.has(baseName) ? `${baseName} (${entry.value})` : baseName;
     names.add(baseName);
+    const window =
+      reportedContextWindow(entry) ??
+      reportedContextWindow(setup.models?.availableModels.find((m) => m.modelId === entry.value));
     const observed =
       authoritative && entry.value === currentValue
         ? (currentThinking ?? null)
         : thinkingLevels.get(entry.value);
+    const caps = observed === undefined ? null : thinkingCapabilities(observed);
     return [
       {
         slug: entry.value,
@@ -152,7 +157,15 @@ export function buildAntigravityModelsFromSession(
         ...(entry.value === defaultModel
           ? { isDefault: true, aliases: [ANTIGRAVITY_DEFAULT_MODEL] }
           : {}),
-        capabilities: observed === undefined ? null : thinkingCapabilities(observed),
+        capabilities: window
+          ? {
+              ...caps,
+              contextWindow: window,
+              ...(antigravityCompaction(window)
+                ? { compaction: antigravityCompaction(window) }
+                : {}),
+            }
+          : caps,
       },
     ];
   });

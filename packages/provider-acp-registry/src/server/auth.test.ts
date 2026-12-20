@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProviderInstanceId, type ProviderAuthState } from "@t3tools/contracts";
 import { AcpRegistrySettings } from "../settings.ts";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -556,4 +557,85 @@ it.effect("refreshes advertised methods after a registry version change without 
     assert.deepEqual(h.started, []);
     assert.deepEqual(h.closed, [1, 2]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "skips auth-method initialize for disabled instances and reuses seeded methods without spawning",
+  () =>
+    Effect.gen(function* () {
+      let disabledRuntimes = 0;
+      const disabledController = yield* makeAcpRegistryAuth({
+        instanceId: ProviderInstanceId.make("acp-disabled"),
+        settings: decodeSettings({ agentId: "test-agent", enabled: false }),
+        cwd: "/workspace",
+        environment: {},
+        onChanged: () => Effect.void,
+        makeRuntime: () =>
+          Effect.sync(() => {
+            disabledRuntimes += 1;
+            return {
+              initialize: () => Effect.die("must not initialize disabled instance"),
+              handleElicitation: () => Effect.void,
+              start: () => Effect.die("unused"),
+              logout: Effect.succeed({}),
+            };
+          }),
+      });
+      yield* disabledController.refreshMethods!;
+      assert.strictEqual(disabledRuntimes, 0);
+
+      let seededRuntimes = 0;
+      const seededController = yield* makeAcpRegistryAuth({
+        instanceId: ProviderInstanceId.make("acp-seeded"),
+        settings: decodeSettings({ source: "local", commandPath: "/local/agent" }),
+        cwd: "/workspace",
+        environment: {},
+        onChanged: () => Effect.void,
+        seededMethods: {
+          get: Clock.currentTimeMillis.pipe(
+            Effect.map((observedAt) => ({
+              version: null,
+              observedAt,
+              methods: [
+                { id: "browser", name: "Browser Seeded", description: null, type: "agent" },
+              ],
+            })),
+          ),
+          clear: Effect.void,
+        },
+        makeRuntime: () =>
+          Effect.sync(() => {
+            seededRuntimes += 1;
+            return {
+              initialize: () => Effect.die("should reuse seeded methods"),
+              handleElicitation: () => Effect.void,
+              start: () => Effect.die("unused"),
+              logout: Effect.succeed({}),
+            };
+          }),
+      }).pipe(
+        Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+          ...catalog,
+          inspect: () =>
+            Effect.succeed({
+              status: "ready",
+              agentId: "",
+              version: null,
+              distribution: "local",
+            }),
+        }),
+      );
+      const state = yield* seededController.subscribe("owner").pipe(
+        Stream.filter((value) => value.methods?.[0]?.name === "Browser Seeded"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      assert.strictEqual(state.methods?.[0]?.id, "browser");
+      yield* seededController.refreshMethods!;
+      assert.strictEqual(seededRuntimes, 0);
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+      Effect.provide(NodeServices.layer),
+    ),
 );

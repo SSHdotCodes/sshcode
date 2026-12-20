@@ -21,6 +21,7 @@ import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as DesktopSnapShot from "../../snapShot/DesktopSnapShot.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
+import { isTrustedMainFrameSender } from "../trustedOrigin.ts";
 
 class SnapShotIpcUnauthorizedSenderError extends Schema.TaggedError<SnapShotIpcUnauthorizedSenderError>()(
   "SnapShotIpcUnauthorizedSenderError",
@@ -34,11 +35,7 @@ class SnapShotIpcUnauthorizedSenderError extends Schema.TaggedError<SnapShotIpcU
 const ensureTrustedSnapShotSender = Effect.fn("desktop.ipc.snapShot.ensureTrustedSender")(
   function* (event: DesktopIpc.DesktopIpcInvokeEvent | undefined) {
     const main = yield* (yield* ElectronWindow.ElectronWindow).main;
-    if (
-      event === undefined ||
-      Option.isNone(main) ||
-      main.value.webContents.id !== event.sender.id
-    ) {
+    if (Option.isNone(main) || !isTrustedMainFrameSender({ event, window: main.value })) {
       return yield* new SnapShotIpcUnauthorizedSenderError();
     }
     return main.value;
@@ -76,7 +73,8 @@ export const getSnapShotState = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_SNAP_SHOT_STATE_CHANNEL,
   payload: Schema.Void,
   result: DesktopSnapShotState,
-  handler: Effect.fn("desktop.ipc.snapShot.getState")(function* () {
+  handler: Effect.fn("desktop.ipc.snapShot.getState")(function* (_, event) {
+    yield* ensureTrustedSnapShotSender(event);
     return yield* (yield* DesktopSnapShot.DesktopSnapShot).state;
   }),
 });

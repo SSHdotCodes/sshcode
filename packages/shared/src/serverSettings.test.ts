@@ -1110,7 +1110,14 @@ describe("synchronized model preferences", () => {
     const added = applyServerSettingsPatch(initial, {
       setModelFavorites: [{ ...c, favorite: true }],
     });
-    expect(applyServerSettingsPatch(added, move).favorites).toEqual([b, a, c]);
+    const delivered = applyServerSettingsPatch(added, move);
+    expect(delivered.favorites).toEqual([b, a, c]);
+    // A sync or a client retry may have already delivered the same drag.
+    expect(applyServerSettingsPatch(delivered, move).favorites).toEqual([b, a, c]);
+    const down = { moveModelFavorite: { from: b, to: c, shown: [b, a, c] } };
+    const lowered = applyServerSettingsPatch(delivered, down);
+    expect(lowered.favorites).toEqual([a, c, b]);
+    expect(applyServerSettingsPatch(lowered, down).favorites).toEqual([a, c, b]);
     const removed = applyServerSettingsPatch(added, {
       setModelFavorites: [{ ...b, favorite: false }],
     });

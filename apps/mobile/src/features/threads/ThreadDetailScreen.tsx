@@ -1,3 +1,4 @@
+import type { ModelPickerChoice } from "@t3tools/contracts";
 import { botComposerPlaceholder } from "@t3tools/client-runtime/state/bots";
 import { BotEmptyState, BotsOffBar } from "../bots/BotChat";
 import { useBotForThread, useParkedBotForThread } from "../bots/state";
@@ -58,8 +59,7 @@ import { resolveStableProviderSkills } from "./stableProviderSkills";
 import { useSharedSkillsCatalog } from "../../state/useSharedSkills";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { HeaderHeightContext } from "@react-navigation/elements";
-import { NativeLayoutObserver } from "../../native/NativeLayoutObserver";
-import { deriveBottomControlInsets, type NativeLayoutMetrics } from "../../lib/reserved-regions";
+import { deriveBottomControlInsets } from "../../lib/reserved-regions";
 import type {
   EnvironmentId,
   ModelSelection,
@@ -154,7 +154,6 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceContentWidth } from "../layout/workspace-content-width";
-import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspaceColumns";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { collectProviderUsageLimits } from "@t3tools/shared/usageLimits";
@@ -169,6 +168,7 @@ import { useThreadMonitors } from "./ThreadMonitors";
 import { useEnvironmentQuery } from "../../state/query";
 import { threadDevicePreviews } from "../devices/threadDevicePreviews";
 import { ThreadBrowserFloat } from "../browser/ThreadBrowserFloat";
+import { latestBrowserTab, showBrowserTabInChat } from "../browser/browserTabs";
 import { useThreadServerBrowserTabs } from "../../state/preview";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { scopedThreadKey } from "../../lib/scopedEntities";
@@ -208,6 +208,7 @@ import {
   backgroundWorkHasAgentsSheetRows,
   connectionFloatingStatus,
   type FloatingWorkingStatus,
+  turnWaitFloatingStatus,
 } from "./floating-working-status";
 import { USER_INPUT_TOGGLE_DURATION_MS, userInputOwnsComposer } from "./pendingUserInputLayout";
 import {
@@ -333,7 +334,7 @@ export interface ThreadDetailScreenProps {
   readonly canSwitchThreadProvider: boolean;
   readonly onUpdateThreadModelSelection: (
     modelSelection: ModelSelection,
-    options?: { remember?: boolean },
+    options?: { remember?: boolean; modelPick?: ModelPickerChoice },
   ) => void;
   readonly onUpdateThreadRuntimeMode: (runtimeMode: RuntimeMode) => void;
   readonly onUpdateThreadInteractionMode: (interactionMode: ProviderInteractionMode) => void;
@@ -467,7 +468,6 @@ function PendingUserInputCardWithDraft(
   );
 }
 export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: ThreadDetailScreenProps) {
-  const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   // A bot's home chat reads like a conversation with it; everything else stays the same.
   const bot = useBotForThread(props.environmentId, props.selectedThread.id);
   // A kept bot's chat while Bots are off: readable, but a bar stands in for the composer and
@@ -496,6 +496,10 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     threadId: props.selectedThread.id,
     enabled: props.serverConfig?.environment.capabilities.serverBrowser === true,
   });
+  const chatBrowserTabs = useMemo(
+    () => browserTabs.tabs.filter(showBrowserTabInChat),
+    [browserTabs.tabs],
+  );
   const openBrowserPreview = useCallback(
     (tabId?: string) => {
       Keyboard.dismiss();
@@ -558,9 +562,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   );
   const windowHeight = useWindowDimensions().height;
   const navigationHeaderHeight = useContext(HeaderHeightContext) ?? insets.top + 44;
-  const [screenMetrics, setScreenMetrics] = useState<NativeLayoutMetrics | null>(null);
-  const columnMetrics = useNativeColumnLayoutMetrics();
-  const nativeMetrics = usesNativeWorkspaceColumns ? columnMetrics : screenMetrics;
+  // Chat columns have already applied the native side insets. A second
+  // observer inside the moving screen briefly reports those same insets.
+  const nativeMetrics = useNativeColumnLayoutMetrics();
   const controlInsets = deriveBottomControlInsets(nativeMetrics);
   const [uiMode] = useUiMode();
   const discord = uiMode === "discord";
@@ -803,13 +807,13 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       return { kind: "compacting" };
     }
     if (props.activeWorkStartedAt !== null && contentPresentationKind === "ready") {
+      const waiting = turnWaitFloatingStatus(props.selectedThread.source, openAgentsSheet);
+      if (waiting !== null) return waiting;
       return {
         kind: "working",
         startedAt: props.activeWorkStartedAt,
         ...(props.runningGeneration === undefined ? {} : { generation: props.runningGeneration }),
-        ...(liveProgress === undefined
-          ? {}
-          : { progress: { value: liveProgress, onPress: openProgressSheet } }),
+        progress: { value: liveProgress, onPress: openProgressSheet },
       };
     }
     if (pendingBackgroundWork !== null && contentPresentationKind === "ready") {
@@ -873,6 +877,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     }
     return false;
   }, [selectedThreadFeed]);
+  const shownThreadFeed = selectedThreadFeed;
   // Mascot reactions also draw a capsule when the working status is gone.
   // Reserve the same pill height and gap until that reaction disappears.
   const showFloatingStatus =
@@ -882,7 +887,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     agentsSegment !== null ||
     boardPill !== null ||
     devicePreviews.length > 0 ||
-    browserTabs.tabs.length > 0 ||
+    chatBrowserTabs.length > 0 ||
     props.connectionStateLabel !== "connected" ||
     props.queuedMessages.length > 0 ||
     hasAcknowledgedFeedEntry;
@@ -991,6 +996,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     windowHeight,
     navigationHeaderHeight,
     composerOverlapHeight,
+    floatingControlHeight:
+      showFloatingStatus || !endFollowEnabled ? FLOATING_WORKING_CONTROL_COVERAGE : 0,
   };
   const estimatedOverlayHeight = composerOverlapHeight;
   // The overlay's measured height includes the home-indicator inset (the
@@ -1035,7 +1042,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // includes the card — the coverage extra is iOS-only.
   const userInputCoverageApplies = Platform.OS === "ios" && activeUserInputRequestId !== null;
   const combinedContentInsetEndAdjustment = useSharedValue(
-    Math.max(0, estimatedOverlayHeight - nativeInsetOvercount),
+    Math.max(0, estimatedOverlayHeight - nativeInsetOvercount) +
+      (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0),
   );
   useAnimatedReaction(
     () =>
@@ -1058,9 +1066,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const endFollowEnabledRef = useRef(true);
   endFollowEnabledRef.current = endFollowEnabled;
   const overlayRepinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const typingKeyboardHeight =
+    Platform.OS === "ios" && composerFocused && isKeyboardVisible ? liveKeyboardHeight : 0;
   const previousWorkingControlStateRef = useRef({
     threadKey: selectedThreadKey,
     visible: false,
+    typingKeyboardHeight: 0,
   });
   // The list's own corrections for these inset changes drift on short
   // content (and the error compounds across toggles), so deterministically
@@ -1097,11 +1108,21 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     const previous = previousWorkingControlStateRef.current;
     const threadChanged = previous.threadKey !== selectedThreadKey;
     const visibilityChanged = previous.visible !== showFloatingStatus;
+    // The pill can already be showing when the keyboard opens or changes height.
+    // Recheck the end after UIKit's adjustment too, unless the reader scrolled up.
+    const keyboardChanged =
+      showFloatingStatus &&
+      typingKeyboardHeight > 0 &&
+      previous.typingKeyboardHeight !== typingKeyboardHeight;
     previousWorkingControlStateRef.current = {
       threadKey: selectedThreadKey,
       visible: showFloatingStatus,
+      typingKeyboardHeight,
     };
-    if ((!threadChanged && !visibilityChanged) || (threadChanged && !showFloatingStatus)) {
+    if (
+      (!threadChanged && !visibilityChanged && !keyboardChanged) ||
+      (threadChanged && !showFloatingStatus)
+    ) {
       return;
     }
     // LegendList applies the larger inset but does not re-anchor short
@@ -1109,7 +1130,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     // initial load. Re-pin after the finite inset transition; the callback
     // checks follow state again so a user who scrolled up stays put.
     scheduleOverlayRepin(230);
-  }, [scheduleOverlayRepin, selectedThreadKey, showFloatingStatus]);
+  }, [scheduleOverlayRepin, selectedThreadKey, showFloatingStatus, typingKeyboardHeight]);
   // Same for the question card: opening a chat onto a waiting question, its first
   // measurement can land after the end-pin, leaving the agent's last reply behind it.
   useAnimatedReaction(
@@ -1304,17 +1325,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const selectedThreadId = props.selectedThread.id;
   const selectedThreadUpdatedAt = props.selectedThread.updatedAt;
   const selectedThreadLastVisitedAt = props.selectedThread.lastVisitedAt;
-  const [openVisit, setOpenVisit] = useState({
-    key: selectedThreadKey,
-    at: selectedThreadLastVisitedAt,
-  });
-  if (openVisit.key !== selectedThreadKey) {
-    setOpenVisit({ key: selectedThreadKey, at: selectedThreadLastVisitedAt });
-  }
-  const visitedAtOpen =
-    openVisit.key === selectedThreadKey ? openVisit.at : selectedThreadLastVisitedAt;
   const selectedThreadCompletedAt = props.selectedThread.latestRun?.completedAt;
-  useThreadVisit({
+  const visit = useThreadVisit({
     environmentId: props.environmentId,
     threadId: selectedThreadId,
     threadKey: selectedThreadKey,
@@ -1607,7 +1619,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
 
   const content = (
     <View ref={screenRef} collapsable={false} className="flex-1">
-      {!usesNativeWorkspaceColumns ? <NativeLayoutObserver onChange={setScreenMetrics} /> : null}
       {showContent ? (
         <View
           style={{ flex: 1 }}
@@ -1665,7 +1676,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
               environmentId={props.environmentId}
               threadId={props.selectedThread.id}
               workspaceRoot={props.threadCwd}
-              feed={props.selectedThreadFeed}
+              feed={shownThreadFeed}
               mediaJump={props.mediaJump}
               findAnchorReader={props.findAnchorReader}
               onMediaJumpHandled={props.onMediaJumpHandled}
@@ -1701,7 +1712,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
               showLoadingPlaceholder={showLoadingPlaceholder}
               agentLabel={agentLabel}
               agentDriver={agentProvider?.driver}
-              visitedAtOpen={visitedAtOpen}
+              visitedAtOpen={visit?.lastVisitedAt}
               threadTitle={props.selectedThread.title}
               draftKey={props.composerDraftKey}
               canOperateMessage={
@@ -1753,6 +1764,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
               }
               contentMaxWidth={contentMaxWidth}
               historyControls={props.historyControls}
+              initialViewportWidth={nativeMetrics?.width}
               contentSideInsets={nativeMetrics?.safeArea}
               layoutVariant={layoutVariant}
               usesAutomaticContentInsets={props.usesAutomaticContentInsets}
@@ -1840,8 +1852,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       : null
                   }
                   browserPreview={
-                    browserTabs.tabs.length > 0
-                      ? { count: browserTabs.tabs.length, onPress: () => openBrowserPreview() }
+                    chatBrowserTabs.length > 0
+                      ? {
+                          count: chatBrowserTabs.length,
+                          onPress: () =>
+                            openBrowserPreview(latestBrowserTab(chatBrowserTabs)?.tabId),
+                        }
                       : null
                   }
                   showScrollToEnd={showScrollToEndButton}
@@ -2033,6 +2049,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                         <ProviderSubagentBar
                           connectionState={props.connectionStateLabel}
                           provider={providerSubagentProvider ?? null}
+                          model={props.selectedThread.modelSelection.model}
                           modelLabel={
                             providerSubagentCatalogModel?.name ??
                             formatModelSlugName(props.selectedThread.modelSelection.model)
@@ -2081,6 +2098,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                         }
                         canOperateThread={props.canOperateThread && !rewinding}
                         reportedModelSelection={reportedModelSelection}
+                        reportedContext={
+                          props.selectedThread.source.activeProviderThreadId
+                            ? props.usageContext
+                            : null
+                        }
                         editorRef={composerEditorRef}
                         {...(props.draftMessage === undefined
                           ? {}

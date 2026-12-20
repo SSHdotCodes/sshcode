@@ -606,7 +606,7 @@ describe("CodexAdapterV2 runtime policy", () => {
       });
       const rules = params.additionalContext?.t3_code_orchestration?.value ?? "";
       assert.include(rules, "You are a subagent");
-      assert.notInclude(rules, "you lead");
+      assert.notInclude(rules, "The user picked your model to lead");
     }),
   );
 
@@ -730,6 +730,29 @@ describe("CodexAdapterV2 runtime policy", () => {
       if (testCase.expected === undefined) {
         assert.notProperty(params.collaborationMode?.settings, "reasoning_effort");
       }
+    }),
+  );
+
+  it.effect("passes through a newly reported Codex release before manifest publication", () =>
+    Effect.gen(function* () {
+      const model = "gpt-84.6-astra";
+      const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+        nativeThreadId: "fresh-release",
+        codexInput: [{ type: "text", text: "test" }],
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          cwd: "/workspace/fresh-release",
+        },
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      });
+      assert.equal(params.model, model);
+      assert.equal(params.collaborationMode?.settings.model, model);
+      assert.equal(params.effort, "high");
     }),
   );
 
@@ -890,6 +913,7 @@ describe("CodexAdapterV2 process spawning", () => {
     const params = CodexAdapterV2.codexThreadRuntimeParams({
       chatId: ThreadId.make("thread-codex-cli-path"),
       cliPath: "/test/t3",
+      modelSelection: { model: "fixture-model" },
       mcpSession: undefined,
     });
     assert.equal(params.config["shell_environment_policy.set.T3CODE_CLI_PATH"], "/test/t3");
@@ -902,6 +926,15 @@ describe("CodexAdapterV2 process spawning", () => {
       modelSelection: { model: "gpt-5.4", options: [{ id: "reasoningEffort", value: "high" }] },
     });
     assert.equal(params.config.model_reasoning_effort, "high");
+    assert.notProperty(params.config, "features.async_compaction");
+    assert.notProperty(params.config, "suppress_unstable_features_warning");
+    const on = CodexAdapterV2.codexThreadRuntimeParams({
+      chatId: null,
+      mcpSession: undefined,
+      backgroundCompaction: true,
+    });
+    assert.equal(on.config["features.async_compaction"], true);
+    assert.equal(on.config.suppress_unstable_features_warning, true);
   });
 
   it.effect("resolves Windows command shims through the shared spawn policy", () =>
@@ -1899,6 +1932,7 @@ function makeCodexReplayTurn(input: {
 }
 
 function codexReplayPreamble(input: {
+  readonly backgroundCompaction?: boolean;
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
   readonly prompt: string;
@@ -1948,7 +1982,15 @@ function codexReplayPreamble(input: {
       frame: {
         id: 2,
         method: "thread/start",
-        params: { config: CodexAdapterV2.CODEX_THREAD_CONFIG },
+        params: {
+          config: input.backgroundCompaction
+            ? {
+                ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+                "features.async_compaction": true,
+                suppress_unstable_features_warning: true,
+              }
+            : CodexAdapterV2.CODEX_THREAD_CONFIG,
+        },
       },
     },
     {
@@ -2827,6 +2869,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     readChildMetadata?: Parameters<typeof withCodexReplayChildMetadata>[2],
     onNotification: (method: string) => Effect.Effect<void> = () => Effect.void,
     usageHooks: Pick<CodexAdapterV2.CodexAdapterV2Options, "getUsageLimits" | "onUsageLimits"> = {},
+    backgroundCompaction: Effect.Effect<boolean> = Effect.succeed(false),
   ) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2903,6 +2946,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       });
       const threadId = ThreadId.make(`thread-${transcript.scenario}`);
       const runtime = yield* adapter.openSession({
+        backgroundCompaction,
         threadId,
         providerSessionId: ProviderSessionId.make(`provider-session-${transcript.scenario}`),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
@@ -2983,6 +3027,41 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       };
     });
 
+  it.effect("applies native background compaction on thread load only when enabled", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scenario = "codex-native-background-compaction";
+        const requests = new Map<string, unknown>();
+        yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario,
+            entries: codexReplayPreamble({
+              nativeThreadId: "native-" + scenario,
+              nativeTurnId: "turn-" + scenario,
+              prompt: "work",
+              backgroundCompaction: true,
+            }),
+          }),
+          undefined,
+          (method, params) =>
+            Effect.sync(() => {
+              requests.set(method, params);
+            }),
+          undefined,
+          undefined,
+          undefined,
+          Effect.succeed(true),
+        );
+        const start = requests.get("thread/start") as { readonly config?: Record<string, unknown> };
+        assert.equal(start.config?.["features.async_compaction"], true);
+        assert.equal(start.config?.suppress_unstable_features_warning, true);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+    ),
+  );
   it.effect("returns a Codex question's answer under its native question id", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -6982,6 +7061,102 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         { name: "Waited 1.5s", status: "completed" },
         { name: "Wait 5s", status: "running" },
         { name: "Wait 5s", status: "interrupted" },
+      ]);
+      const firstSleep = harness.events.find(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool",
+      );
+      assert.deepEqual(
+        firstSleep?.type === "turn_item.updated" && firstSleep.turnItem.type === "dynamic_tool"
+          ? firstSleep.turnItem.wait
+          : undefined,
+        { until: "2026-06-28T04:54:02.000Z" },
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
+  it.effect("shows a Codex wait for its agents while running and settles it at turn end", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "agent-wait-thread";
+      const nativeTurnId = "agent-wait-turn";
+      const waiting = (
+        id: string,
+        receiverThreadIds: ReadonlyArray<string>,
+        method: "item/started" | "item/completed",
+      ) => ({
+        type: "emit_inbound" as const,
+        label: `${method}/${id}`,
+        frame: {
+          method,
+          params: {
+            threadId: nativeThreadId,
+            turnId: nativeTurnId,
+            item: {
+              type: "collabAgentToolCall",
+              id,
+              tool: "wait",
+              status: method === "item/started" ? "inProgress" : "completed",
+              senderThreadId: nativeThreadId,
+              receiverThreadIds,
+              agentsStates: {},
+            },
+            startedAtMs: 1782622440500,
+            completedAtMs: 1782622441000,
+          },
+        },
+      });
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "agent-wait-activity",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }),
+            waiting("wait-both", ["child-a", "child-b"], "item/started"),
+            waiting("wait-both", ["child-a", "child-b"], "item/completed"),
+            waiting("wait-one", ["child-a"], "item/started"),
+            {
+              type: "emit_inbound",
+              label: "interrupted",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "interrupted" }),
+                },
+              },
+            },
+          ],
+        }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("agent-wait"),
+          text: "work",
+        }),
+      );
+      yield* harness.firstTerminal;
+      const waitItems = harness.events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"
+          ? [
+              {
+                name: event.turnItem.toolName,
+                status: event.turnItem.status,
+                wait: event.turnItem.wait,
+              },
+            ]
+          : [],
+      );
+      assert.deepEqual(waitItems, [
+        { name: "Wait for 2 agents", status: "running", wait: { agents: 2 } },
+        { name: "Waited for 2 agents", status: "completed", wait: { agents: 2 } },
+        { name: "Wait for 1 agent", status: "running", wait: { agents: 1 } },
+        { name: "Wait for 1 agent", status: "interrupted", wait: { agents: 1 } },
       ]);
     }).pipe(
       Effect.scoped,

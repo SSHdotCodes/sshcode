@@ -34,13 +34,16 @@ import * as TeamBoardGitTestkit from "./TeamBoardGit.testkit.ts";
 import * as TeamBoardRuntime from "./TeamBoardRuntime.ts";
 
 it.effect(
-  "admits prepared siblings and does not deliver cross-chat overlap notices to a solo chat",
+  "keeps independent worktrees out of sibling and cross-chat notices while opted-in siblings coordinate",
   () =>
     Effect.gen(function* () {
       const board = yield* TeamBoard.TeamBoard;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const lead = ThreadId.make("lead");
       const outsideChat = ThreadId.make("outside");
+      const independent = [ThreadId.make("blind-1"), ThreadId.make("blind-2")];
+      const children = [ThreadId.make("first"), ThreadId.make("second")];
+      const inspected = new Set<string>();
       const timestamp = yield* DateTime.now;
       const projectId = ProjectId.make("fixture");
       const instanceId = ProviderInstanceId.make("codex");
@@ -165,12 +168,12 @@ it.effect(
                 execute: ({ args, cwd }) =>
                   Effect.gen(function* () {
                     repositoryReads += 1;
+                    inspected.add(cwd);
                     let stdout = `${base}\n`;
                     if (args.includes("--git-common-dir")) stdout = "/lab/.git\n";
                     else if (args.includes("status")) {
                       stdout = `# branch.oid ${base}\0`;
-                      if (cwd === "/lab/first" || cwd === "/lab/second" || outsideEdited)
-                        stdout += dirty("settings.ts");
+                      if (cwd !== "/lab/root" || outsideEdited) stdout += dirty("settings.ts");
                       if (cwd === "/lab/root") {
                         stdout += dirty("already-dirty.ts");
                         yield* Deferred.succeed(baselineRead, undefined);
@@ -219,6 +222,7 @@ it.effect(
             activeProviderThreadId: null,
             lineage: {
               parentThreadId: child ? lead : null,
+              ...(children.includes(threadId) ? { teamBoard: true } : {}),
               relationshipToParent: child ? "subagent" : null,
               rootThreadId: lead,
             },
@@ -235,7 +239,6 @@ it.effect(
           },
         });
       yield* create(lead, false);
-      const children = [ThreadId.make("first"), ThreadId.make("second")];
       const run = (threadId: ThreadId, status: "starting" | "running") => ({
         id: RunId.make(`run-${threadId}`),
         threadId,
@@ -253,7 +256,7 @@ it.effect(
         checkpointId: null,
         contextHandoffId: null,
       });
-      for (const threadId of children) {
+      for (const threadId of [...independent, ...children]) {
         yield* create(threadId, true);
         const taskId = NodeId.make(`task-${threadId}`);
         yield* projections.apply({
@@ -284,7 +287,7 @@ it.effect(
           },
         });
       }
-      for (const threadId of children) {
+      for (const threadId of [...independent, ...children]) {
         const runId = RunId.make(`run-${threadId}`);
         yield* projections.apply({
           id: EventId.make(`prepared-${threadId}`),
@@ -294,7 +297,12 @@ it.effect(
           occurredAt: timestamp,
           payload: run(threadId, "starting"),
         });
-        yield* board.prepareChild(lead, threadId);
+        if (children.includes(threadId)) yield* board.prepareChild(lead, threadId);
+        if (independent.includes(threadId)) {
+          expect(repositoryReads).toBe(0);
+          expect(board.available(lead)).toBe(false);
+          expect(board.toolListed(threadId)).toBe(false);
+        }
         if (threadId === children[0]) {
           expect(repositoryReads).toBe(0);
           expect(board.available(lead)).toBe(false);
@@ -304,7 +312,7 @@ it.effect(
       expect(board.available(lead)).toBe(true);
       expect(children.every(board.available)).toBe(true);
       yield* create(outsideChat, false);
-      for (const threadId of [...children, outsideChat]) {
+      for (const threadId of [...independent, ...children, outsideChat]) {
         const payload = run(threadId, "running");
         yield* projections.apply({
           id: EventId.make(`live-${threadId}`),
@@ -345,6 +353,14 @@ it.effect(
       expect(crossChatNotices.has(outsideChat)).toBe(false);
       expect(board.reserveNotices(outsideChat)).toBeUndefined();
       expect(board.available(outsideChat)).toBe(false);
+      for (const id of independent) {
+        expect(inspected.has(`/lab/${id}`)).toBe(false);
+        expect(board.toolListed(id)).toBe(false);
+        expect(board.available(id)).toBe(false);
+        expect(board.reserveNotices(id)).toBeUndefined();
+        expect((yield* board.access(id, {}).pipe(Effect.exit))._tag).toBe("Failure");
+        expect(crossChatNotices.has(id)).toBe(false);
+      }
       expect((yield* board.access(outsideChat, {}).pipe(Effect.exit))._tag).toBe("Failure");
       expect(unsupportedSteers).toBe(0);
       const fallback = board.reserveNotices(unsupported);

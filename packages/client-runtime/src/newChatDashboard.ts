@@ -10,6 +10,8 @@ import {
   compareSessionBoxes,
   presentSessionBoxCached,
   sessionBoxConnectionPresentation,
+  sessionBoxFacesFor,
+  sessionBoxFaceThreads,
   type SessionBoxPresentation,
 } from "./state/sessionBoxes.ts";
 import { effectiveSnoozed } from "./state/threadSettled.ts";
@@ -485,6 +487,7 @@ export function selectHappeningNow(
 ) {
   const entries: HappeningNowEntry[] = [];
   let preciseNow: string | null = null;
+  let faces: ReturnType<typeof sessionBoxFacesFor> | null = null;
   for (const thread of threads) {
     if (
       thread.deletedAt !== null ||
@@ -504,8 +507,13 @@ export function selectHappeningNow(
       preciseNow ??= DateTime.formatIso(DateTime.makeUnsafe(options.now));
       if (effectiveSnoozed(thread, { now: preciseNow })) continue;
     }
+    faces ??= sessionBoxFacesFor(sessionBoxFaceThreads(threads));
     const box = sessionBoxConnectionPresentation(
-      presentSessionBoxCached(thread, { now: options.now, unseen: false }),
+      presentSessionBoxCached(thread, {
+        now: options.now,
+        unseen: false,
+        face: faces.get(thread.id),
+      }),
       options.connectionPhase(thread.environmentId),
     );
     if (box.tone !== "asking" && box.tone !== "working") continue;

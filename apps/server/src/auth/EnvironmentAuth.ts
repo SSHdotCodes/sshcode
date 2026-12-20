@@ -48,6 +48,7 @@ import * as OwnerSession from "./OwnerSession.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
+import { noteOwnerPhoneSession } from "./TrustedOwnerKeys.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
 import { verifyRequestDpopProofClaims } from "./dpop.ts";
 import { appBrowserOrigins, isAppBrowserRequest } from "../httpCors.ts";
@@ -122,6 +123,8 @@ interface CheckedLogin {
 const ENCRYPTED_LOGIN_CAPACITY = 1_024;
 
 export interface AuthenticatedSession {
+  /** Media only. Does not prove a login and must never authorize an RPC. */
+  readonly ownerMediaRoute?: string;
   readonly sessionId: AuthSessionId;
   readonly subject: string;
   readonly method: ServerAuthSessionMethod;
@@ -612,7 +615,7 @@ export class EnvironmentAuth extends Context.Service<
     ) => Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError>;
     readonly issueWebSocketTicket: (
       session: Pick<AuthenticatedSession, "sessionId" | "proofKeyThumbprint">,
-      input?: { readonly use?: AuthWebSocketTicketUse },
+      input?: { readonly use?: AuthWebSocketTicketUse; readonly ownerMediaRoute?: string },
     ) => Effect.Effect<AuthWebSocketTicketResult, ServerAuthInternalError>;
     readonly issueStartupPairingUrl: (
       baseUrl: string,
@@ -810,7 +813,10 @@ export const make = Effect.gen(function* () {
     scopes: session.scopes,
     ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
     ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-    ...(desktopSessionExpiry.has(session.sessionId) ? { desktopBootstrap: true } : {}),
+    ...(desktopSessionExpiry.has(session.sessionId) &&
+    session.subject === PairingGrantStore.DESKTOP_BOOTSTRAP_SUBJECT
+      ? { desktopBootstrap: true }
+      : {}),
   });
 
   const authenticateToken = (
@@ -902,6 +908,17 @@ export const make = Effect.gen(function* () {
     }
     return authenticateToken(credential.token).pipe(
       Effect.flatMap((session) => {
+        if (
+          session.method === "dpop-access-token" &&
+          (!session.proofKeyThumbprint || session.proofKeyThumbprint.trim().length === 0)
+        ) {
+          return Effect.fail(
+            new ServerAuthInvalidCredentialError({
+              diagnostic: "DPoP session requires a proof key thumbprint.",
+              dpopFailureReason: "invalid_proof",
+            }),
+          );
+        }
         if (session.proofKeyThumbprint) {
           if (!dpopToken || dpopToken !== credential.token) {
             return Effect.fail(
@@ -995,7 +1012,8 @@ export const make = Effect.gen(function* () {
     const grant = yield* bootstrapCredentials
       .consume(credential, { excludedSubjectPrefix: "guest:" })
       .pipe(Effect.mapError(toBootstrapExchangeError));
-    if (grant.subject.startsWith("guest:")) return yield* new ServerAuthInvalidCredentialError({});
+    if (grant.subject.startsWith("guest:") || grant.subject === "cloud-connect")
+      return yield* new ServerAuthInvalidCredentialError({});
     const session = yield* issueFromBootstrapGrant(grant, {
       method: "browser-session-cookie",
       subject: grant.subject,
@@ -1076,6 +1094,15 @@ export const make = Effect.gen(function* () {
             if (input?.recordDpopReplay) yield* input.recordDpopReplay;
             if (grant.subject.startsWith("guest:"))
               return yield* new ServerAuthInvalidCredentialError({});
+            if (
+              grant.subject === "cloud-connect" &&
+              (!input?.proofKeyThumbprint || input.proofKeyThumbprint.trim().length === 0)
+            ) {
+              return yield* new ServerAuthInvalidCredentialError({
+                diagnostic: "T3 Connect grants require a DPoP proof key.",
+                dpopFailureReason: "invalid_proof",
+              });
+            }
             const grantedScopes =
               requestedScopes === undefined
                 ? grant.scopes
@@ -1103,6 +1130,14 @@ export const make = Effect.gen(function* () {
             }).pipe(
               Effect.mapError(
                 (cause) => new ServerAuthAuthenticatedAccessTokenIssueError({ cause }),
+              ),
+              // Every T3 Connect session (hourly renewals too) is known by its key, so revoking
+              // one in Connections finds an owner phone.
+              Effect.tap((issued) =>
+                Effect.sync(() => {
+                  if (grant.subject === "cloud-connect" && input?.proofKeyThumbprint)
+                    noteOwnerPhoneSession(input.proofKeyThumbprint, issued.sessionId);
+                }),
               ),
             );
           }),
@@ -1242,6 +1277,11 @@ export const make = Effect.gen(function* () {
 
   const revokeSession: EnvironmentAuth["Service"]["revokeSession"] = (sessionId) =>
     sessions.revoke(sessionId).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          desktopSessionExpiry.delete(sessionId);
+        }),
+      ),
       Effect.mapError((cause) => new ServerAuthSessionRevocationError({ cause })),
       Effect.withSpan("EnvironmentAuth.revokeSession"),
     );
@@ -1250,6 +1290,13 @@ export const make = Effect.gen(function* () {
     sessionId,
   ) =>
     sessions.revokeAllExcept(sessionId).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          for (const id of desktopSessionExpiry.keys()) {
+            if (id !== sessionId) desktopSessionExpiry.delete(id);
+          }
+        }),
+      ),
       Effect.mapError((cause) => new ServerAuthOtherSessionsRevocationError({ cause })),
       Effect.withSpan("EnvironmentAuth.revokeOtherSessionsExcept"),
     );
@@ -1349,6 +1396,9 @@ export const make = Effect.gen(function* () {
     sessions
       .issueWebSocketToken(session.sessionId, {
         ...(input?.use ? { audience: input.use } : {}),
+        ...(input?.use === "media" && session.proofKeyThumbprint && input.ownerMediaRoute
+          ? { ownerMediaRoute: input.ownerMediaRoute }
+          : {}),
         ...((input?.use === undefined || input.use === "rpc") && session.proofKeyThumbprint
           ? { proofKeyThumbprint: session.proofKeyThumbprint }
           : {}),
@@ -1388,6 +1438,16 @@ export const make = Effect.gen(function* () {
             diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
           });
         }
+        if (
+          use === "rpc" &&
+          session.method === "dpop-access-token" &&
+          (!session.proofKeyThumbprint || session.proofKeyThumbprint.trim().length === 0)
+        ) {
+          return yield* new ServerAuthInvalidCredentialError({
+            diagnostic: "DPoP-bound WebSocket ticket requires a proof key thumbprint.",
+            dpopFailureReason: "invalid_proof",
+          });
+        }
         if (session.proofKeyThumbprint) {
           // A WebSocket cannot set headers, so the proof rides in the query.
           // The ticket is the token the proof hashes, and the proof's jti is
@@ -1422,7 +1482,10 @@ export const make = Effect.gen(function* () {
           return yield* handshakeNeedsProofKey();
         }
         return {
-          session: toAuthenticatedSession(session),
+          session:
+            use === "media" && session.ownerMediaRoute
+              ? { ...toAuthenticatedSession(session), ownerMediaRoute: session.ownerMediaRoute }
+              : toAuthenticatedSession(session),
           plaintextChosen: false,
         } satisfies CheckedLogin;
       }

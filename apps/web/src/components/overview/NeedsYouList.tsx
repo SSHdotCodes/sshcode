@@ -1,3 +1,5 @@
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { overviewAttention } from "@t3tools/client-runtime/overview-digest";
 import { useAtomValue } from "@effect/atom-react";
 import {
   buildNeedsYouRows,
@@ -7,6 +9,7 @@ import {
   needsYouDetailText,
   needsYouLinkCommand,
   needsYouOpensFromRow,
+  needsYouPictures,
   needsYouPlanThreadIds,
   needsYouRefreshKey,
   needsYouContinuation,
@@ -14,6 +17,7 @@ import {
   withoutResolved,
   type NeedsYouAction,
   type NeedsYouEnvironment,
+  type NeedsYouPictures,
   type NeedsYouRow,
 } from "@t3tools/client-runtime/needsYou";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -26,11 +30,13 @@ import {
 import {
   CommandId,
   ThreadId,
+  type AssetResource,
   type EnvironmentId,
   type NeedsYouItem,
   type OutsideAgentSignIn,
   type ScheduledTask,
   type ServerProvider,
+  type UserInputImage,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronRightIcon } from "lucide-react";
@@ -38,19 +44,33 @@ import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { useAssetUrls } from "../../assets/assetUrls";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn, newMessageId, randomUUID } from "../../lib/utils";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../../providerInstances";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
-import { useConnectedEnvironmentIds } from "../../state/environments";
+import { useConnectedEnvironmentIds, useEnvironment } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+import { ExpandedImageDialog } from "../chat/ExpandedImageDialog";
+import { expandedImageKey, type ExpandedImagePreview } from "../chat/ExpandedImagePreview";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import {
+  buildQuestionImagePreview,
+  questionImageResource,
+  QuestionImageThumbnail,
+} from "../chat/QuestionImages";
 import { OutsideAgentPromptDialog, useOutsideAgents } from "../OutsideAgentPrompt";
 import { Button } from "../ui/button";
+import { OVERVIEW_LIST_CLASS, OverviewStateMark } from "./OverviewDigestSections";
+import {
+  needsYouLeadTitle,
+  overviewNamesComputers,
+  withoutRepeatedRequests,
+} from "./overviewRows.logic";
 
 type EnvironmentSources = Pick<
   NeedsYouEnvironment,
@@ -126,7 +146,11 @@ function actionFailure(
  */
 export function NeedsYouList(props: {
   readonly onRowsChange: (rows: ReadonlyArray<NeedsYouRow>, ready: boolean) => void;
+  readonly children?: React.ReactNode;
+  readonly checks?: ReadonlyArray<React.ReactNode>;
   readonly stuckRows: ReadonlyArray<React.ReactNode>;
+  /** Overview decides once for all its sections; alone, the list decides from its own rows. */
+  readonly namesComputers?: boolean;
 }) {
   const environmentIds = useConnectedEnvironmentIds();
   const shells = useThreadShells();
@@ -163,6 +187,7 @@ export function NeedsYouList(props: {
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [reviewing, setReviewing] = useState<EnvironmentId | null>(null);
+  const [expandedImage, setExpandedImage] = useState<ExpandedImagePreview | null>(null);
 
   const allRows = useMemo(
     () =>
@@ -330,11 +355,35 @@ export function NeedsYouList(props: {
   const reviewingSignIns =
     reviewing === null ? NO_SIGN_INS : (sources.get(reviewing)?.outsideAgentSignIns ?? NO_SIGN_INS);
 
+  const hidden = usePrivacyMode();
+  const [showEarlier, setShowEarlier] = useState(false);
+  const shown = useMemo(() => withoutRepeatedRequests(rows), [rows]);
+  const { current, earlier } = overviewAttention(shown, now);
+  const olderCount = earlier.length + props.stuckRows.length;
+  const namesComputers = props.namesComputers ?? overviewNamesComputers(environmentIds, rows);
+  const renderRequest = (row: NeedsYouRow) => (
+    <NeedsYouRowView
+      key={row.key}
+      row={row}
+      now={now}
+      namesComputers={namesComputers}
+      entry={
+        row.providerInstanceId === null
+          ? undefined
+          : entriesByEnvironment.get(row.environmentId)?.get(String(row.providerInstanceId))
+      }
+      error={errors.get(row.key) ?? null}
+      busy={busy.has(row.key)}
+      onAction={act}
+      onExpandImage={setExpandedImage}
+    />
+  );
+
   return (
     <section
-      aria-labelledby="needs-you-heading"
+      aria-label="Chat activity"
       data-overview-section="needs"
-      className="scroll-mt-4 @container/needs-you flex flex-col gap-3 empty:hidden"
+      className="scroll-mt-4 @container/needs-you flex flex-col gap-6 empty:hidden"
     >
       {environmentIds.map((environmentId) => (
         <NeedsYouSource
@@ -344,41 +393,47 @@ export function NeedsYouList(props: {
           onChange={onSourceChange}
         />
       ))}
-      {rows.length + props.stuckRows.length > 0 ? (
-        <>
-          <h2
-            id="needs-you-heading"
-            className="flex items-baseline justify-between text-sm font-medium"
-          >
+      {!hidden && (current.length || props.checks?.length) ? (
+        <div className="flex flex-col gap-1">
+          <h2 id="needs-you-heading" className="text-sm font-medium">
             Needs you
-            <span className="tabular-nums text-muted-foreground">
-              {rows.length + props.stuckRows.length}
-            </span>
           </h2>
-          <ul className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/60 bg-card/60 dark:bg-card">
-            {rows.map((row) => (
-              <NeedsYouRowView
-                key={row.key}
-                row={row}
-                now={now}
-                entry={
-                  row.providerInstanceId === null
-                    ? undefined
-                    : entriesByEnvironment
-                        .get(row.environmentId)
-                        ?.get(String(row.providerInstanceId))
-                }
-                error={errors.get(row.key) ?? null}
-                busy={busy.has(row.key)}
-                onAction={act}
-              />
-            ))}
-            {props.stuckRows}
+          <ul className={OVERVIEW_LIST_CLASS}>
+            {current.map(renderRequest)}
+            {props.checks}
           </ul>
-        </>
+        </div>
+      ) : null}
+      {props.children}
+      {!hidden && olderCount ? (
+        <div>
+          <button
+            type="button"
+            aria-expanded={showEarlier}
+            onClick={() => setShowEarlier(!showEarlier)}
+            className="flex min-h-10 w-full items-center gap-2 rounded-lg py-2 pr-3 text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <ChevronRightIcon aria-hidden className={cn("size-4", showEarlier && "rotate-90")} />
+            Earlier requests and stops
+            <span className="ml-auto tabular-nums">{olderCount}</span>
+          </button>
+          {showEarlier ? (
+            <ul className={OVERVIEW_LIST_CLASS}>
+              {earlier.map(renderRequest)}
+              {props.stuckRows}
+            </ul>
+          ) : null}
+        </div>
       ) : null}
       {reviewing !== null && reviewingSignIns.length > 0 ? (
         <OutsideAgentReview environmentId={reviewing} onDone={() => setReviewing(null)} />
+      ) : null}
+      {expandedImage ? (
+        <ExpandedImageDialog
+          key={expandedImageKey(expandedImage)}
+          preview={expandedImage}
+          onClose={() => setExpandedImage(null)}
+        />
       ) : null}
     </section>
   );
@@ -408,14 +463,20 @@ function resetLabel(resetsAt: number, now: number): string {
 const NeedsYouRowView = memo(function NeedsYouRowView(props: {
   row: NeedsYouRow;
   now: number;
+  namesComputers: boolean;
   entry: ProviderInstanceEntry | undefined;
   error: string | null;
   busy: boolean;
   onAction: (row: NeedsYouRow, action: NeedsYouAction) => Promise<void> | void;
+  onExpandImage: (preview: ExpandedImagePreview) => void;
 }) {
   const { row, now, entry, error, busy, onAction } = props;
   const opens = needsYouOpensFromRow(row);
   const buttons = needsYouButtons(row);
+  const pictures = needsYouPictures(row);
+  const lead = needsYouLeadTitle(row);
+  const label = useEnvironment(row.environmentId)?.label;
+  const machine = props.namesComputers ? label : undefined;
   const canChangeLink = useAtomValue(
     serverEnvironment.threadLinksCommand.permissionAtom(
       row.kind === "link-paused" ? row.environmentId : null,
@@ -424,27 +485,32 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
   const openRow = () => void onAction(row, OPEN_ACTION);
   return (
     // The chevron is the keyboard way in; a click anywhere else on the row is a shortcut to it.
-    // A grid, so the time and chevron close the title line at the same edge on every row.
-    // Answer buttons go under the detail when narrow and beside it when wide.
+    // A grid on the title's baseline, so the time and chevron close the title line at the same
+    // edge on every row. Detail and answers start under the title, beside it when wide.
     <li
       className={cn(
-        "grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-0.5 px-4 py-3 [grid-template-areas:'title_meta'_'detail_detail'_'buttons_buttons']",
-        "@lg/needs-you:gap-x-4 @lg/needs-you:[grid-template-areas:'title_meta'_'detail_buttons']",
+        "grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 gap-y-0.5 px-3 py-3 [grid-template-areas:'title_meta'_'detail_detail'_'buttons_buttons']",
+        // Pictures need the row's width, so a row with them stays stacked.
+        pictures === null &&
+          "@lg/needs-you:gap-x-4 @lg/needs-you:[grid-template-areas:'title_meta'_'detail_buttons']",
         opens && "cursor-pointer hover:bg-accent/40",
       )}
       onClick={opens ? openRow : undefined}
     >
-      <div className="flex min-w-0 items-center gap-2 text-sm [grid-area:title]">
-        {entry ? (
-          <ProviderInstanceIcon
-            driverKind={entry.driverKind}
-            displayName={entry.displayName}
-            accentColor={entry.accentColor}
-            acpRegistryAgentId={entry.acpRegistryAgentId}
-            acpRegistryIconUrl={entry.acpRegistryIconUrl}
-            iconClassName="size-3.5 opacity-70"
-          />
-        ) : null}
+      <div className="flex min-w-0 items-baseline gap-2 text-sm [grid-area:title]">
+        <OverviewStateMark tone="act">
+          {entry ? (
+            <ProviderInstanceIcon
+              model={row.shell?.modelSelection.model}
+              driverKind={entry.driverKind}
+              displayName={entry.displayName}
+              accentColor={entry.accentColor}
+              acpRegistryAgentId={entry.acpRegistryAgentId}
+              acpRegistryIconUrl={entry.acpRegistryIconUrl}
+              iconClassName="size-3.5 opacity-70"
+            />
+          ) : null}
+        </OverviewStateMark>
         <span
           className={cn(
             "min-w-0 font-medium",
@@ -453,11 +519,19 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
         >
           {row.title}
         </span>
-        {row.leadTitle ? (
-          <span className="min-w-0 shrink truncate text-muted-foreground">{row.leadTitle}</span>
+        {lead ? (
+          <span className="min-w-0 shrink truncate text-muted-foreground">{lead}</span>
         ) : null}
+        {machine ? <span className="shrink-0 text-xs text-muted-foreground">{machine}</span> : null}
       </div>
-      <div className="flex h-5 shrink-0 items-center gap-1 justify-self-end [grid-area:meta]">
+      {/* The chevron button's 5px inset is pulled into the row's padding so its glyph closes
+          the line at the same edge as the bare chevrons of Recently finished. */}
+      <div
+        className={cn(
+          "flex h-5 shrink-0 items-center gap-1 justify-self-end [grid-area:meta]",
+          opens && "-me-1.25",
+        )}
+      >
         <span className="text-xs tabular-nums text-muted-foreground">
           {waitedLabel(row.since, now)}
         </span>
@@ -476,7 +550,12 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
           </Button>
         ) : null}
       </div>
-      <div className="min-w-0 [grid-area:detail] @lg/needs-you:self-center">
+      <div
+        className={cn(
+          "min-w-0 pl-5.5 [grid-area:detail]",
+          pictures === null && "@lg/needs-you:self-center",
+        )}
+      >
         <p className="line-clamp-2 text-sm break-words text-muted-foreground">
           {needsYouDetailText(row)}
           {row.resetsAt !== null ? ` · ${resetLabel(row.resetsAt, now)}` : null}
@@ -487,29 +566,147 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
           </p>
         ) : null}
       </div>
-      {buttons.length > 0 ? (
-        <div className="mt-1.5 flex flex-wrap gap-1.5 [grid-area:buttons] @lg/needs-you:mt-0 @lg/needs-you:justify-end @lg/needs-you:self-center">
+      {pictures !== null ? (
+        <NeedsYouRowPictures
+          row={row}
+          pictures={pictures}
+          buttons={buttons}
+          busy={busy}
+          onAction={onAction}
+          onExpandImage={props.onExpandImage}
+        />
+      ) : buttons.length > 0 ? (
+        <div className="mt-1.5 flex flex-wrap gap-1.5 pl-5.5 [grid-area:buttons] @lg/needs-you:mt-0 @lg/needs-you:justify-end @lg/needs-you:self-center @lg/needs-you:pl-0">
           {buttons.map((action, index) => (
-            <Button
+            <NeedsYouRowButton
               key={`${action.type}:${action.label}`}
-              size="sm"
-              variant={index === 0 ? "default" : "outline"}
+              row={row}
+              action={action}
+              primary={index === 0}
               disabled={busy || (row.kind === "link-paused" && !canChangeLink)}
-              onClick={(event) => {
-                event.stopPropagation();
-                void onAction(row, action);
-              }}
-            >
-              {action.label}
-              {action.type === "answer" && action.recommended ? (
-                <span className="sr-only"> (recommended)</span>
-              ) : null}
-            </Button>
+              onAction={onAction}
+            />
           ))}
         </div>
       ) : null}
     </li>
   );
 });
+
+function NeedsYouRowButton(props: {
+  row: NeedsYouRow;
+  action: NeedsYouAction;
+  primary: boolean;
+  disabled: boolean;
+  onAction: (row: NeedsYouRow, action: NeedsYouAction) => Promise<void> | void;
+}) {
+  const { row, action, onAction } = props;
+  return (
+    <Button
+      size="sm"
+      variant={props.primary ? "default" : "outline"}
+      disabled={props.disabled}
+      onClick={(event) => {
+        event.stopPropagation();
+        void onAction(row, action);
+      }}
+    >
+      {action.label}
+      {action.type === "answer" && action.recommended ? (
+        <span className="sr-only"> (recommended)</span>
+      ) : null}
+    </Button>
+  );
+}
+
+/**
+ * A question row's pictures, small: the question's own above the options, each option's
+ * above its answer button, or the first few on their own with "+N" when the row cannot
+ * answer in place. Any picture opens the chat card's viewer.
+ */
+function NeedsYouRowPictures(props: {
+  row: NeedsYouRow;
+  pictures: NeedsYouPictures;
+  buttons: ReadonlyArray<NeedsYouAction>;
+  busy: boolean;
+  onAction: (row: NeedsYouRow, action: NeedsYouAction) => Promise<void> | void;
+  onExpandImage: (preview: ExpandedImagePreview) => void;
+}) {
+  const { row, pictures, buttons, onAction } = props;
+  const { gallery } = pictures;
+  // Stable by content: rows are rebuilt every minute, and a new list must not reload pictures.
+  const resourcesKey = JSON.stringify(gallery.map(questionImageResource));
+  const resources = useMemo(
+    () => JSON.parse(resourcesKey) as ReadonlyArray<AssetResource>,
+    [resourcesKey],
+  );
+  const urls = useAssetUrls(row.environmentId, resources);
+  const thumbnail = (image: UserInputImage) => (
+    <QuestionImageThumbnail
+      image={image}
+      url={urls[gallery.indexOf(image)] ?? null}
+      onExpand={() => {
+        const preview = buildQuestionImagePreview(
+          gallery.map((entry, index) => ({ image: entry, url: urls[index] ?? null })),
+          image,
+          row.environmentId,
+        );
+        if (preview) props.onExpandImage(preview);
+      }}
+    />
+  );
+  return (
+    <div className="mt-1.5 flex min-w-0 flex-col gap-1.5 pl-5.5 [grid-area:buttons]">
+      {pictures.reference ? <div className="w-28">{thumbnail(pictures.reference)}</div> : null}
+      {buttons.length > 0 ? (
+        <div className="flex flex-wrap items-end gap-1.5">
+          {buttons.map((action, index) => {
+            const key = `${action.type}:${action.label}`;
+            const button = (
+              <NeedsYouRowButton
+                key={key}
+                row={row}
+                action={action}
+                primary={index === 0}
+                disabled={props.busy}
+                onAction={onAction}
+              />
+            );
+            return action.type === "answer" && action.image ? (
+              <div key={key} className="flex w-28 flex-col gap-1">
+                {thumbnail(action.image)}
+                {button}
+              </div>
+            ) : (
+              button
+            );
+          })}
+        </div>
+      ) : null}
+      {pictures.options.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {pictures.options.map((image) => (
+            <div key={image.attachmentId} className="w-24">
+              {thumbnail(image)}
+            </div>
+          ))}
+          {pictures.more > 0 ? (
+            <Button
+              size="sm"
+              variant="outline"
+              aria-label={`${pictures.more} more pictures: open the chat`}
+              onClick={(event) => {
+                event.stopPropagation();
+                void onAction(row, OPEN_ACTION);
+              }}
+            >
+              +{pictures.more}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 const OPEN_ACTION: NeedsYouAction = { type: "open", label: "Open" };

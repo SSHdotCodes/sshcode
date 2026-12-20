@@ -303,7 +303,7 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
     saveThread: Effect.fn("MobileEnvironmentCache.saveThread")(function* (environmentId, snapshot) {
       const threadId = snapshot.projection.thread.id;
       const isLatest = threadWriteOrder.beginSave(environmentId, threadId);
-      const payload = yield* encodeStoredThreadSnapshot({
+      const record = yield* encodeStoredThreadSnapshot({
         schemaVersion: ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION,
         environmentId,
         threadId,
@@ -311,14 +311,15 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
       }).pipe(Effect.mapError((cause) => persistenceError("save-thread", cause)));
       if (!isLatest()) return;
       yield* (
-        payload === undefined
+        record === undefined
           ? database.removeCache(environmentId, "thread", threadId)
           : database.saveCache(
               environmentId,
               "thread",
               threadId,
               MOBILE_THREAD_CACHE_SCHEMA_VERSION,
-              payload,
+              record.payload,
+              record.firstScreen,
             )
       ).pipe(Effect.mapError(mapDatabaseError("save-thread")));
     }),

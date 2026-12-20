@@ -167,4 +167,87 @@ describe("ProcessResourceMonitor", () => {
       );
     }),
   );
+
+  it.effect("redacts secret-looking argv and native errors in process history", () =>
+    Effect.gen(function* () {
+      const marker = "synthetic-history-secret-443322";
+      const readAt = DateTime.makeUnsafe("2026-05-05T10:00:00.000Z");
+      const history: ResourceTelemetryHistoryWithLegacyBuckets = {
+        readAt,
+        windowMs: 60_000,
+        bucketMs: 10_000,
+        sampleIntervalMs: 1_000,
+        retainedSampleCount: 1,
+        buckets: [],
+        legacyBackendBuckets: [],
+        topProcesses: [
+          {
+            identity: { pid: 5_100, startTimeMs: 300 },
+            ppid: process.pid,
+            depth: 1,
+            name: "cloudflared",
+            command: `cloudflared tunnel run --token ${marker} --max-tokens 100`,
+            category: "server-child",
+            firstSeenAt: readAt,
+            lastSeenAt: readAt,
+            currentCpuPercent: 1,
+            avgCpuPercent: 1,
+            maxCpuPercent: 1,
+            cpuTimeMs: 500,
+            currentRssBytes: 1_024,
+            peakRssBytes: 1_024,
+            ioReadBytes: 0,
+            ioWriteBytes: 0,
+            ioSemantics: "storage",
+            sampleCount: 1,
+          },
+        ],
+        health: {
+          native: {
+            status: "degraded",
+            lastSampleAt: Option.some(readAt),
+            lastError: Option.some(`auth failed: Bearer ${marker}`),
+          },
+          desktop: {
+            status: "healthy",
+            lastSampleAt: Option.some(readAt),
+            lastError: Option.none(),
+          },
+          sidecarVersion: Option.some("0.1.0"),
+          sidecarPid: Option.some(9_000),
+          restartCount: 0,
+          collectionDurationMicros: 100,
+          scannedProcessCount: 1,
+          retainedProcessCount: 1,
+          inaccessibleProcessCount: 0,
+        },
+      };
+      const layer = ProcessResourceMonitor.layer.pipe(
+        Layer.provide(
+          Layer.succeed(
+            ResourceTelemetry.ResourceTelemetry,
+            ResourceTelemetry.ResourceTelemetry.of({
+              latest: Effect.die("unused"),
+              changes: Stream.empty,
+              subscribe: Effect.die("unused"),
+              readHistory: () => Effect.succeed(history),
+              refresh: Effect.die("unused"),
+              validateProcessIdentity: () => Effect.die("unused"),
+              retry: Effect.die("unused"),
+            }),
+          ),
+        ),
+      );
+
+      const result = yield* Effect.service(ProcessResourceMonitor.ProcessResourceMonitor).pipe(
+        Effect.flatMap((monitor) => monitor.readHistory({ windowMs: 60_000, bucketMs: 10_000 })),
+        Effect.provide(layer),
+      );
+
+      expect(result.topProcesses[0]?.command).toBe(
+        "cloudflared tunnel run --token [REDACTED] --max-tokens 100",
+      );
+      expect(Option.getOrUndefined(result.error)?.message).toBe("auth failed: Bearer [REDACTED]");
+    }),
+  );
 });

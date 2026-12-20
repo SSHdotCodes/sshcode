@@ -58,6 +58,7 @@ export const RowAura = memo(function RowAura({
   return (
     <SessionAura
       effect={resolved.effect}
+      tuning={look?.tuning}
       color={resolved.color}
       seed={seed}
       tone={shownTone}

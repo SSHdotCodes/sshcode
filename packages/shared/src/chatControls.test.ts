@@ -1,7 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 
 import {
+  codexSleepLabel,
+  turnWait,
+  turnWaitClock,
+  turnWaitLabel,
   QUIET_TURN_AFTER_MS,
   msUntilQuietTurn,
   quietTurnLabel,
@@ -197,5 +203,121 @@ describe("quiet turn label", () => {
   it("says nothing when the last activity is unknown", () => {
     expect(quietTurnLabel(null, last)).toBeNull();
     expect(quietTurnLabel(Number.NaN, last)).toBeNull();
+  });
+});
+
+describe("a running turn that only waits", () => {
+  const started = Date.parse("2026-12-17T20:00:00.000Z");
+  const step = (
+    detail: string,
+    overrides: Partial<NonNullable<OrchestrationV2ThreadShell["currentStep"]>> = {},
+  ) => ({
+    itemType: "dynamic_tool",
+    detail,
+    startedAt: DateTime.makeUnsafe(started),
+    running: true,
+    ...overrides,
+  });
+  const shell = (
+    overrides: Partial<Parameters<typeof turnWait>[0]> = {},
+  ): Parameters<typeof turnWait>[0] => ({
+    activityRunStatus: "running",
+    currentStep: step(codexSleepLabel(2_100_000, false)),
+    pendingRuntimeRequest: null,
+    longRunningWork: { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 2 },
+    ...overrides,
+  });
+
+  it("names the subagents a Codex sleep waits on, with the time left on its timer", () => {
+    const wait = turnWait(shell());
+    expect(wait).toEqual({ subagents: 2, endsAtMs: started + 2_100_000, sinceMs: started });
+    expect(turnWaitLabel(wait!)).toBe("Waiting on 2 subagents");
+    expect(turnWaitClock(wait!, started + 60_000)).toBe("34m left");
+    expect(turnWaitClock(wait!, started + 2_100_000 - 30_000)).toBe("30s left");
+    // Time up: the sleep ends any moment, so it claims no time at all.
+    expect(turnWaitClock(wait!, started + 2_100_000)).toBeNull();
+  });
+
+  it("says one subagent, and plain Waiting when the count is unknown", () => {
+    const one = { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 1 };
+    expect(turnWaitLabel(turnWait(shell({ longRunningWork: one }))!)).toBe("Waiting on 1 subagent");
+    expect(turnWaitLabel(turnWait(shell({ longRunningWork: undefined }))!)).toBe("Waiting");
+  });
+
+  it("reads every sleep length the server labels, and only a running sleep", () => {
+    for (const ms of [500, 1000, 2500, 90_000]) {
+      const wait = turnWait(shell({ currentStep: step(codexSleepLabel(ms, false)) }));
+      expect(wait?.endsAtMs).toBe(started + ms);
+    }
+    expect(turnWait(shell({ currentStep: step(codexSleepLabel(90_000, true)) }))).toBeNull();
+    expect(turnWait(shell({ currentStep: step("Wait 90s", { running: false }) }))).toBeNull();
+  });
+
+  it("waits on chats the server found it blocked on, counting up from the wait's start", () => {
+    const wait = turnWait(
+      shell({
+        currentStep: step("mcp__t3-code__t3_thread_wait"),
+        blockedOnThreadWait: true,
+        longRunningWork: undefined,
+      }),
+    );
+    expect(wait).toEqual({ subagents: 0, endsAtMs: null, sinceMs: started });
+    expect(turnWaitLabel(wait!)).toBe("Waiting");
+    expect(turnWaitClock(wait!, started + 12 * 60_000)).toBe("12m");
+  });
+
+  it("is working again the moment the turn does anything else", () => {
+    // A newer step replaces the sleep as the turn's latest: a stale wait never lingers.
+    expect(
+      turnWait(shell({ currentStep: step("Wait 2100s", { itemType: "command_execution" }) })),
+    ).toBeNull();
+    expect(
+      turnWait(shell({ currentStep: { ...step("npm test"), itemType: "command_execution" } })),
+    ).toBeNull();
+    expect(turnWait(shell({ currentStep: step("Read file") }))).toBeNull();
+    expect(turnWait(shell({ currentStep: null }))).toBeNull();
+    // Tool names that only look like a wait are someone else's tool.
+    expect(turnWait(shell({ currentStep: step("Wait for deploy 30s") }))).toBeNull();
+    expect(turnWait(shell({ currentStep: step("wait 30s") }))).toBeNull();
+  });
+
+  it("takes the server's word when it sends one, over the latest step", () => {
+    // The server saw real work beside the sleep: working, though the latest step is the sleep.
+    expect(turnWait(shell({ turnWait: null }))).toBeNull();
+    // A Codex wait for agents, or foreground children: the server names them and their start.
+    expect(
+      turnWait(
+        shell({
+          currentStep: step("Wait for 2 agents"),
+          turnWait: { since: "2026-12-17T20:00:00.000Z", subagents: 2 },
+        }),
+      ),
+    ).toEqual({ subagents: 2, endsAtMs: null, sinceMs: started });
+    expect(turnWait(shell({ turnWait: { until: "2026-12-17T20:35:00.000Z" } }))).toEqual({
+      subagents: 0,
+      endsAtMs: started + 2_100_000,
+      sinceMs: null,
+    });
+    // Still never over a request for the user.
+    const request = {
+      id: "request-1",
+      kind: "user_input",
+      createdAt: DateTime.makeUnsafe(started),
+    } as unknown as NonNullable<OrchestrationV2ThreadShell["pendingRuntimeRequest"]>;
+    expect(
+      turnWait(shell({ turnWait: { subagents: 1 }, pendingRuntimeRequest: request })),
+    ).toBeNull();
+  });
+
+  it("keeps approvals, questions and turns that are not running in their own states", () => {
+    const request = {
+      id: "request-1",
+      kind: "approval",
+      createdAt: DateTime.makeUnsafe(started),
+    } as unknown as NonNullable<OrchestrationV2ThreadShell["pendingRuntimeRequest"]>;
+    expect(turnWait(shell({ pendingRuntimeRequest: request }))).toBeNull();
+    for (const activityRunStatus of ["preparing", "starting", "waiting", null] as const) {
+      expect(turnWait(shell({ activityRunStatus }))).toBeNull();
+    }
   });
 });

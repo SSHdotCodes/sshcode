@@ -45,7 +45,10 @@ const MCP_PROTOCOL_VERSION = "2025-06-18";
 
 export interface AcpMcpStdioBridgeOptions {
   readonly endpoint: string;
+  /** T3's credential, or empty when bridging a user's own server. */
   readonly authorization: string;
+  /** A user's HTTP MCP server's configured headers (`T3_ACP_MCP_HEADERS`). */
+  readonly headers?: Readonly<Record<string, string>>;
   readonly input: NodeJS.ReadableStream;
   readonly output: { write(chunk: string): unknown };
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
@@ -178,6 +181,10 @@ export function callAcpMcpTool(
 
 export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.Effect<void> {
   const fetchImplementation = options.fetchImplementation ?? fetch;
+  const identity = {
+    ...options.headers,
+    ...(options.authorization === "" ? {} : { authorization: options.authorization }),
+  };
   return Effect.gen(function* () {
     // Dispatch happens synchronously on the single stream fiber, so plain
     // locals carry the shared session state; forwards mutate them in
@@ -224,7 +231,7 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           fetchImplementation(options.endpoint, {
             method: "DELETE",
             headers: {
-              authorization: options.authorization,
+              ...identity,
               "mcp-session-id": owner.id!,
               ...(owner.version === null ? {} : { "mcp-protocol-version": owner.version }),
             },
@@ -251,9 +258,9 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
               fetchImplementation(options.endpoint, {
                 method: "POST",
                 headers: {
+                  ...identity,
                   "content-type": "application/json",
                   accept: "application/json, text/event-stream",
-                  authorization: options.authorization,
                   ...(owner.id === null ? {} : { "mcp-session-id": owner.id }),
                   ...(owner.version === null ? {} : { "mcp-protocol-version": owner.version }),
                 },
@@ -458,10 +465,27 @@ export async function runAcpMcpCliFastPath(
     return;
   }
   if (command === "acp-mcp-bridge") {
+    let headers: unknown = {};
+    try {
+      headers = JSON.parse(process.env.T3_ACP_MCP_HEADERS ?? "{}");
+    } catch {
+      // Rejected below with the other malformed shapes.
+    }
+    if (
+      typeof headers !== "object" ||
+      headers === null ||
+      Array.isArray(headers) ||
+      Object.values(headers).some((value) => typeof value !== "string")
+    ) {
+      process.stderr.write("T3_ACP_MCP_HEADERS must be a JSON object of strings.\n");
+      process.exitCode = 2;
+      return;
+    }
     await Effect.runPromise(
       runAcpMcpStdioBridge({
         endpoint,
         authorization,
+        headers: headers as Record<string, string>,
         input: process.stdin,
         output: process.stdout,
       }),

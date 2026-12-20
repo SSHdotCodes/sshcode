@@ -306,8 +306,13 @@ describe("Token use cost line", () => {
     expect(view?.rows).toHaveLength(1);
   });
 
-  it("names Devin only for its registry agent and maps the measured direct drivers", () => {
+  it("names supported registry agents and maps the measured direct drivers", () => {
     expect(agentTokenHarness("acpRegistry", "devin")).toBe("devin");
+    expect(agentTokenHarness("acpRegistry", "mistral-vibe")).toBe("mistralVibe");
+    expect(agentTokenHarness("acpRegistry", "hermes")).toBe("hermes");
+    expect(agentTokenHarness("acpRegistry", "qwen-code")).toBe("qwenCode");
+    expect(agentTokenHarness("acpRegistry", "qwen")).toBe("qwenCode");
+    expect(agentTokenHarness("qwenCode")).toBe("qwenCode");
     expect(agentTokenHarness("acpRegistry", "kimi")).toBeNull();
     expect(agentTokenHarness("antigravity")).toBe("antigravity");
     expect(agentTokenHarness("opencode")).toBe("opencode");
@@ -316,6 +321,26 @@ describe("Token use cost line", () => {
     expect(agentTokenHarness("stepCode")).toBe("stepCode");
     expect(agentTokenHarness("cursor")).toBe("cursor");
     expect(agentTokenHarness(undefined)).toBeNull();
+  });
+
+  it("renders labels for Mistral Vibe, Hermes, and Qwen Code rows", () => {
+    const view = agentTokenCostLine(
+      "default",
+      report(
+        (["mistralVibe", "hermes", "qwenCode"] as const).map((harness) => ({
+          harness,
+          low: level(1),
+          default: level(4_000, harness === "mistralVibe"),
+          high: level(1),
+          turns: 1,
+        })),
+      ),
+    );
+    expect(view?.rows.map((row) => row.text)).toEqual([
+      "Mistral Vibe · about 1,000 tokens",
+      "Hermes · about 1,000 tokens",
+      "Qwen Code · about 1,000 tokens",
+    ]);
   });
 
   it("includes a harness measurement detail in its breakdown row", () => {

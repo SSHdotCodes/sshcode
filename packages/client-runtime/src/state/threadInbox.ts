@@ -66,6 +66,21 @@ type InboxThreadInput = Pick<
   "id" | "environmentId" | "createdAt" | "unsettledAt" | "latestRun"
 >;
 
+// Shell rows are immutable. A client-observed return can change independently.
+const returnTimes = new WeakMap<InboxThreadInput, number>();
+function shellReturnTime(thread: InboxThreadInput) {
+  const previous = returnTimes.get(thread);
+  if (previous !== undefined) return previous;
+  const time = Math.max(
+    toSortableTimestamp(thread.createdAt) ?? 0,
+    toSortableTimestamp(thread.unsettledAt ?? undefined) ?? 0,
+    toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined) ?? 0,
+    toSortableTimestamp(thread.latestRun?.completedAt ?? undefined) ?? 0,
+  );
+  returnTimes.set(thread, time);
+  return time;
+}
+
 /** The inbox lists threads newest first by when each last came back to the
     user, so a thread that leaves the Working section lands on top.
     `observedReturnAt` adds returns the server does not stamp, such as an
@@ -77,13 +92,7 @@ export function sortInboxThreadsByReturn<T extends InboxThreadInput>(
   const timestamps = new Map(
     threads.map((thread) => [
       thread,
-      Math.max(
-        toSortableTimestamp(thread.createdAt) ?? 0,
-        toSortableTimestamp(thread.unsettledAt ?? undefined) ?? 0,
-        toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined) ?? 0,
-        toSortableTimestamp(thread.latestRun?.completedAt ?? undefined) ?? 0,
-        observedReturnAt?.(thread) ?? 0,
-      ),
+      Math.max(shellReturnTime(thread), observedReturnAt?.(thread) ?? 0),
     ]),
   );
   return sortNewestFirst(threads, timestamps);

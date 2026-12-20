@@ -27,6 +27,10 @@ import { shortLinkId } from "@t3tools/provider-core/server/linkedPeerText";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import {
+  type CallerAttachmentAccess,
+  treeAttachmentThreadIds,
+} from "../assets/LocalFileAttachments.ts";
 import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { resolveTaskReference } from "../orchestration-v2/taskReference.ts";
@@ -215,6 +219,28 @@ const ownLineageNodeReader = <E>(threads: {
   typeof threads.getThreadLineageNode === "function"
     ? threads.getThreadLineageNode
     : undefined;
+
+export const hasLocalThreadAncestry = Effect.fnUntraced(function* <E>(
+  threads: {
+    readonly getThreadShell: (threadId: ThreadId) => Effect.Effect<AncestorLinkNode | null, E>;
+    readonly getThreadLineageNode?: (
+      threadId: ThreadId,
+    ) => Effect.Effect<AncestorLinkNode | null, E>;
+  },
+  caller: LinkNode,
+) {
+  const readNode = ownLineageNodeReader(threads) ?? threads.getThreadShell;
+  let current = caller;
+  for (let depth = 0; depth < 64; depth++) {
+    const { parentThreadId, parentEnvironmentId } = current.lineage;
+    if (parentEnvironmentId !== undefined) return false;
+    if (parentThreadId === null) return true;
+    const parent = yield* readNode(parentThreadId).pipe(Effect.option);
+    if (Option.isNone(parent) || parent.value === null) return false;
+    current = parent.value;
+  }
+  return false;
+});
 
 export type CallerThreadAccess =
   | { readonly restricted: false }
@@ -725,7 +751,8 @@ export function assertLiveCaller({ caller, scope }: Caller) {
   if (caller === undefined) return Effect.void;
   return caller.archivedAt !== null ||
     caller.activeRunId === null ||
-    caller.providerInstanceId !== scope.thread?.providerInstanceId
+    (caller.activeRunProviderInstanceId ?? caller.providerInstanceId) !==
+      scope.thread?.providerInstanceId
     ? Effect.fail(
         new OrchestratorMcpFailure({
           code: "parent_not_active",
@@ -813,4 +840,90 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
 export const newCommandId = Effect.fn("mcp.newCommandId")(function* () {
   const crypto = yield* Crypto.Crypto;
   return CommandId.make(`mcp:${yield* crypto.randomUUIDv4().pipe(Effect.orDie)}`);
+});
+
+/**
+ * Whether `caller` is bound by a link and which threads' finalized files in `attachmentsDir`
+ * `caller` may read for `copyToThread` or `show_card`: its own tree (itself, subagents, workflow
+ * siblings, and forks) when unrestricted, narrowed to its linked subagent tree (excluding link
+ * peers, bots, and unowned store files) when restricted.
+ */
+export const callerAttachmentAccess = Effect.fn("mcp.callerAttachmentAccess")(function* (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "getThreadLineageNode" | "getShellSnapshot" | "mayHaveThreadLink"
+  >,
+  caller: LinkNode | undefined,
+  extraThreadIds: Iterable<ThreadId> = [],
+): Effect.fn.Return<
+  {
+    readonly shared: boolean;
+    readonly allowedThreadIds: ReadonlySet<ThreadId>;
+  } & CallerAttachmentAccess
+> {
+  const allowed = new Set<ThreadId>(extraThreadIds);
+  if (caller === undefined) {
+    return { shared: false, allowedThreadIds: allowed };
+  }
+  allowed.add(caller.id);
+
+  const callerLineage: LinkNode["lineage"] | undefined = caller.lineage;
+  if (callerLineage === undefined) {
+    return { shared: false, allowedThreadIds: allowed };
+  }
+
+  const threadsWithLink = {
+    ...threads,
+    mayHaveThreadLink:
+      Object.hasOwn(threads, "mayHaveThreadLink") && typeof threads.mayHaveThreadLink === "function"
+        ? threads.mayHaveThreadLink
+        : () => Effect.succeed(false),
+  };
+
+  const access = yield* callerThreadAccess(threadsWithLink, caller);
+  if (access.restricted) {
+    if (
+      !Object.hasOwn(threads, "getShellSnapshot") ||
+      typeof threads.getShellSnapshot !== "function"
+    ) {
+      for (const ancestorId of access.allowedAncestors) {
+        if (!isKnownBotThread(ancestorId)) allowed.add(ancestorId);
+      }
+      return { shared: true, allowedThreadIds: allowed };
+    }
+    const scoped = yield* allowedThreadIdsForCaller(
+      { getShellSnapshot: threads.getShellSnapshot },
+      access,
+      caller,
+      { includeLocalLinkPeers: false },
+    );
+    if (scoped !== null) {
+      for (const id of scoped) allowed.add(id);
+    }
+    return { shared: true, allowedThreadIds: allowed };
+  }
+
+  return {
+    shared: false,
+    allowedThreadIds: yield* treeAttachmentThreadIds(threads, caller, allowed),
+  };
+});
+
+/**
+ * Threads whose stored files in `attachmentsDir` `caller` may read for `copyToThread` or
+ * `show_card`: its own tree (itself, subagents, workflow siblings, and forks), narrowed to its
+ * linked subagent tree (excluding link peers and bots) when `caller` is restricted.
+ */
+export const allowedAttachmentThreadIdsForCaller = Effect.fn(
+  "mcp.allowedAttachmentThreadIdsForCaller",
+)(function* (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "getThreadLineageNode" | "getShellSnapshot" | "mayHaveThreadLink"
+  >,
+  caller: LinkNode | undefined,
+  extraThreadIds: Iterable<ThreadId> = [],
+): Effect.fn.Return<ReadonlySet<ThreadId>> {
+  const result = yield* callerAttachmentAccess(threads, caller, extraThreadIds);
+  return result.allowedThreadIds;
 });

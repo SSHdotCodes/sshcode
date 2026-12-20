@@ -4,13 +4,16 @@ import { ProviderInstanceMutation } from "./providerInstance.ts";
 import * as Schema from "effect/Schema";
 import { GitPreparePullRequestThreadInput } from "./git.ts";
 import {
+  AuthAccessReadScope,
   AuthAccessWriteScope,
+  AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
   AuthProvidersManageScope,
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
+  AuthSharingWriteScope,
   AuthSourceControlWriteScope,
   type AuthEnvironmentScope,
 } from "./auth.ts";
@@ -19,6 +22,7 @@ import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
+  [WS_METHODS.serverGetUsageContributors]: AuthDiagnosticsReadScope,
   [WS_METHODS.overviewGetSummary]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverRecordAutoModelFeedback]: AuthSettingsWriteScope,
   [WS_METHODS.serverDecideAutoModelTask]: AuthSettingsWriteScope,
@@ -40,10 +44,20 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.claudeRcCommand]: AuthOrchestrationOperateScope,
   [WS_METHODS.apiKeysManage]: AuthSettingsWriteScope,
   [WS_METHODS.secretsAnswerRequest]: AuthOrchestrationOperateScope,
+  [WS_METHODS.e2eDevicesList]: AuthAccessReadScope,
+  [WS_METHODS.e2eDevicesRemove]: AuthAccessWriteScope,
+  [WS_METHODS.ownerPhonesList]: AuthAccessReadScope,
+  [WS_METHODS.ownerPhonesRemove]: AuthAccessWriteScope,
+  [WS_METHODS.ownerPhonesStartPairing]: AuthAccessWriteScope,
+  [WS_METHODS.ownerPhonesClaim]: AuthSharingWriteScope,
   [WS_METHODS.harnessDefaultsUpdate]: AuthSettingsWriteScope,
   // Unsent prompts are private to trusted devices.
   [WS_METHODS.draftsSubscribe]: AuthSettingsWriteScope,
   [WS_METHODS.draftsWrite]: AuthSettingsWriteScope,
+  // Opening an app on the owner's Mac: owner devices only.
+  [WS_METHODS.shellOpenMacApp]: AuthSettingsWriteScope,
+  // The owner's own vocabulary, read from their messages: owner devices only.
+  [WS_METHODS.composerPersonalWords]: AuthSettingsWriteScope,
   [WS_METHODS.notesMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.subagentRankingsToggleThumb]: AuthOrchestrationOperateScope,
   [WS_METHODS.teamBoardSubscribe]: AuthOrchestrationReadScope,
@@ -116,6 +130,9 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  // A contributor list includes chat titles and links alongside quota data.
+  if (method === WS_METHODS.serverGetUsageContributors)
+    return [AuthDiagnosticsReadScope, AuthOrchestrationReadScope];
   if (
     method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
     Predicate.isObject(input) &&
@@ -184,15 +201,6 @@ export function clientRpcRequiredScopes(
     input.action !== "status"
   )
     return [AuthOrchestrationOperateScope, AuthFilesystemWriteScope];
-  if (
-    method === WS_METHODS.apiKeysManage &&
-    typeof input === "object" &&
-    input !== null &&
-    "action" in input &&
-    input.action === "list"
-  )
-    // List uses the server read grant; the command guard covers mutations.
-    return [];
   // The Models chat edits harness configs on the host, like a settings change.
   if (method === WS_METHODS.modelManagerRequest)
     return [AuthOrchestrationOperateScope, AuthSettingsWriteScope];

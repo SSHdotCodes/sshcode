@@ -136,11 +136,7 @@ export const make = Effect.gen(function* () {
   const synchronize = Effect.fn("ThreadPullRequestServiceV2.synchronize")(function* (
     request: RefreshRequest,
   ) {
-    const [threadSnapshot, projectShells] = yield* Effect.all([
-      readThreadSnapshot(request),
-      projectStore.listShells(),
-    ]);
-    const projects = new Map(projectShells.map((project) => [project.id, project]));
+    const threadSnapshot = yield* readThreadSnapshot(request);
     if (request.backfill) {
       for (const thread of threadSnapshot.threads) {
         if (
@@ -169,6 +165,11 @@ export const make = Effect.gen(function* () {
           pendingBackfill.has(thread.id)) &&
         (thread.branch !== null || thread.branchPullRequest != null),
     );
+    if (threads.length === 0) return;
+    const projectShells = yield* projectStore.listShells(
+      request.threadId === null ? undefined : { projectIds: [threads[0]!.projectId] },
+    );
+    const projects = new Map(projectShells.map((project) => [project.id, project]));
     const groups = Map.groupBy(threads, (thread) =>
       JSON.stringify([thread.projectId, thread.worktreePath, thread.branch]),
     );

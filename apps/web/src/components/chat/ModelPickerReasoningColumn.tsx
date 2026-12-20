@@ -134,7 +134,12 @@ function EffortSlider(props: {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const activeIndex = dragIndex ?? selectedIndex;
   const active = levels[activeIndex];
-  const currentLabel = active ? effortChoiceLabel(active) : props.fallbackLabel;
+  const showingDefault = props.isDefault && activeIndex === selectedIndex;
+  const currentLabel = active
+    ? showingDefault
+      ? active.label
+      : effortChoiceLabel(active)
+    : props.fallbackLabel;
   const last = levels.length - 1;
   const onlyLevel = levels[0];
   const percent = last > 0 && activeIndex >= 0 ? (100 * activeIndex) / last : 0;
@@ -145,10 +150,10 @@ function EffortSlider(props: {
     <div className={cn("shrink-0 px-1 pt-1 pb-1.5", props.disabled && "opacity-64")}>
       <div className="flex items-center gap-2 px-1 text-sm">
         <span className="truncate font-medium text-foreground">
-          {currentLabel ?? "Default"}
-          {currentLabel && props.isDefault && activeIndex === selectedIndex ? (
-            <span className="font-normal text-muted-foreground"> · Default</span>
+          {currentLabel && showingDefault ? (
+            <span className="font-normal text-muted-foreground">Default · </span>
           ) : null}
+          {currentLabel ?? "Default"}
         </span>
         {!props.isDefault ? (
           <button
@@ -354,7 +359,13 @@ export function ModelPickerReasoningColumn(
       ? traits.ultrathinkInBodyText
       : false;
   const override = effort ? traits.selectValue(effort) : "";
-  const value = override || (effort?.nativeValue ?? getProviderOptionCurrentValue(effort));
+  const value =
+    override ||
+    getProviderOptionCurrentValue(
+      effort,
+      traits.modelSelection,
+      traitsInput.reportedModelSelection,
+    );
   const choices =
     effort?.options.filter((choice) => choice.label.toLowerCase() !== "default") ?? [];
   const { levels, otherChoices } = effortChoices(choices);

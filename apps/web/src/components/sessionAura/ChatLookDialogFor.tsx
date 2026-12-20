@@ -1,8 +1,12 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
-import { presentSessionBoxCached } from "@t3tools/client-runtime/state/session-boxes";
+import {
+  presentSessionBoxCached,
+  sessionBoxFacesFor,
+  sessionBoxFaceThreads,
+} from "@t3tools/client-runtime/state/session-boxes";
 import { useMemo } from "react";
 
-import { useThreadShell } from "../../state/entities";
+import { useThreadShell, useThreadShells } from "../../state/entities";
 import { useThreadAppearance } from "../../state/threadAppearance";
 import { toastManager } from "../ui/toast";
 import {
@@ -22,15 +26,22 @@ export function ChatLookDialogFor({
   readonly onClose: () => void;
 }) {
   const shell = useThreadShell(threadRef);
+  const allThreads = useThreadShells();
   const look = useThreadAppearance(threadRef.environmentId, threadRef.threadId);
+  const faces = useMemo(() => sessionBoxFacesFor(sessionBoxFaceThreads(allThreads)), [allThreads]);
   const base = useMemo(() => {
     if (shell === null) return undefined;
     const now = Math.floor(Date.now() / 60_000) * 60_000;
     return rowAuraBase(
       shell,
-      presentSessionBoxCached(shell, { now, unseen: false, compact: true }),
+      presentSessionBoxCached(shell, {
+        now,
+        unseen: false,
+        compact: true,
+        face: faces.get(shell.id),
+      }),
     );
-  }, [shell]);
+  }, [shell, faces]);
   if (shell === null || base === undefined) return null;
 
   const setting = look.pictureSetting;
@@ -39,6 +50,7 @@ export function ChatLookDialogFor({
     setting.kind === "image" ? { kind: "custom", url: shownUrl } : { kind: setting.kind };
   const pictureColor = look.picture.kind === "image" ? (look.picture.color ?? null) : null;
   const current: ChatLookCurrent = {
+    suggested: look.suggestedBackground,
     effect: look.background.effect,
     color: look.background.color,
     picture,

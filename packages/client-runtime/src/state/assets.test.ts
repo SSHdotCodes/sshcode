@@ -12,6 +12,7 @@ import {
   WS_METHODS,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -87,6 +88,92 @@ describe("asset collection keys", () => {
 });
 
 describe("createAssetEnvironmentAtoms", () => {
+  it.effect.each(["phone", "desktop"] as const)(
+    "refreshes only visible %s media on a new session",
+    (surface) =>
+      Effect.gen(function* () {
+        const environmentId = EnvironmentId.make("remote");
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+        const refetched = yield* Deferred.make<void>();
+        const calls: string[] = [];
+        const session = (generation: number) =>
+          ({
+            client: {
+              [WS_METHODS.assetsCreateUrl]: ({ resource }: { resource: { path: string } }) =>
+                Effect.gen(function* () {
+                  const key = `${generation}${resource.path}`;
+                  calls.push(key);
+                  if (key === "2/visible.png") yield* Deferred.succeed(refetched, undefined);
+                  return { relativeUrl: `/api/assets/${key}`, expiresAt: 999999 };
+                }),
+            },
+          }) as unknown as RpcSession;
+        const channel = yield* SubscriptionRef.make<Option.Option<RpcSession>>(
+          Option.some(session(1)),
+        );
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: new PrimaryConnectionTarget({
+            environmentId,
+            label: "Fixture",
+            httpBaseUrl: "https://remote.test",
+            wsBaseUrl: "wss://remote.test",
+          }),
+          state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected",
+          }),
+          session: channel,
+          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const environments = EnvironmentRegistry.EnvironmentRegistry.of({
+          run: (_id, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          followStream: (_id, stream) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        } as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const assets = createAssetEnvironmentAtoms(
+          Atom.runtime(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environments)),
+          surface === "desktop" ? Atom.make(null) : undefined,
+        );
+        const resource = (key: string) => ({
+          _tag: "media-file" as const,
+          threadId: ThreadId.make("test"),
+          path: `/${key}.png`,
+        });
+        const thumb = (key: string) =>
+          assets.createUrl({ environmentId, input: { resource: resource(key) } });
+        const read = (key: string) =>
+          AtomRegistry.getResult(registry, thumb(key), { suspendOnWaiting: true });
+        const prior = Array.from({ length: 12 }, (_, i) => String(i));
+        const unmount = registry.mount(
+          assets.createUrls({ environmentId, resources: prior.map(resource) }),
+        );
+        for (const key of prior) yield* read(key);
+        unmount();
+        yield* Effect.yieldNow;
+        const visible = registry.mount(thumb("visible"));
+        yield* Effect.addFinalizer(() => Effect.sync(visible));
+        yield* read("visible");
+        expect(calls.length).toBe(13);
+        // The same socket can reuse its still-fresh URL.
+        expect((yield* read("1")).relativeUrl).toBe("/api/assets/1/1.png");
+        yield* Effect.yieldNow;
+        expect(calls.length).toBe(13);
+        calls.length = 0;
+        yield* SubscriptionRef.set(channel, Option.some(session(2)));
+        yield* Deferred.await(refetched);
+        yield* read("visible");
+        expect(calls).toEqual(["2/visible.png"]);
+        // An image that returns after reconnect must use the new session.
+        expect((yield* read("1")).relativeUrl).toBe("/api/assets/2/1.png");
+        expect(calls).toEqual(["2/visible.png", "2/1.png"]);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect.each([
     { name: "missing video", path: "/tmp/clip.mp4", fallback: true },
     { name: "literal filename characters", path: "/tmp/frame#one?two.png", fallback: true },

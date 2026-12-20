@@ -54,7 +54,10 @@ export const make = FileSystem.makeNoop({
   readFileString: (path) => syncFs("readFileString", path, () => NodeFS.readFileSync(path, "utf8")),
   makeDirectory: (path, options) =>
     syncFs("makeDirectory", path, () => {
-      NodeFS.mkdirSync(path, { recursive: options?.recursive ?? false });
+      NodeFS.mkdirSync(path, {
+        recursive: options?.recursive ?? false,
+        ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+      });
     }),
   remove: (path, options) =>
     syncFs("remove", path, () =>
@@ -65,7 +68,10 @@ export const make = FileSystem.makeNoop({
     ),
   writeFileString: (path, data, options) =>
     syncFs("writeFileString", path, () =>
-      NodeFS.writeFileSync(path, data, { flag: options?.flag ?? "w" }),
+      NodeFS.writeFileSync(path, data, {
+        flag: options?.flag ?? "w",
+        ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+      }),
     ),
 });
 

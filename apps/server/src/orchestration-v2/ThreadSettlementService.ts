@@ -328,9 +328,7 @@ export const make = Effect.gen(function* () {
     // A sweep for one thread reads only that thread's candidate row.
     const threads = yield* projections.getSettlementCandidates(threadId);
     if (threads.length === 0) return;
-    const projectShells = yield* projectStore.listShells();
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const projects = new Map(projectShells.map((project) => [project.id, project]));
     // A merge event re-sweeps every candidate, not just the threads linked to
     // the merged pull request: most threads carry no link and settle from
     // their branch lookup, which would otherwise wait for the next minute's
@@ -404,7 +402,18 @@ export const make = Effect.gen(function* () {
           thread.linkedPullRequest != null ||
           thread.branchPullRequest != null,
       );
-    if (lookupCandidates.length === 0) return;
+    const [first] = lookupCandidates;
+    if (first === undefined) return;
+    // A linked pull request may belong to a different project than the checkout.
+    const reference = first.linkedPullRequest ?? first.branchPullRequest;
+    const projectIds =
+      reference && reference.projectId !== first.projectId
+        ? [first.projectId, reference.projectId]
+        : [first.projectId];
+    const projectShells = yield* projectStore.listShells(
+      threadId === undefined ? undefined : { projectIds },
+    );
+    const projects = new Map(projectShells.map((project) => [project.id, project]));
     const scratchRoot = Option.getOrUndefined(yield* managedFolders.scratchRoot);
     // Use the same cwd as the sidebar so both paths share GitManager's PR cache.
     const lookupCwdByThreadId = new Map<string, string>();

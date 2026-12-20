@@ -39,7 +39,7 @@ export type LimitForecast =
       readonly pace: "average" | "recent";
     }
   | {
-      readonly kind: "lasts" | "out" | "almostOut";
+      readonly kind: "lasts" | "out" | "almostOut" | "steady";
       readonly windowId: string;
       readonly label: string;
       readonly resetsAt: number;
@@ -105,6 +105,8 @@ export function limitForecast(
         : null;
     // An account at its limit cannot contribute more spending before the first reset.
     if (limited) return [{ used, limited, rate: 0, usesRecent: false, resetsAt }];
+    // Missing history can fall back to the average. A measured flat period supersedes it.
+    if (member.recentUsageFlat) return [{ used, limited, rate: 0, usesRecent: false, resetsAt }];
     const recent = validRecentPace(member);
     const usesRecent = recent !== null && (average === null || recent / HOUR > average);
     const rate = usesRecent ? recent / HOUR : average;
@@ -116,6 +118,13 @@ export function limitForecast(
   const base = { windowId: window.id, label: window.label, resetsAt };
   if (timed.every((member) => member.limited)) return { kind: "out", ...base };
   if (isUsageWindowAlmostOut(window)) return { kind: "almostOut", ...base };
+  if (
+    window.members.every(
+      ({ window: member }) => member.recentUsageFlat || isUsageWindowLimited(member),
+    )
+  ) {
+    return { kind: "steady", ...base };
+  }
   const left = timed.reduce((sum, member) => sum + (100 - member.used), 0) / timed.length;
   if (timed.some((member) => member.rate === null)) return null;
   const rate = timed.reduce((sum, member) => sum + member.rate!, 0) / timed.length;
@@ -140,6 +149,7 @@ export function usageWindowForecast(
 }
 
 function validRecentPace(window: ServerProviderUsageWindow): number | null {
+  if (window.recentUsageFlat) return null;
   const rate = window.recentPercentPerHour;
   return rate !== undefined && Number.isFinite(rate) && rate > 0 ? rate : null;
 }
@@ -327,6 +337,8 @@ export function describeLimitForecast(
       };
     case "out":
       return { text: `Limit reached until ${reset}.`, warn: true };
+    case "steady":
+      return { text: "No increase recorded in the last 30 minutes.", warn: false };
     case "lasts":
       return { text: `On pace to make it to ${reset}.`, warn: false };
   }
@@ -405,6 +417,7 @@ export function bankedResetTip(
     return { kind: "beforeExpiry", expiresAt, resetsAt };
   }
   const first = short[0];
+  if (!first && forecasts.some((forecast) => forecast.kind === "steady")) return null;
   if (!first) return { kind: "notNeeded", resetsAt };
   const { forecast } = first;
   return forecast.kind === "runsOut"

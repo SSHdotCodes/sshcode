@@ -328,6 +328,8 @@ const config: ExpoConfig = {
   web: {
     favicon: variant.assets.appIcon,
   },
+  // Only for the files babel.config.js lists.
+  experiments: { reactCompiler: true },
   plugins: [
     "expo-asset",
     [

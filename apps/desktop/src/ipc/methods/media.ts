@@ -4,9 +4,12 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Electron from "electron";
 import * as DesktopAssets from "../../app/DesktopAssets.ts";
+import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
+import { getDesktopUrl } from "../../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import * as Channels from "../channels.ts";
+import { isTrustedMainFrameSender, type TrustedMainFrameWindow } from "../trustedOrigin.ts";
 import { DesktopMediaStore, validateDesktopMediaInput } from "./mediaStore.ts";
 
 class DesktopMediaError extends Schema.TaggedError<DesktopMediaError>()("DesktopMediaError", {
@@ -17,26 +20,24 @@ class DesktopMediaError extends Schema.TaggedError<DesktopMediaError>()("Desktop
   }
 }
 
-/** Only the main frame of the app's main window may use native media actions. */
+/** Only the live main frame of the app's main window at a trusted origin may use native media actions. */
 export function isTrustedMediaSender(
   event: DesktopIpc.DesktopIpcInvokeEvent | undefined,
-  main: { readonly webContents: { readonly id: number; readonly mainFrame: unknown } } | null,
+  main: TrustedMainFrameWindow | null,
+  allowedOriginUrl?: string,
 ): boolean {
-  return (
-    event !== undefined &&
-    main !== null &&
-    event.sender === main.webContents &&
-    event.senderFrame === main.webContents.mainFrame &&
-    event.senderFrame != null
-  );
+  return isTrustedMainFrameSender({ event, window: main, allowedOriginUrl });
 }
 
-export function mediaIpcMethods(store: DesktopMediaStore) {
+export function mediaIpcMethods(store: DesktopMediaStore, allowedOriginUrl?: string) {
   const trustedWindow = Effect.fn("desktop.ipc.media.trustedWindow")(function* (
     event: DesktopIpc.DesktopIpcInvokeEvent | undefined,
   ) {
     const main = yield* (yield* ElectronWindow.ElectronWindow).main;
-    if (Option.isNone(main) || !isTrustedMediaSender(event, Option.getOrNull(main)))
+    if (
+      Option.isNone(main) ||
+      !isTrustedMediaSender(event, Option.getOrNull(main), allowedOriginUrl)
+    )
       return yield* new DesktopMediaError({ cause: "unauthorized sender" });
     return main.value;
   });
@@ -99,8 +100,9 @@ export function startDesktopMediaDrag(
   token: unknown,
   store: DesktopMediaStore,
   icon: () => Electron.NativeImage,
+  allowedOriginUrl?: string,
 ): boolean {
-  if (!isTrustedMediaSender(event, main)) return false;
+  if (!isTrustedMediaSender(event, main, allowedOriginUrl)) return false;
   const file = store.get(token);
   if (!file || !main) return false;
   try {
@@ -116,9 +118,11 @@ export function startDesktopMediaDrag(
 export const installMediaIpc = Effect.fn("desktop.ipc.installMedia")(function* () {
   if ((yield* HostProcess.Platform) !== "darwin") return;
   const ipc = yield* DesktopIpc.DesktopIpc;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const windows = yield* ElectronWindow.ElectronWindow;
   const assets = yield* DesktopAssets.DesktopAssets;
   const icons = yield* assets.iconPaths;
+  const allowedOriginUrl = getDesktopUrl(environment.isDevelopment);
   const maybeStore = yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: () => DesktopMediaStore.create(),
@@ -131,22 +135,30 @@ export const installMediaIpc = Effect.fn("desktop.ipc.installMedia")(function* (
   );
   if (Option.isNone(maybeStore)) return;
   const store = maybeStore.value;
-  const methods = mediaIpcMethods(store);
+  const methods = mediaIpcMethods(store, allowedOriginUrl);
   yield* ipc.handle(methods.prepare);
   yield* ipc.handle(methods.preview);
   yield* ipc.handle(methods.close);
   const onDrag = (event: Electron.IpcMainEvent, token: unknown) => {
+    if (!ipc.isTrustedEvent(event)) return;
     const main = Option.getOrNull(Effect.runSync(windows.main));
-    startDesktopMediaDrag(event, main, token, store, () => {
-      let icon = Option.isSome(icons.png)
-        ? Electron.nativeImage.createFromPath(icons.png.value)
-        : Electron.nativeImage.createEmpty();
-      if (icon.isEmpty())
-        icon = Electron.nativeImage.createFromDataURL(
-          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
-        );
-      return icon;
-    });
+    startDesktopMediaDrag(
+      event,
+      main,
+      token,
+      store,
+      () => {
+        let icon = Option.isSome(icons.png)
+          ? Electron.nativeImage.createFromPath(icons.png.value)
+          : Electron.nativeImage.createEmpty();
+        if (icon.isEmpty())
+          icon = Electron.nativeImage.createFromDataURL(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+          );
+        return icon;
+      },
+      allowedOriginUrl,
+    );
   };
   yield* Effect.acquireRelease(
     Effect.sync(() => Electron.ipcMain.on(Channels.DRAG_DESKTOP_MEDIA_CHANNEL, onDrag)),

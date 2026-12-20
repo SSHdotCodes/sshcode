@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ClientSettingsSchema,
@@ -338,5 +339,24 @@ describe("DesktopClientSettings", () => {
         );
       }),
     ),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "writes client settings with user-private POSIX permissions",
+    () =>
+      withClientSettings(
+        Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const settings = yield* DesktopClientSettings.DesktopClientSettings;
+
+          yield* settings.set(DEFAULT_CLIENT_SETTINGS);
+
+          const dirInfo = yield* fileSystem.stat(environment.stateDir);
+          const fileInfo = yield* fileSystem.stat(environment.clientSettingsPath);
+          assert.equal(dirInfo.mode & 0o777, 0o700);
+          assert.equal(fileInfo.mode & 0o777, 0o600);
+        }),
+      ),
   );
 });

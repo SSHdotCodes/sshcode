@@ -1,6 +1,6 @@
 import { useIsFocused, useNavigation } from "@react-navigation/native";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
 
 /** Only a visible, foreground chat may advance the cross-device read watermark. */
@@ -43,6 +43,22 @@ export function useThreadVisit(props: {
     showContent,
     visitThread,
   } = props;
+  const visible = showContent && focused && active && lastVisitedAt !== undefined;
+  const [boundary, setBoundary] = useState<{
+    threadKey: string;
+    lastVisitedAt: string | null;
+    openedAt: string;
+  } | null>(null);
+  const capture = useEffectEvent((key: string) => {
+    setBoundary({
+      threadKey: key,
+      lastVisitedAt: lastVisitedAt ?? null,
+      openedAt: new Date().toISOString(),
+    });
+  });
+  useLayoutEffect(() => {
+    if (visible) capture(threadKey);
+  }, [visible, threadKey]);
   useEffect(() => {
     if (!showContent || !focused || !active || lastVisitedAt === undefined) return;
     const updatedAtMs = Date.parse(updatedAt);
@@ -82,4 +98,5 @@ export function useThreadVisit(props: {
     focused,
     active,
   ]);
+  return boundary?.threadKey === threadKey ? boundary : null;
 }

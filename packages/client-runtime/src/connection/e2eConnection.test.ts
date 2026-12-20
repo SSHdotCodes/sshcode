@@ -159,6 +159,34 @@ const entryOf = (routes: ReadonlyArray<ConnectionRoute>): ConnectionCatalogEntry
 });
 const LAN = bearerRoute("lan", "studio.lan.example.test");
 const TAILNET = bearerRoute("tailnet", "studio.tail0000.ts.net");
+/** A direct address the server reported over T3 Connect: it signs in with that credential. */
+const learnedRoute = (origin: string): ConnectionRoute => {
+  const connectionId = `learned:${ENVIRONMENT_ID}:${origin}`;
+  return {
+    target: new BearerConnectionTarget({
+      environmentId: ENVIRONMENT_ID,
+      label: LABEL,
+      connectionId,
+    }),
+    profile: Option.some(
+      new BearerConnectionProfile({
+        connectionId,
+        environmentId: ENVIRONMENT_ID,
+        label: LABEL,
+        httpBaseUrl: `${origin}/`,
+        wsBaseUrl: `${origin.replace(/^http/, "ws")}/`,
+        learned: true,
+        learnedOn: "secure-session",
+        authorization: "t3-connect",
+      }),
+    ),
+  };
+};
+const HOME_LAN = "http://192.168.1.20:3773";
+/** Tailscale Serve in front of the Mac's server. */
+const SERVE = "https://studio.tail0000.ts.net:3773";
+const LEARNED_LAN = learnedRoute(HOME_LAN);
+const LEARNED_SERVE = learnedRoute(SERVE);
 const RELAY: ConnectionRoute = {
   target: new RelayConnectionTarget({ environmentId: ENVIRONMENT_ID, label: LABEL }),
   profile: Option.none(),
@@ -413,7 +441,7 @@ const harness = Effect.fn("E2eConnectionTest.harness")(function* (options: Harne
         get: (id) =>
           Effect.succeed(
             Option.fromUndefinedOr(
-              [LAN, TAILNET]
+              [LAN, TAILNET, LEARNED_LAN, LEARNED_SERVE]
                 .flatMap((route) => Option.toArray(route.profile))
                 .find((profile) => profile.connectionId === id),
             ),
@@ -2141,16 +2169,313 @@ describe("session mode on T3 Connect", () => {
   );
 
   it.live(
-    "only T3 Connect: a direct route keeps its plaintext socket with a server that offers it",
+    "a direct route paired with its own token keeps its plaintext socket, key remembered or not",
+    () =>
+      Effect.gen(function* () {
+        // Session mode carries the T3 Connect login only. A paired token is a bearer token: it
+        // has no key to prove a handshake with, so it stays off the encrypted socket.
+        const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+        const { trust } = memoryTrust();
+        yield* Effect.promise(() =>
+          trust.rememberServerKey(ENVIRONMENT_ID, mac.publicKey, FAKE_ENROLLED_AT),
+        );
+        const h = yield* harness({ e2e: platform(mac, trust), descriptor: OFFERING_DESCRIPTOR });
+        const lease = yield* connect(h, entryOf([LAN, TAILNET]));
+        expect(lease.prepared.e2e).toBeUndefined();
+        expect(connectionEncryption(lease.prepared)).toBeUndefined();
+        expect(mac.connections).toHaveLength(0);
+        expect(h.sockets).toHaveLength(1);
+        mac.close();
+      }).pipe(Effect.scoped),
+  );
+});
+
+describe("session mode on a direct route signed in with T3 Connect", () => {
+  const rememberKey = (
+    trust: ReturnType<typeof memoryTrust>["trust"],
+    mac: ReturnType<typeof fakeMac>,
+  ) =>
+    Effect.promise(() => trust.rememberServerKey(ENVIRONMENT_ID, mac.publicKey, FAKE_ENROLLED_AT));
+  const choose = (trust: ReturnType<typeof memoryTrust>["trust"], hostPort: string) =>
+    Effect.promise(() =>
+      trust.setPlaintextChoice(ENVIRONMENT_ID, { v: 1, hostPort, chosenAt: FAKE_ENROLLED_AT }),
+    );
+  type SessionLogin = {
+    readonly url: string;
+    readonly dpop: string;
+    readonly authorization?: string;
+  };
+
+  it.live(
+    "a home LAN address: the T3 Connect login rides the encrypted socket, its proof naming that address",
+    () =>
+      Effect.gen(function* () {
+        // Gate covered: the owner's phone at home prefers the LAN route it learned over T3
+        // Connect, and the server grants an added phone's key its owner rights only inside the
+        // encrypted socket. Over plain `/ws` it never had them.
+        const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+        const { trust } = memoryTrust();
+        yield* rememberKey(trust, mac);
+        const h = yield* harness({ e2e: platform(mac, trust), descriptor: OFFERING_DESCRIPTOR });
+        const fiber = yield* connect(h, entryOf([LEARNED_LAN])).pipe(Effect.forkChild);
+        const connection = yield* answerConfig(mac);
+        const lease = yield* Fiber.join(fiber);
+        expect(lease.prepared).toMatchObject({
+          e2e: true,
+          httpBaseUrl: "https://studio-env.e2e.invalid",
+          displayBaseUrl: `${HOME_LAN}/`,
+          httpAuthorization: null,
+          plain: { httpBaseUrl: `${HOME_LAN}/`, httpAuthorization: { _tag: "Dpop" } },
+        });
+        expect(lease.prepared.target).toEqual(LEARNED_LAN.target);
+        expect(connectionEncryption(lease.prepared)).toBe("end-to-end");
+        expect(h.sockets).toEqual([]);
+        expect(mac.connections.map((c) => c.url)).toEqual(["ws://192.168.1.20:3773/api/e2e/ws"]);
+        const login = connection.message3()?.session as SessionLogin;
+        const upgrade = new URL(login.url, "https://x.invalid");
+        expect(upgrade.pathname).toBe("/ws");
+        expect(upgrade.searchParams.get("wsTicket")).toBe("ticket-1");
+        expect(upgrade.searchParams.get("dpop")).toBeNull();
+        // The URL the server rebuilds from the upgrade's Host on this route, not the tunnel's.
+        expect(login.dpop).toBe(`proof:${HOME_LAN}/api/e2e/ws#${connection.transcript()}`);
+        // No relay round trip and no extra one: the descriptor and ticket the route always used.
+        expect(yield* Ref.get(h.relayCalls)).toBe(0);
+        expect(h.fetch.calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+          `GET ${HOME_LAN}/.well-known/t3/environment`,
+          `POST ${HOME_LAN}/api/auth/websocket-ticket/rpc`,
+        ]);
+        mac.close();
+      }).pipe(Effect.scoped),
+    60_000,
+  );
+
+  it.live(
+    "a phone on Tailscale Serve: the header login goes inside, nothing goes out before the socket",
+    () =>
+      Effect.gen(function* () {
+        const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+        const { trust } = memoryTrust();
+        yield* rememberKey(trust, mac);
+        const h = yield* harness({
+          e2e: platform(mac, trust),
+          config: OFFERING_CONFIG,
+          upgradeHeaders: true,
+        });
+        const fiber = yield* connect(h, entryOf([LEARNED_SERVE])).pipe(Effect.forkChild);
+        const connection = yield* answerConfig(mac);
+        const lease = yield* Fiber.join(fiber);
+        expect(lease.prepared).toMatchObject({ e2e: true, displayBaseUrl: `${SERVE}/` });
+        expect(mac.connections.map((c) => c.url)).toEqual([
+          "wss://studio.tail0000.ts.net:3773/api/e2e/ws",
+        ]);
+        const login = connection.message3()?.session as SessionLogin;
+        expect(login.authorization).toBe("DPoP cached-access-token");
+        expect(new URL(login.url, "https://x.invalid").pathname).toBe("/ws");
+        expect(login.dpop).toBe(`proof:${SERVE}/api/e2e/ws#${connection.transcript()}`);
+        expect(h.fetch.calls).toEqual([]);
+        expect(h.sockets).toEqual([]);
+        mac.close();
+      }).pipe(Effect.scoped),
+    60_000,
+  );
+
+  it.live.each([
+    ["a server that does not offer it", { descriptor: DESCRIPTOR }],
+    ["a phone that opens its socket before any descriptor", { upgradeHeaders: true }],
+  ] as const)(
+    "first use, %s: the route connects as it did before, nothing tried",
+    ([, options]) =>
+      Effect.gen(function* () {
+        // A device that has never reached this server encrypted has nothing to protect yet on
+        // a route the relay does not carry, and the server's own word is all it can go on.
+        const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+        const { trust } = memoryTrust();
+        const h = yield* harness({ e2e: platform(mac, trust), ...options });
+        const route = "upgradeHeaders" in options ? LEARNED_SERVE : LEARNED_LAN;
+        const lease = yield* connect(h, entryOf([route]));
+        expect(lease.prepared.e2e).toBeUndefined();
+        expect(connectionEncryption(lease.prepared)).toBeUndefined();
+        expect(mac.connections).toEqual([]);
+        expect(h.sockets).toHaveLength(1);
+        mac.close();
+      }).pipe(Effect.scoped),
+    60_000,
+  );
+
+  it.live(
+    "first use with a server that offers it: encrypted, and from then on never plaintext by itself",
     () =>
       Effect.gen(function* () {
         const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
         const { trust } = memoryTrust();
         const h = yield* harness({ e2e: platform(mac, trust), descriptor: OFFERING_DESCRIPTOR });
-        const lease = yield* connect(h, entryOf([LAN, TAILNET]));
-        expect(lease.prepared.e2e).toBeUndefined();
-        expect(mac.connections).toHaveLength(0);
+        const fiber = yield* connect(h, entryOf([LEARNED_LAN])).pipe(
+          Effect.scoped,
+          Effect.forkChild,
+        );
+        yield* answerConfig(mac);
+        expect((yield* Fiber.join(fiber)).prepared.e2e).toBe(true);
+        expect(yield* seenKey(trust)).toEqual(mac.publicKey);
+
+        // The same route, its encrypted socket now blocked: an error with the choice, no
+        // plaintext socket.
+        const attempts: string[] = [];
+        const blocked = yield* harness({
+          e2e: platform(mac, trust, { openSocket: refusedSocket(attempts) }),
+          descriptor: DESCRIPTOR,
+        });
+        const error = yield* connect(blocked, entryOf([LEARNED_LAN])).pipe(
+          Effect.scoped,
+          Effect.flip,
+        );
+        expect(error).toMatchObject({ _tag: "ConnectionTransientError", plaintextOffer: true });
+        expect(attempts).toEqual(["ws://192.168.1.20:3773/api/e2e/ws"]);
+        expect(blocked.sockets).toEqual([]);
         mac.close();
       }).pipe(Effect.scoped),
+    60_000,
   );
+
+  it.live(
+    "first use, a socket that cannot be made: plaintext as before, unchosen, and it rests after two",
+    () =>
+      Effect.gen(function* () {
+        const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+        const { trust, items } = memoryTrust();
+        const attempts: string[] = [];
+        const h = yield* harness({
+          e2e: platform(mac, trust, { openSocket: refusedSocket(attempts) }),
+          descriptor: OFFERING_DESCRIPTOR,
+        });
+        // One build, as in an app: the rest is this run's memory.
+        const services = yield* Layer.build(h.layer);
+        for (const [round, tried] of [
+          [1, 1],
+          [2, 2],
+          [3, 2],
+        ] as const) {
+          const lease = yield* Effect.gen(function* () {
+            const driver = yield* ConnectionDriver.ConnectionDriver;
+            return yield* driver.connect(entryOf([LEARNED_LAN]), () => Effect.void);
+          }).pipe(Effect.provide(services), Effect.scoped);
+          expect(lease.prepared.e2e).toBeUndefined();
+          expect(connectionEncryption(lease.prepared)).toBeUndefined();
+          expect(attempts).toHaveLength(tried);
+          expect(h.sockets).toHaveLength(round);
+          // Its login does not say the user chose it, because nobody did.
+          expect(new URL(h.sockets[round - 1]!.url).searchParams.get("dpop")).toBe(
+            `proof:${HOME_LAN}/ws`,
+          );
+        }
+        expect([...items.keys()]).toEqual([]);
+        mac.close();
+      }).pipe(Effect.scoped),
+    60_000,
+  );
+
+  it.live(
+    "the user's choice is per address: one for the T3 Connect tunnel does not open the LAN",
+    () =>
+      Effect.gen(function* () {
+        const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+        const { trust } = memoryTrust();
+        yield* rememberKey(trust, mac);
+        const attempts: string[] = [];
+        const h = yield* harness({
+          e2e: platform(mac, trust, { openSocket: refusedSocket(attempts) }),
+          descriptor: OFFERING_DESCRIPTOR,
+        });
+        yield* choose(trust, "tunnel.example.test:443");
+        expect(
+          yield* connect(h, entryOf([LEARNED_LAN])).pipe(Effect.scoped, Effect.flip),
+        ).toMatchObject({ plaintextOffer: true });
+        expect(h.sockets).toEqual([]);
+
+        yield* choose(trust, "192.168.1.20:3773");
+        const lease = yield* connect(h, entryOf([LEARNED_LAN]));
+        // Encrypted first, then the plaintext socket, which says it was chosen.
+        expect(attempts).toHaveLength(2);
+        expect(lease.prepared).toMatchObject({ plaintextChosen: true });
+        expect(connectionEncryption(lease.prepared)).toBe("none-chosen");
+        expect(h.sockets).toHaveLength(1);
+        expect(new URL(h.sockets[0]!.url).searchParams.get("dpop")).toBe(
+          `proof:${HOME_LAN}/ws!plain`,
+        );
+        mac.close();
+      }).pipe(Effect.scoped),
+    60_000,
+  );
+
+  it.live("attack: another key on the LAN address stops there, choice or not", () =>
+    Effect.gen(function* () {
+      // Attack covered: a host on the LAN answers at the Mac's address with its own key.
+      // Falling back to `/ws` would hand it the login the encrypted socket withheld.
+      const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+      const impostor = fakeMac({ environmentId: ENVIRONMENT_ID });
+      const { trust } = memoryTrust();
+      yield* rememberKey(trust, mac);
+      yield* choose(trust, "192.168.1.20:3773");
+      const h = yield* harness({
+        e2e: platform(impostor, trust),
+        descriptor: OFFERING_DESCRIPTOR,
+      });
+      const error = yield* connect(h, entryOf([LEARNED_LAN])).pipe(Effect.flip);
+      expect(error).toMatchObject({ _tag: "ConnectionBlockedError", identityChanged: true });
+      expect(h.sockets).toEqual([]);
+      expect(impostor.connections[0]!.message3()).toBeUndefined();
+      mac.close();
+      impostor.close();
+    }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "through the registry: the LAN's offer, choosing it, and taking it back",
+    () =>
+      Effect.gen(function* () {
+        const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+        const { trust } = memoryTrust();
+        yield* rememberKey(trust, mac);
+        const attempts: string[] = [];
+        const h = yield* harness({
+          e2e: platform(mac, trust, { openSocket: refusedSocket(attempts) }),
+          descriptor: OFFERING_DESCRIPTOR,
+        });
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          yield* awaitState(registry, (state) => state.lastFailure?.plaintextOffer === true);
+          expect(h.sockets).toEqual([]);
+
+          yield* registry.connectWithoutEncryption(ENVIRONMENT_ID);
+          const chosen = yield* awaitState(registry, (state) => state.phase === "connected");
+          expect(chosen.encryption).toBe("none-chosen");
+          expect(new URL(h.sockets[0]!.url).host).toBe("192.168.1.20:3773");
+          expect(new URL(h.sockets[0]!.url).searchParams.get("dpop")).toBe(
+            `proof:${HOME_LAN}/ws!plain`,
+          );
+
+          yield* registry.stopConnectingWithoutEncryption(ENVIRONMENT_ID);
+          yield* awaitState(
+            registry,
+            (state) => state.phase !== "connected" && state.lastFailure?.plaintextOffer === true,
+          );
+          expect(h.sockets).toHaveLength(1);
+          expect(h.sockets[0]!.readyState).toBe(3);
+        }).pipe(Effect.provide(registryOver(h, [LEARNED_LAN])));
+        mac.close();
+      }).pipe(Effect.scoped),
+    60_000,
+  );
+
+  it("routes that race keep their own outcome: a changed key on one stops only that one", () => {
+    const memory = E2eClient.makeSessionModeMemory(realClock);
+    memory.ended(ENVIRONMENT_ID, `${HOME_LAN}/`, { state: "blocked", reason: "identity-changed" });
+    memory.preparing(ENVIRONMENT_ID, `${SERVE}/`);
+    memory.ended(ENVIRONMENT_ID, `${SERVE}/`, { state: "blocked", reason: "session-invalid" });
+    expect(memory.next(ENVIRONMENT_ID, `${HOME_LAN}/`)).toBe("stop");
+    expect(memory.next(ENVIRONMENT_ID, `${SERVE}/`)).toBe("plaintext");
+    expect(memory.next(ENVIRONMENT_ID, TUNNEL)).toBe("plaintext-counted");
+    memory.forget(ENVIRONMENT_ID);
+    expect(memory.next(ENVIRONMENT_ID, `${HOME_LAN}/`)).toBe("plaintext-counted");
+  });
 });

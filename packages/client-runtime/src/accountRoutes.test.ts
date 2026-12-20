@@ -218,6 +218,21 @@ describe("accountStandings", () => {
     expect(accountRoomLabel(standings.byInstance.get("opencode"))).toBeNull();
   });
 
+  it("names the account a draft keeps on a near-tie, matching its This chat row", () => {
+    const even = [
+      account("claudeAgent", "Max 1", 40),
+      account("claudeAgent_work", "Max 2", 41),
+    ];
+    const nameOf = (instanceId: string) =>
+      even.find((provider) => provider.instanceId === instanceId)!.displayName!;
+    for (const instanceId of ["claudeAgent", "claudeAgent_work"]) {
+      const standings = accountStandings(even, { instanceId, model }, NOW, nameOf);
+      expect(standings.newChatNote).toMatch(
+        new RegExp(`^New chats start on ${nameOf(instanceId)}:`),
+      );
+    }
+  });
+
   it("is empty for a model on a single account", () => {
     const standings = accountStandings(providers, { instanceId: "opencode", model }, NOW);
     expect(standings.pickedInstanceId).toBeNull();

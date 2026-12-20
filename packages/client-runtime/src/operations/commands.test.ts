@@ -418,6 +418,7 @@ describe("V2 environment commands", () => {
               projectId: v2Projection.thread.projectId,
               title: "Debug",
               modelSelection: v2Projection.thread.modelSelection,
+              modelPick: { model: v2Projection.thread.modelSelection.model, modelPickedAt: 12 },
               runtimeMode: "full-access",
               interactionMode: "default",
               branch: null,
@@ -427,6 +428,11 @@ describe("V2 environment commands", () => {
           },
         }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
         expect(launches[0]?.initialMessage).toMatchObject(expandDebugCommand("/debug stale phone"));
+        expect(launches[0]?.modelPick).toEqual({
+          model: v2Projection.thread.modelSelection.model,
+          modelPickedAt: 12,
+        });
+        expect(launches[0]?.modelSelection).not.toHaveProperty("modelPick");
         expect(JSON.stringify(launches[0])).not.toContain("Debug workflow:");
       }).pipe(Effect.provide(layerTestCrypto)),
   );
@@ -1285,6 +1291,10 @@ describe("V2 environment commands", () => {
 
       yield* updateThreadMetadata({
         commandId: CommandId.make("switch-provider"),
+        modelPick: {
+          model: "claude-sonnet-4-6",
+          effort: { id: "effort", value: "high", pickedAt: 15 },
+        },
         fallbackRuntimeMode: "approval-required",
         threadId: v2ThreadId,
         modelSelection: {
@@ -1304,6 +1314,10 @@ describe("V2 environment commands", () => {
         {
           type: "thread.model-selection.set",
           commandId: "switch-provider",
+          modelPick: {
+            model: "claude-sonnet-4-6",
+            effort: { id: "effort", value: "high", pickedAt: 15 },
+          },
           threadId: v2ThreadId,
           modelSelection: {
             instanceId: "claude",

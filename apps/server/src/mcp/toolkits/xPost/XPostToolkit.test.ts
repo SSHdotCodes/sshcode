@@ -113,7 +113,7 @@ it.effect("reads without a thread or approval, returning text first and opt-in M
   }),
 );
 
-it.effect("read-only deep searches fall back to Grok when the archive returns no posts", () =>
+it.effect("read-only history calls use Grok without a paid request even with a saved key", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-26T00:00:00.000Z"));
     const query = "from:xai grok until:2026-11-01";
@@ -129,8 +129,7 @@ it.effect("read-only deep searches fall back to Grok when the archive returns no
         name: "search_x",
         arguments: { query: `  ${query}  `, deep: true },
       });
-      expect(fetch).toHaveBeenCalledTimes(1);
-      expect(new URL(String(fetch.mock.calls[0]?.[0])).pathname).toBe("/2/tweets/search/all");
+      expect(fetch).not.toHaveBeenCalled();
       expect(found.isError).toBe(false);
       expect(found.content).toEqual([{ type: "text", text: "@xai · a post" }]);
       expect(found.structuredContent).toEqual({ posts: "@xai · a post" });
@@ -202,7 +201,14 @@ it.live.each([
     output: encodeJson({ data: [{ text: creditProblem }] }),
     isError: false,
   },
-])("search_x reports the $name through MCP", ({ tool, output, isError }) =>
+  {
+    name: "empty response with a formatted no-match answer and a paid key",
+    tool: "X__search_posts_all",
+    output: encodeJson({ data: [] }),
+    answer: "**NO_MATCHES**",
+    isError: false,
+  },
+])("search_x reports the $name through MCP", ({ tool, output, isError, answer }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -221,7 +227,10 @@ it.live.each([
         status: "completed",
         rawOutput: { type: "MCP", output: { OkayOutput: output } },
       },
-      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "NO_MATCHES" } },
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: answer ?? "NO_MATCHES" },
+      },
     ];
     const binaryPath = writeFakeCli({
       directory,
@@ -262,23 +271,27 @@ it.live.each([
         } as unknown as ProviderInstance,
       ]),
     });
+    const shared = vi.fn(() => Effect.succeed(isError ? undefined : Redacted.make("fixture")));
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+      throw new Error("Unexpected HTTP request");
+    });
     const result = yield* Effect.flatMap(McpServer.McpServer, (server) =>
       server.callTool({ name: "search_x", arguments: { query: "from:xai" } }),
     ).pipe(
       Effect.provide(
         McpHttpServer.layerXPostToolkit.pipe(
           Layer.provideMerge(McpServer.McpServer.layer),
-          Layer.provide(noSavedKey),
+          Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ shared })),
           Layer.provide(registry),
           Layer.provide(ServerSettings.layerTest()),
         ),
       ),
-      Effect.provideService(FetchHttpClient.Fetch, async () => {
-        throw new Error("Unexpected HTTP request");
-      }),
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
       Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
       Effect.provideService(McpSchema.McpServerClient, client),
     );
+    expect(fetch).not.toHaveBeenCalled();
+    expect(shared).toHaveBeenCalledTimes(isError ? 1 : 0);
     expect(result.isError).toBe(isError);
     expect(result.content[0]).toMatchObject({
       type: "text",

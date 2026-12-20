@@ -71,7 +71,10 @@ export function useAssetUrl(
   environmentId: EnvironmentId | null,
   resource: AssetResource | null,
 ): string | null {
-  const state = useAssetUrlState(environmentId, resource);
+  // Without a resource there is no URL, whatever the connection does, so don't follow it. Every
+  // chat row without a picture calls this, and a reconnect changes the session and the
+  // connection several times.
+  const state = useAssetUrlState(resource === null ? null : environmentId, resource);
   return state._tag === "Success" ? state.url : null;
 }
 

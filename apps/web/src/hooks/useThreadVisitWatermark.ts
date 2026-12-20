@@ -1,4 +1,10 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+
+const subscribeVisibility = (listener: () => void) => {
+  document.addEventListener("visibilitychange", listener);
+  return () => document.removeEventListener("visibilitychange", listener);
+};
+const isVisible = () => document.visibilityState !== "hidden";
 
 /** Hold the unread boundary that was visible when this thread opened. */
 export function useThreadVisitWatermark(
@@ -12,24 +18,26 @@ export function useThreadVisitWatermark(
     openedAt: string;
     lastVisitedAt: string | null;
   } | null>(null);
+  const visible = useSyncExternalStore(subscribeVisibility, isVisible, () => true);
+  const ready = lastVisitedAt !== undefined;
+  const capture = useEffectEvent((key: string) => {
+    setWatermark({
+      threadKey: key,
+      lastVisitedAt: lastVisitedAt ?? null,
+      openedAt: new Date().toISOString(),
+    });
+  });
+  // Activity reconnects layout effects when a kept chat is shown again. Capture
+  // before the read receipt goes out, without resetting on its acknowledgement.
   useLayoutEffect(() => {
+    if (!ready || !visible) return;
     lastDispatchedVisitRef.current = null;
     lastVisitDispatchAtRef.current = 0;
-  }, [threadKey]);
-  useLayoutEffect(() => {
-    if (watermark?.threadKey === threadKey) return;
-    setWatermark(
-      lastVisitedAt === undefined
-        ? null
-        : {
-            threadKey,
-            lastVisitedAt,
-            openedAt: new Date().toISOString(),
-          },
-    );
-  }, [threadKey, lastVisitedAt, watermark]);
+    capture(threadKey);
+  }, [threadKey, ready, visible]);
   return {
-    visitWatermark: watermark?.threadKey === threadKey ? watermark : null,
+    visible,
+    visitWatermark: visible && watermark?.threadKey === threadKey ? watermark : null,
     lastDispatchedVisitRef,
     lastVisitDispatchAtRef,
   };

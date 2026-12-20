@@ -7,7 +7,7 @@ export function buildRuntimeInstructions(runtime: {
 }): string {
   const media =
     runtime.harness === "Antigravity"
-      ? " On Gemini, use read_file for video and audio. For refused M4A, open a .mp4 copy. For refused AAC/FLAC, remux to MP4."
+      ? " On Gemini, use read_file for video and audio (refused M4A: .mp4 copy; AAC/FLAC: remux to MP4)."
       : "";
-  return `<runtime_info>The app shows images and videos you link in Markdown by absolute file path.${media}</runtime_info>`;
+  return `<runtime_info>App shows images/videos you link in Markdown by absolute file path.${media}</runtime_info>`;
 }

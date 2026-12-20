@@ -14,6 +14,7 @@ import {
   DpopPublicJwk,
   normalizeDpopHtu,
 } from "@t3tools/shared/dpopCommon";
+import { deviceOnlySecureStoreOptions } from "../../persistence/mobile-secure-storage";
 
 export class CloudDpopError extends Data.TaggedError("CloudDpopError")<{
   readonly message: string;
@@ -29,11 +30,15 @@ const DpopPrivateJwkSchema = Schema.Struct({
   d: Schema.String,
 });
 
+const DPOP_KEYCHAIN_ACCESSIBILITY_MARKER = "when-unlocked-this-device-only" as const;
+
 const DpopStoredKeySchema = Schema.Struct({
   ...DpopPublicJwk.fields,
   d: Schema.String,
   verified: Schema.optional(Schema.Boolean),
   thumbprint: Schema.optional(Schema.String),
+  deviceOnly: Schema.optional(Schema.Boolean),
+  accessibility: Schema.optional(Schema.Literal(DPOP_KEYCHAIN_ACCESSIBILITY_MARKER)),
 });
 
 const DpopStoredKeyJson = Schema.fromJsonString(DpopStoredKeySchema);
@@ -250,7 +255,10 @@ const DPOP_PROOF_KEY_STORAGE_KEY = "t3code.cloud.dpop-proof-key";
 
 function readStoredDpopKey(): Effect.Effect<string | null, CloudDpopError> {
   const onError = cloudDpopError("Could not read the DPoP proof key.");
-  let getItemSync: ((key: string) => string | null) | null = null;
+  const options = deviceOnlySecureStoreOptions();
+  let getItemSync:
+    | ((key: string, options?: SecureStore.SecureStoreOptions) => string | null)
+    | null = null;
   try {
     const fn = SecureStore.getItem;
     if (typeof fn === "function") getItemSync = fn;
@@ -259,13 +267,26 @@ function readStoredDpopKey(): Effect.Effect<string | null, CloudDpopError> {
   }
   return getItemSync
     ? Effect.try({
-        try: () => getItemSync(DPOP_PROOF_KEY_STORAGE_KEY),
+        try: () =>
+          options
+            ? getItemSync(DPOP_PROOF_KEY_STORAGE_KEY, options)
+            : getItemSync(DPOP_PROOF_KEY_STORAGE_KEY),
         catch: onError,
       })
     : Effect.tryPromise({
-        try: () => SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY),
+        try: () =>
+          options
+            ? SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY, options)
+            : SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY),
         catch: onError,
       });
+}
+
+function writeStoredDpopKey(value: string): Promise<void> {
+  const options = deviceOnlySecureStoreOptions();
+  return options
+    ? SecureStore.setItemAsync(DPOP_PROOF_KEY_STORAGE_KEY, value, options)
+    : SecureStore.setItemAsync(DPOP_PROOF_KEY_STORAGE_KEY, value);
 }
 
 function base64UrlToBytes(value: string): Uint8Array {
@@ -470,6 +491,8 @@ export function loadOrCreateDpopProofKeyPair(): Effect.Effect<
       const {
         verified: storedVerified,
         thumbprint: storedThumbprint,
+        deviceOnly: storedDeviceOnly,
+        accessibility: storedAccessibility,
         ...storedPrivateJwk
       } = decoded;
       const { d: _d, ...publicJwk } = storedPrivateJwk;
@@ -491,10 +514,22 @@ export function loadOrCreateDpopProofKeyPair(): Effect.Effect<
           ? storedThumbprint
           : yield* computeDpopJwkThumbprintEffect(publicJwk);
 
-      if (storedVerified !== true || storedThumbprint !== thumbprint) {
-        // Persist verified flag + thumbprint in the background so next cold launch skips EC verify.
-        const upgraded = JSON.stringify({ ...storedPrivateJwk, verified: true, thumbprint });
-        void SecureStore.setItemAsync(DPOP_PROOF_KEY_STORAGE_KEY, upgraded).catch(() => undefined);
+      if (
+        storedVerified !== true ||
+        storedThumbprint !== thumbprint ||
+        storedDeviceOnly !== true ||
+        storedAccessibility !== DPOP_KEYCHAIN_ACCESSIBILITY_MARKER
+      ) {
+        // Persist verified flag, thumbprint, and unlocked-only device-bound Keychain
+        // accessibility in place so older keys upgrade without rotating.
+        const upgraded = JSON.stringify({
+          ...storedPrivateJwk,
+          verified: true,
+          thumbprint,
+          deviceOnly: true,
+          accessibility: DPOP_KEYCHAIN_ACCESSIBILITY_MARKER,
+        });
+        void writeStoredDpopKey(upgraded).catch(() => undefined);
       }
 
       return {
@@ -509,9 +544,11 @@ export function loadOrCreateDpopProofKeyPair(): Effect.Effect<
       ...generated.privateJwk,
       verified: true,
       thumbprint: generated.thumbprint,
+      deviceOnly: true,
+      accessibility: DPOP_KEYCHAIN_ACCESSIBILITY_MARKER,
     }).pipe(Effect.mapError(cloudDpopError("Could not encode the DPoP proof key.")));
     yield* Effect.tryPromise({
-      try: () => SecureStore.setItemAsync(DPOP_PROOF_KEY_STORAGE_KEY, encodedStoredKey),
+      try: () => writeStoredDpopKey(encodedStoredKey),
       catch: cloudDpopError("Could not store the DPoP proof key."),
     });
     return generated;

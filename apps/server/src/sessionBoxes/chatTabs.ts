@@ -58,6 +58,7 @@ export function make() {
   const comparisons = new Map<string, ModelComparison>();
   const comparisonByThread = new Map<string, ModelComparison>();
   let existingSorted = false;
+  let looksPicked = false;
   let onChange: (() => void) | null = null;
   let announcedTabs: readonly TabRecord[] = [];
   const listeners = new Set<() => void>();
@@ -211,6 +212,11 @@ export function make() {
     },
 
     /** Whether the one-off pass over the chats there were before tabs has run. */
+    looksPicked: () => looksPicked,
+    markLooksPicked() {
+      looksPicked = true;
+      onChange?.();
+    },
     existingSorted(): boolean {
       return existingSorted;
     },
@@ -344,6 +350,7 @@ export function make() {
   const TabsFile = Schema.Struct({
     version: Schema.Literal(1),
     existingSorted: Schema.Boolean,
+    looksPicked: Schema.optionalKey(Schema.Boolean),
     tabs: Schema.Array(ChatTab),
     chats: Schema.Record(Schema.String, ChatEntry),
     comparisons: Schema.optionalKey(Schema.Array(ModelComparison)),
@@ -360,6 +367,7 @@ export function make() {
     const saved = yield* fs.readFileString(file).pipe(Effect.flatMap(decodeTabs), Effect.option);
     if (saved._tag === "Some") {
       existingSorted = saved.value.existingSorted;
+      looksPicked = saved.value.looksPicked === true;
       for (const tab of saved.value.tabs) tabs.set(fold(tab.name), tab);
       for (const [threadId, chat] of Object.entries(saved.value.chats)) chats.set(threadId, chat);
       for (const group of saved.value.comparisons ?? []) {
@@ -372,6 +380,7 @@ export function make() {
       const encoded = yield* encodeTabs({
         version: 1,
         existingSorted,
+        ...(looksPicked ? { looksPicked } : {}),
         tabs: [...tabs.values()],
         chats: Object.fromEntries(chats),
         comparisons: [...comparisons.values()],

@@ -1,3 +1,4 @@
+import { mediaKindFromPath } from "@t3tools/shared/filePreview";
 import type { Image, Paragraph } from "mdast";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
@@ -71,9 +72,17 @@ function imageLineRuns(markdown: string, paragraph: Paragraph): ImageLineRun[] {
     }
     lineStart = lineEnd + 1;
   }
-  // A paragraph that is one image is already a native block image.
+  // A single photo already has native block layout. Videos use a React player.
+  // Keeping them in the attributed string overlays a late player on top of
+  // previously laid-out text while its media frames are being measured.
   const only = runs[0];
-  if (runs.length === 1 && only!.images.length === 1 && only!.start === start && only!.end === end)
+  if (
+    runs.length === 1 &&
+    only!.images.length === 1 &&
+    only!.start === start &&
+    only!.end === end &&
+    mediaKindFromPath(only!.images[0]!.href) !== "video"
+  )
     return [];
   return runs;
 }

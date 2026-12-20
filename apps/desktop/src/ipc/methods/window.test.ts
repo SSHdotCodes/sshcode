@@ -216,36 +216,54 @@ describe("getWindowFullscreenState", () => {
 
 describe("pasteAsText", () => {
   it.effect(
-    "pastes into the focused guest only after the main renderer acknowledges the menu action",
+    "pastes into the focused guest only after the trusted main frame acknowledges the menu action",
     () => {
       const paste = vi.fn();
       const mainPaste = vi.fn();
+      const mainFrame = { url: "t3code://app/chat", isDestroyed: () => false };
+      const webContents = {
+        id: 42,
+        mainFrame,
+        isDestroyed: () => false,
+        paste: mainPaste,
+      };
       const window = {
-        webContents: { id: 42, paste: mainPaste },
+        webContents,
         isDestroyed: () => false,
       } as unknown as Electron.BrowserWindow;
+      const trustedEvent = { sender: webContents, senderFrame: mainFrame };
       focusedWebContents.mockReturnValue({ paste, isDestroyed: () => false });
       ownerWindow.mockReturnValue(window);
 
       return Effect.gen(function* () {
-        yield* pasteAsText.handler(undefined, { sender: { id: 42 } });
+        yield* pasteAsText.handler(undefined, trustedEvent);
         assert.equal(paste.mock.calls.length, 1);
         assert.equal(mainPaste.mock.calls.length, 0);
 
-        yield* pasteAsText.handler(undefined, { sender: { id: 99 } });
+        // Reject spoofed numeric id, wrong webContents, subframe, and untrusted origin.
+        yield* pasteAsText.handler(undefined, { sender: { id: 42 }, senderFrame: mainFrame });
+        yield* pasteAsText.handler(undefined, { sender: { id: 99 }, senderFrame: mainFrame });
+        yield* pasteAsText.handler(undefined, {
+          sender: webContents,
+          senderFrame: { url: "t3code://app/chat" },
+        });
+        mainFrame.url = "file:///etc/passwd";
+        yield* pasteAsText.handler(undefined, trustedEvent);
+        mainFrame.url = "t3code://app/chat";
         assert.equal(paste.mock.calls.length, 1);
+
         ownerWindow.mockReturnValue({}); // A focused PiP/other BrowserWindow.
-        yield* pasteAsText.handler(undefined, { sender: { id: 42 } });
+        yield* pasteAsText.handler(undefined, trustedEvent);
         assert.equal(paste.mock.calls.length, 1);
         ownerWindow.mockReturnValue(null); // Detached contents.
-        yield* pasteAsText.handler(undefined, { sender: { id: 42 } });
+        yield* pasteAsText.handler(undefined, trustedEvent);
         assert.equal(paste.mock.calls.length, 1);
         ownerWindow.mockReturnValue(window);
         focusedWebContents.mockReturnValue({ paste, isDestroyed: () => true });
-        yield* pasteAsText.handler(undefined, { sender: { id: 42 } });
+        yield* pasteAsText.handler(undefined, trustedEvent);
         assert.equal(paste.mock.calls.length, 1);
         focusedWebContents.mockReturnValue(null);
-        yield* pasteAsText.handler(undefined, { sender: { id: 42 } });
+        yield* pasteAsText.handler(undefined, trustedEvent);
         assert.equal(paste.mock.calls.length, 1);
       }).pipe(
         Effect.provide(

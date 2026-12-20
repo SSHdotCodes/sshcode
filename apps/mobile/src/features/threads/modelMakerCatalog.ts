@@ -7,13 +7,13 @@ import {
   sameAccountPool,
 } from "@t3tools/client-runtime/account-routes";
 import {
-  defaultModelRoute,
+  modelPickerRowRoute,
   type MakerGroup,
   type MakerModel,
   type ModelRoute,
   type ModelRouteMemory,
   type ModelRouteRef,
-  type ModelMakerLogo,
+  modelMakerMark,
   type ModelMakerUse,
   type ModelRouteSource,
   orderMakerModelsByUse,
@@ -25,7 +25,7 @@ import {
   createModelPickerCatalog,
   type ModelPickerCatalogInput,
 } from "@t3tools/client-runtime/model-picker-catalog";
-import { officialAcpRegistryIconUrlForAgentId, type ServerProvider } from "@t3tools/contracts";
+import type { ServerProvider } from "@t3tools/contracts";
 
 import type { ModelOption } from "../../lib/modelOptions";
 
@@ -52,6 +52,7 @@ export function modelOptionRoute(option: ModelOption): ModelOptionRoute {
     name: option.label,
     ...(option.subtitle ? { subProvider: option.subtitle } : {}),
     ...(option.family ? { family: option.family } : {}),
+    ...(option.aliasFor ? { aliasFor: option.aliasFor } : {}),
     isLegacy: option.isLegacy,
     option,
   };
@@ -81,15 +82,24 @@ export function orderMakerGroupsByUse(
 export const routeOptions = (model: ModelOptionMakerModel) =>
   model.routes.flatMap((route) => route.sources.map((source) => source.option));
 
-/** A route's row: the model's shared name, then where it runs. */
+/**
+ * A route's row: the model's shared name, then where it runs. It stages the route's own id,
+ * except that a chat already on another of the route's ids keeps it, so tapping its checked
+ * row changes nothing.
+ */
 export function routeRowOption(
   model: ModelOptionMakerModel,
   route: ModelRoute<ModelOptionRoute>,
   more = 0,
+  displayed: ModelOption | null = null,
 ): ModelOption {
+  const option =
+    (displayed && route.sources.find((source) => source.option.key === displayed.key)?.option) ||
+    route.source.option;
   return {
-    ...route.source.option,
+    ...option,
     label: model.name,
+    isPreview: model.isPreview === true,
     subtitle: more > 0 ? `${route.label} +${more}` : route.label,
   };
 }
@@ -137,30 +147,15 @@ export function makerModelRoute(
       account(activeRoute, candidates, model.routes, memory[model.key]?.instanceId) ?? activeRoute
     );
   }
-  return defaultModelRoute(model, {
+  return modelPickerRowRoute(model, {
     lastUsed: memory[model.key],
     isAvailable,
     account,
   });
 }
 
-/** The maker's mark for headers: a harness glyph or its registry icon. */
-export function makerIcon(group: ModelOptionMakerGroup): {
-  readonly driver: string | undefined;
-  readonly iconUrl: string | undefined;
-  /** The maker's own mark when no harness glyph stands for it (DeepSeek). */
-  readonly logo: ModelMakerLogo | undefined;
-  /** Initials for a maker with neither (Flint). */
-  readonly monogram: string | undefined;
-} {
-  const icon = group.maker.icon;
-  const logo = icon ? undefined : group.maker.logo;
-  return {
-    driver: icon?.driver,
-    iconUrl: officialAcpRegistryIconUrlForAgentId(icon?.acpAgentId) ?? undefined,
-    logo,
-    monogram: icon || logo ? undefined : group.maker.monogram,
-  };
+export function makerIcon(group: ModelOptionMakerGroup) {
+  return modelMakerMark(group.maker);
 }
 
 // v1 recorded every pick; v2 holds only routes chosen over a model's default.

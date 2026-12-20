@@ -3,7 +3,11 @@ import type { OrchestrationV2TurnItemStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   subagentSeenLine,
-  subagentGroupSummary,
+  subagentChatsNeedingYou,
+  subagentGroupKeepsShown,
+  subagentGroupName,
+  subagentGroupState,
+  summarizeSubagentGroup,
   resolveSubagentMetadata,
   subagentCardDetail,
   subagentDetailPreview,
@@ -11,40 +15,69 @@ import {
   isResearchSubagent,
   researchReportPreview,
   researchSources,
+  teamRingSlots,
 } from "./subagentDisplay.js";
 
-describe("subagentGroupSummary", () => {
-  it.each(["pending", "running", "waiting"] as const)(
-    "keeps a mixed group live while a member is %s",
-    (status) => {
-      expect(subagentGroupSummary([{ status: "completed" }, { status }])).toEqual({
-        label: "Kicked off 2 subagents",
-        active: true,
-        failed: false,
-      });
-    },
-  );
+describe("subagent groups", () => {
+  const group = (
+    members: ReadonlyArray<{ status: OrchestrationV2TurnItemStatus; needsYou?: boolean }>,
+  ) =>
+    summarizeSubagentGroup(
+      members.map(({ status, needsYou }) => ({ state: subagentGroupState(status, needsYou) })),
+    );
 
-  it("settles the label without disguising a failed member as success", () => {
-    const statuses: OrchestrationV2TurnItemStatus[] = [
-      "completed",
-      "failed",
-      "cancelled",
-      "interrupted",
-    ];
-    expect(subagentGroupSummary(statuses.map((status) => ({ status })))).toEqual({
-      label: "Ran 4 subagents",
-      active: false,
-      failed: true,
-    });
+  it("counts nine reviewers by their actual state, what waits on the owner first", () => {
+    const summary = group([
+      ...Array.from({ length: 5 }, () => ({ status: "completed" as const })),
+      { status: "running" },
+      { status: "pending" },
+      { status: "waiting", needsYou: true },
+      { status: "failed" },
+    ]);
+    expect(summary.label).toBe("1 needs you · 2 working · 5 done · 1 failed");
+    expect(summary.tally).toMatchObject({ "needs-you": 1, working: 2, done: 5, failed: 1 });
   });
 
-  it("uses a singular label for one idle member", () => {
-    expect(subagentGroupSummary([{ status: "idle" }])).toEqual({
-      label: "Ran 1 subagent",
-      active: false,
-      failed: false,
-    });
+  it("keeps stopped and resting members apart from finished ones", () => {
+    expect(
+      group([
+        { status: "completed" },
+        { status: "cancelled" },
+        { status: "interrupted" },
+        { status: "idle" },
+      ]).label,
+    ).toBe("1 done · 2 stopped · 1 idle");
+    expect(
+      group([
+        { status: "running", needsYou: true },
+        { status: "waiting", needsYou: true },
+      ]).label,
+    ).toBe("2 need you");
+  });
+
+  it("keeps only members the owner must act on or that failed visible while folded", () => {
+    const shown = (["needs-you", "working", "done", "failed", "stopped", "idle"] as const).filter(
+      subagentGroupKeepsShown,
+    );
+    expect(shown).toEqual(["needs-you", "failed"]);
+  });
+
+  it("matches a waiting chat to its member, also through a subagent the member started", () => {
+    const chats = subagentChatsNeedingYou([
+      { id: "child-a", lineage: { parentThreadId: "parent" } },
+      { id: "grandchild", lineage: { parentThreadId: "child-b" } },
+    ]);
+    expect(chats.has("child-a")).toBe(true);
+    expect(chats.has("child-b")).toBe(true);
+    expect(chats.has("child-c")).toBe(false);
+  });
+
+  it("names a burst by the leading words its titles share", () => {
+    expect(subagentGroupName(["Review auth", "Review billing", "review CLI"])).toBe("Review");
+    expect(subagentGroupName(["Review: auth", "Review: billing"])).toBe("Review");
+    expect(subagentGroupName(["Fix bug in parser", "Fix bug in lexer"])).toBe("Fix bug");
+    expect(subagentGroupName(["Explore tests", "Review auth"])).toBeNull();
+    expect(subagentGroupName(["Subagent", "Subagent", "Subagent"])).toBeNull();
   });
 });
 
@@ -120,6 +153,20 @@ describe("resolveSubagentMetadata", () => {
     // Nothing chosen, or a value the model doesn't offer: the catalog name stands.
     expect(label()).toBe("SWE-2.1 Medium");
     expect(label([{ id: "thought_level", value: "turbo" }])).toBe("SWE-2.1 Medium");
+  });
+
+  it('drops a route\'s maker from the name only when a name is left (Step 5 is never "5")', () => {
+    const provider = (slug: string, name: string, subProvider: string) => ({
+      driver: ProviderDriverKind.make("stepCode"),
+      models: [{ slug, name, subProvider, isCustom: false, capabilities: null }],
+    });
+    const label = (slug: string, name: string, subProvider: string) =>
+      resolveSubagentMetadata({ model: slug, provider: provider(slug, name, subProvider) })
+        .modelLabel;
+    expect(label("step/step-5", "Step 5", "step")).toBe("Step 5");
+    expect(label("step/step-5.1", "Step 5.1", "step")).toBe("Step 5.1");
+    expect(label("step/step-5-flash", "Step 5 Flash", "step")).toBe("Step 5 Flash");
+    expect(label("minimax/minimax-m4", "MiniMax M4", "MiniMax")).toBe("M4");
   });
 
   it("keeps unknown model identities and does not invent an unreported model", () => {
@@ -331,5 +378,20 @@ describe("research subagents", () => {
     ).toBe("Findings Full-archive search is on pay-per-use. Profiles cost $0.010.");
     expect(researchReportPreview("x".repeat(400), 20)).toBe(`${"x".repeat(20)}…`);
     expect(researchReportPreview("   ")).toBeNull();
+  });
+});
+
+describe("teamRingSlots", () => {
+  it("puts one logo in the middle and more on a ring from the top, clockwise", () => {
+    expect(teamRingSlots(1)).toEqual([{ left: 50, top: 50 }]);
+    const five = teamRingSlots(5);
+    expect(five).toHaveLength(5);
+    expect(five[0]).toEqual({ left: 50, top: 21 });
+    // The second logo is to the right of the top one: clockwise.
+    expect(five[1]!.left).toBeGreaterThan(50);
+    for (const slot of five) {
+      expect(Math.hypot(slot.left - 50, slot.top - 50)).toBeCloseTo(29, 1);
+    }
+    expect(teamRingSlots(2).map((slot) => slot.top)).toEqual([24, 76]);
   });
 });

@@ -26,21 +26,38 @@ interface HarnessOptions {
   readonly desktopAppUpdate?: DesktopAppUpdate.DesktopAppUpdate["Service"];
 }
 
-// The staged runtime is a release archive: the fake client serves SHA256SUMS
-// and the tarball, and the fake runner stands in for tar before it answers
-// the staged preflight.
+// The staged runtime is a release archive: the fake client serves SHA256SUMS,
+// independent GitHub release metadata, and the tarball, and the fake runner
+// stands in for tar before it answers the staged preflight.
 const archiveBytes = new TextEncoder().encode("not really a tarball");
+const sha256Hex = (bytes: Uint8Array) =>
+  Effect.promise(() => crypto.subtle.digest("SHA-256", bytes)).pipe(
+    Effect.map((digest) =>
+      Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+    ),
+  );
 const releaseHttpClient = (order: string[]) =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
+      const hex = yield* sha256Hex(archiveBytes);
+      const checksums = `${hex}  t3-1.1.0-linux-x64.tar.gz\n`;
       if (request.url.endsWith("/SHA256SUMS")) {
-        const digest = yield* Effect.promise(() => crypto.subtle.digest("SHA-256", archiveBytes));
-        const hex = Array.from(new Uint8Array(digest), (byte) =>
-          byte.toString(16).padStart(2, "0"),
-        ).join("");
+        return HttpClientResponse.fromWeb(request, new Response(checksums));
+      }
+      if (request.url === "https://api.github.com/repos/SSHdotCodes/sshcode/releases/tags/v1.1.0") {
+        const sumsHex = yield* sha256Hex(new TextEncoder().encode(checksums));
         return HttpClientResponse.fromWeb(
           request,
-          new Response(`${hex}  t3-1.1.0-linux-x64.tar.gz\n`),
+          new Response(
+            JSON.stringify({
+              tag_name: "v1.1.0",
+              draft: false,
+              assets: [
+                { name: "t3-1.1.0-linux-x64.tar.gz", digest: `sha256:${hex}` },
+                { name: "SHA256SUMS", digest: `sha256:${sumsHex}` },
+              ],
+            }),
+          ),
         );
       }
       order.push("download");

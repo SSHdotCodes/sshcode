@@ -167,6 +167,58 @@ export const readMediaFileHeader = (filePath: string, file: OpenMediaFile, byteC
     catch: (cause) => new MediaFileReadError({ path: filePath, cause }),
   });
 
+/** Reads a whole validated media file through its descriptor. Bound `info.size` first. */
+export const readMediaFileBytes = (filePath: string, file: OpenMediaFile) =>
+  Effect.tryPromise({
+    try: async () => {
+      const buffer = new Uint8Array(Number(file.info.size));
+      let offset = 0;
+      while (offset < buffer.byteLength) {
+        const { bytesRead } = await file.handle.read(
+          buffer,
+          offset,
+          buffer.byteLength - offset,
+          offset,
+        );
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      return buffer.subarray(0, offset);
+    },
+    catch: (cause) => new MediaFileReadError({ path: filePath, cause }),
+  });
+
+const identityOf = (info: NodeFS.BigIntStats) => `${info.dev}:${info.ino}`;
+
+/** A directory's identity, or null when it is missing. Compare with `directoryIdentitiesAbove`. */
+export const directoryIdentity = (directory: string) =>
+  Effect.promise(() =>
+    NodeFSP.stat(directory, { bigint: true }).then(
+      (info) => (info.isDirectory() ? identityOf(info) : null),
+      () => null,
+    ),
+  );
+
+/**
+ * Identities of the folders a file sits in, nearest first. Containment judged by these holds
+ * where path text does not: letter case and Unicode form vary on macOS, and a folder can be
+ * renamed or mounted elsewhere.
+ */
+export const directoryIdentitiesAbove = (filePath: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const identities: string[] = [];
+      let directory = NodePath.dirname(filePath);
+      for (;;) {
+        identities.push(identityOf(await NodeFSP.stat(directory, { bigint: true })));
+        const parent = NodePath.dirname(directory);
+        if (parent === directory) return identities;
+        directory = parent;
+      }
+    },
+    catch: (cause) => new MediaFileStatError({ path: filePath, cause }),
+  });
+
 export const statMediaFile = Effect.fn("statMediaFile")(function* (
   filePath: string,
   file: OpenMediaFile,

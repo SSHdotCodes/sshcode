@@ -69,6 +69,7 @@ const layerTest = Layer.mergeAll(
       clearAgentAwarenessRegistrationRecord: Effect.void,
       loadRecentThreadShortcuts: Effect.succeed([]),
       saveRecentThreadShortcuts: () => Effect.void,
+      removeRecentThreadShortcutsForEnvironment: () => Effect.void,
     }),
   ),
 );

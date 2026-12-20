@@ -1,4 +1,12 @@
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { serverEnvironment } from "~/state/server";
+import { useAtomCommand } from "~/state/use-atom-command";
+import { ComposerAutocorrectExtension, setComposerAutocorrectEnabled } from "./composerAutocorrect";
+import {
+  getComposerAutocorrector,
+  refreshComposerPersonalWords,
+  rememberLearnedWord,
+} from "./composerAutocorrectLoader";
 import { useAtomValue } from "@effect/atom-react";
 import { ComposerModelExtension } from "./ComposerModelMentionNode";
 import { modelMentionKey, modelMentionKeysAtom } from "./chat/ModelMentionChip";
@@ -169,6 +177,8 @@ export interface ComposerPromptEditorProps {
   richTextEnabled?: boolean;
   /** Preserve editor answers verbatim, without Markdown or context chips. */
   literalText?: boolean;
+  /** Fix typos as the user types (letters only), with an on-device model. */
+  autocorrectEnabled?: boolean;
   /** Draft records behind the prompt's context references, keyed by context id. */
   contextRecords: ComposerDraftContextRecords;
   /** Structured clipboard payload for the given referenced ids, or null to skip. */
@@ -967,6 +977,7 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
     cursor,
     richTextEnabled,
     literalText = false,
+    autocorrectEnabled = false,
     contextRecords,
     buildContextClipboardFragment,
     importContextFragment,
@@ -1019,6 +1030,22 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
       literalText ? position : expandCollapsedComposerCursor(text, position),
     [literalText],
   );
+
+  const readPersonalWords = useAtomCommand(serverEnvironment.getComposerPersonalWords, {
+    reportFailure: false,
+  });
+  useEffect(() => {
+    if (!autocorrectEnabled) return;
+    // Start loading the corrector before the first word is finished.
+    getComposerAutocorrector();
+    const environmentId = contextActions.environmentId;
+    if (!environmentId) return;
+    refreshComposerPersonalWords(environmentId, () =>
+      readPersonalWords({ environmentId, input: {} }).then((result) =>
+        result._tag === "Success" ? result.value : undefined,
+      ),
+    );
+  }, [autocorrectEnabled, contextActions.environmentId, readPersonalWords]);
 
   const onChangeRef = useRef(onChange);
   const onVisibleSelectionChangeRef = useRef(onVisibleSelectionChange);
@@ -1239,6 +1266,10 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
         ...(richText ? {} : { bold: false, italic: false, strike: false }),
       }),
       ComposerUndoGroupingExtension,
+      ComposerAutocorrectExtension.configure({
+        getCorrector: getComposerAutocorrector,
+        onWordLearned: rememberLearnedWord,
+      }),
       ComposerMentionExtension,
       ComposerSkillExtension,
       ComposerModelExtension,
@@ -1666,6 +1697,11 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
       handleEditorChange(updated);
     },
   });
+
+  // Read at every finished word, so the setting applies without remounting.
+  useEffect(() => {
+    setComposerAutocorrectEnabled(editor, autocorrectEnabled);
+  }, [editor, autocorrectEnabled]);
 
   const { historyKey } = props;
   // Activity hides leave the editor mounted. Only eviction needs a snapshot.

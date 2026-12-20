@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
+import * as PairedBrowser from "./PairedBrowser.ts";
 
 const PREVIEW_PARTITION_PREFIX = "persist:t3code-preview-";
 /**
@@ -155,6 +156,8 @@ export class BrowserSession extends Context.Service<
       persistent?: boolean,
       namespace?: BrowserSessionPartitionNamespace,
     ) => Effect.Effect<Session, BrowserSessionGetSessionError>;
+    readonly profilesSaved?: (ids: readonly string[]) => Effect.Effect<void>;
+    readonly flushImported?: (session: Session) => Effect.Effect<void>;
     /** Omit `partitions` to clear every known partition. */
     readonly clearCookies: (
       partitions?: ReadonlyArray<string>,
@@ -212,6 +215,7 @@ const previewHostWindow = (guest: WebContents | null): BrowserWindow | undefined
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* BrowserSessionMake() {
   const crypto = yield* Crypto.Crypto;
+  const paired = yield* PairedBrowser.make;
   const electronDialog = yield* ElectronDialog.ElectronDialog;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   // One prompt at a time, so a page cannot stack dialogs by looping a deep link.
@@ -327,7 +331,13 @@ export const make = Effect.gen(function* BrowserSessionMake() {
             partition,
             cause,
           }),
-      });
+      }).pipe(
+        Effect.tap(([current]) =>
+          persistent && paired
+            ? paired.attach(partition, scope, namespace === "profile", current)
+            : Effect.void,
+        ),
+      );
     });
   });
 
@@ -337,6 +347,7 @@ export const make = Effect.gen(function* BrowserSessionMake() {
       partition.startsWith(PREVIEW_PARTITION_PREFIX) ||
       partition.startsWith(PREVIEW_EPHEMERAL_PARTITION_PREFIX),
     getSession,
+    ...(paired ? { flushImported: paired.flushImported, profilesSaved: paired.profilesSaved } : {}),
     clearCookies: Effect.fn("BrowserSession.clearCookies")(function* (partitions?) {
       const sessions = yield* SynchronizedRef.get(sessionsRef);
       yield* Effect.forEach(
@@ -352,7 +363,7 @@ export const make = Effect.gen(function* BrowserSessionMake() {
                 partition,
                 cause,
               }),
-          }),
+          }).pipe(Effect.tap(() => paired?.clear(partition) ?? Effect.void)),
         { concurrency: "unbounded", discard: true },
       );
     }),

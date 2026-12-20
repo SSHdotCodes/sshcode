@@ -323,6 +323,7 @@ export function TeamBoardAuthorAvatar(props: {
         />
       ) : (
         <ProviderIcon
+          model={line.info?.model}
           provider={driver}
           iconUrl={line.provider?.iconUrl}
           size={props.small ? 10 : 14}

@@ -699,6 +699,36 @@ describe("foldPickerPlanRef", () => {
     ).toEqual(singleItems);
   });
 
+  it("keeps each plan’s own compaction control when collecting the same model", () => {
+    const slug = "claude-opus-5-5";
+    const plans = [max1, max2].map((plan, i) => ({
+      ...plan,
+      models: [
+        {
+          slug,
+          name: "Opus",
+          isCustom: false,
+          capabilities: {
+            contextWindow: 1000000,
+            compaction: { kind: "window" as const, tokens: i ? 350000 : 512000 },
+          },
+        },
+      ],
+    }));
+    const sources = collectPickerRouteSources({
+      instanceEntries: deriveProviderInstanceEntries(plans),
+      modelOptionsByInstance: new Map(plans.map((p) => [p.instanceId, p.models])),
+      activeInstanceId: max1.instanceId,
+      activeModel: slug,
+      keptInstanceId: null,
+      matchesLockedProvider: () => true,
+    });
+    expect(sources.map((s) => [s.instanceId, s.compaction])).toEqual([
+      [max1.instanceId, { kind: "window", tokens: 512000 }],
+      [max2.instanceId, { kind: "window", tokens: 350000 }],
+    ]);
+  });
+
   it("keeps a disabled pinned plan in picker sources so folding preserves it instead of falling through", () => {
     const disabledMax2: ServerProvider = {
       ...max2,
@@ -748,5 +778,49 @@ describe("foldPickerPlanRef", () => {
       isRunnable: (route) => route.source.unavailableReason === null,
     });
     expect(folded.instanceId).toBe(disabledMax2.instanceId);
+  });
+
+  it("shows Qwen Code · Local with Qwen's registry icon in web picker route sources", () => {
+    const qwenIcon = "https://cdn.agentclientprotocol.com/registry/v1/latest/qwen-code.svg";
+    const localQwen: ServerProvider = {
+      instanceId: ProviderInstanceId.make("local_qwen"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Local · Qwen Code",
+      iconUrl: qwenIcon,
+      enabled: true,
+      installed: true,
+      version: "0.30.6",
+      status: "ready",
+      auth: { status: "unknown" },
+      checkedAt: "2026-12-19T00:00:00.000Z",
+      models: [
+        {
+          slug: "local-qwen-qwen4-35b-a3b-w4a8",
+          name: "Qwen4 35B",
+          aliasFor: "qwen4-35b-a3b",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    };
+    const entries = deriveProviderInstanceEntries([localQwen]);
+    const sources = collectPickerRouteSources({
+      instanceEntries: entries,
+      modelOptionsByInstance: new Map([
+        [localQwen.instanceId, [{ slug: "local-qwen-qwen4-35b-a3b-w4a8", name: "Qwen4 35B" }]],
+      ]),
+      activeInstanceId: localQwen.instanceId,
+      activeModel: "local-qwen-qwen4-35b-a3b-w4a8",
+      keptInstanceId: null,
+      matchesLockedProvider: () => true,
+    });
+    const groups = groupModelsByMaker(sources);
+    const qwen = groups.find((group) => group.maker.id === "qwen");
+    expect(qwen?.maker.icon).toEqual({ driver: "acpRegistry", acpAgentId: "qwen-code" });
+    const route = qwen?.models[0]?.routes[0];
+    expect(route?.label).toBe("Local · Qwen Code");
+    expect(route?.source.entry.acpRegistryIconUrl).toBe(qwenIcon);
   });
 });

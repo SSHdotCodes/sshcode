@@ -1,3 +1,10 @@
+import { agentTargetOptions, antigravitySuffixedModel } from "./agentEffort.ts";
+import { manageAgentQueue } from "./AgentQueue.ts";
+import {
+  carriedModelOptions,
+  makeThreadModelUpdates,
+  modelEditDescription,
+} from "./threadModelUpdate.ts";
 import { inheritedChatTools } from "@t3tools/shared/agentTools";
 import {
   linkPeerTitle,
@@ -17,7 +24,7 @@ import { preferSiblingAccount } from "../provider/siblingAccount.ts";
 import { providerDataUse, trainingNotice } from "./providerDataUse.ts";
 import { modelFailureNote, modelFailureNotice } from "../provider/modelFailures.ts";
 import { snapshotNotice } from "../git/ParentEditsSnapshot.ts";
-import { pendingTaskRequests } from "./pendingTaskRequests.ts";
+import { pendingTaskNeeds, pendingTaskRequests } from "./pendingTaskRequests.ts";
 import { captureCallerSteer, raceWithSteer, STEER_NOTICE } from "./McpSteerWait.ts";
 import {
   resolveTaskReference,
@@ -92,6 +99,8 @@ import {
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
+  type OrchestratorMcpTaskTeamEntry,
+  type OrchestratorMcpTaskTeamResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   ProjectId,
@@ -146,7 +155,7 @@ import {
 } from "../orchestration-v2/DelegatedTaskProgress.ts";
 import * as MonitorService from "../monitors/MonitorService.ts";
 import { makeRepeatChecks } from "./repeatChecks.ts";
-import { type DelegateTaskDetails } from "./delegateTaskDetails.ts";
+import { type DelegateTaskDetails, noWorktreeRefusalMessage } from "./delegateTaskDetails.ts";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -157,6 +166,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
@@ -202,6 +212,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import {
   allowedThreadIdsForCaller,
   assertTargetWithinLimits,
+  callerAttachmentAccess,
   callerThreadAccess,
   isTargetAllowedForCaller,
   refuseLinkedPeerTask,
@@ -213,6 +224,7 @@ import {
   LINKED_CREATE_THREAD_DENIED,
   LINKED_SCHEDULED_TASK_DENIED,
   LINKED_WEBHOOK_DENIED,
+  unavailable,
   UNKNOWN_PROJECT_MESSAGE,
 } from "./threadAccess.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -227,6 +239,7 @@ import {
   requireThreadScope,
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
+import { makeChatKeyScope } from "../secrets/ChatKeyScope.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import {
@@ -318,6 +331,7 @@ type TerminalTaskStatus = Extract<
 >;
 
 export interface OrchestratorMcpServiceShape {
+  readonly keyCaller?: ReturnType<typeof makeChatKeyScope>["caller"];
   readonly capabilities: (
     scope: McpInvocationScope,
     input?: OrchestratorMcpCapabilitiesInput,
@@ -341,6 +355,14 @@ export interface OrchestratorMcpServiceShape {
     waitForChangeMs?: number,
     options?: { readonly acknowledge: boolean },
   ) => Effect.Effect<DelegateTaskDetails, OrchestratorMcpFailure>;
+  /**
+   * One page of the caller's direct children from records this computer already holds. It
+   * never reads a provider or another computer, acknowledges results, or waits.
+   */
+  readonly taskTeamStatus: (
+    scope: McpInvocationScope,
+    cursor: number,
+  ) => Effect.Effect<OrchestratorMcpTaskTeamResult, OrchestratorMcpFailure>;
   /** Saves grades for the caller's finished tasks; one that can't be saved is skipped, never failed. */
   readonly gradeTasks: (
     scope: McpInvocationScope,
@@ -398,6 +420,7 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadReadInput,
   ) => Effect.Effect<OrchestratorMcpThreadReadResult, OrchestratorMcpFailure>;
+  readonly setThreadModel: ReturnType<typeof makeThreadModelUpdates>["update"];
   readonly sendToThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
@@ -471,9 +494,8 @@ const WEBHOOK_SETUP_NOTE =
   "Webhook prompts receive untrusted request values through {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} or {{request}} (method, redacted headers, body). For signatures, first collect the secret privately with request_secret, then set signature with its secretRef, header, encoding and optional prefix.";
 
 /**
- * A scheduled task as an agent sees it. `mayRun` says whether the caller may
- * run it: a webhook's URL carries the secret that starts the task's runs, so
- * only such a caller sees it.
+ * A webhook URL spends an authority to run a task. Even when the agent
+ * may run the task, the bearer URL belongs only in the private owner view.
  */
 function scheduledTaskSummary(
   task: ScheduledTask,
@@ -490,13 +512,18 @@ function scheduledTaskSummary(
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
     lastRunStatus: task.lastRunStatus,
-    // A bare path is not a URL anyone can call, so agents never get one to share.
-    ...(task.webhook?.url == null || !mayRun ? {} : { webhookUrl: task.webhook.url }),
+
     ...(task.webhook === undefined
       ? {}
       : { webhookSignature: task.webhook.hasSecret ? "set" : "none" }),
     ...(view !== "list" && task.schedule.type === "webhook"
-      ? { webhookSetup: WEBHOOK_SETUP_NOTE }
+      ? {
+          webhookSetup:
+            WEBHOOK_SETUP_NOTE +
+            (mayRun && task.webhook?.url
+              ? " The private webhook URL is ready. The owner can copy it from the task on a direct connection."
+              : ""),
+        }
       : {}),
   };
 }
@@ -533,23 +560,6 @@ function recentFailureNote(
  */
 export function readsAudioVideoFiles(driver: ServerProvider["driver"], family: string): boolean {
   return driver === "antigravity" && family.startsWith("gemini");
-}
-
-function antigravitySuffixedModel(provider: ServerProvider, model: string) {
-  if (provider.driver !== "antigravity" || provider.models.some((entry) => entry.slug === model))
-    return;
-  const separator = model.lastIndexOf("-");
-  if (separator === -1) return;
-  const family = model.slice(0, separator);
-  const value = model.slice(separator + 1);
-  const thinking = provider.models
-    .find((candidate) => candidate.slug === family)
-    ?.capabilities?.optionDescriptors?.find(
-      (descriptor) => descriptor.type === "select" && descriptor.role === "reasoning",
-    );
-  if (thinking?.type === "select" && thinking.options.some((choice) => choice.id === value)) {
-    return { model: family, thinking: { id: thinking.id, value } };
-  }
 }
 
 function advertisedModelsHint(models: ServerProvider["models"], requested: string): string {
@@ -663,6 +673,38 @@ function taskStatusForRun(
   }
 }
 
+export function accountRefusal(
+  provider: ServerProvider,
+  model: string,
+  context: {
+    readonly now: number;
+    readonly supportsOrchestrationV2: boolean;
+    readonly acceptsModel: (provider: ServerProvider, model: string) => boolean;
+    readonly userNamedModel: boolean;
+    readonly superseded: boolean;
+  },
+): string | undefined {
+  const constraints = providerConstraints(provider, context.supportsOrchestrationV2);
+  if (constraints.length > 0)
+    return `Provider ${provider.instanceId} cannot run a child task: ${constraints.join(" ")}`;
+  const account = accountUnavailable(provider, context.now, model);
+  if (account !== undefined)
+    return account.recheckAt === undefined
+      ? account.reason
+      : `${account.reason} Recheck ${account.recheckAt}.`;
+  const advertised = provider.models.find((entry) => entry.slug === model);
+  if (advertised === undefined) return `Model ${model} is unavailable on ${provider.instanceId}.`;
+  if (!context.acceptsModel(provider, model))
+    return `${model} is hidden or switched off for ${provider.instanceId}.`;
+  if (!context.userNamedModel) {
+    if (advertised.unavailableReason !== undefined)
+      return `${model} on ${provider.instanceId} failed as gone: ${advertised.unavailableReason}`;
+    if (advertised.isLegacy || context.superseded)
+      return `${model} is not a current model on ${provider.instanceId}.`;
+  }
+  return undefined;
+}
+
 export function delegatedTaskRun(
   childProjection: Pick<
     OrchestrationV2ThreadProjection,
@@ -718,6 +760,42 @@ function isTerminalTaskStatus(
     status === "cancelled" ||
     status === "interrupted"
   );
+}
+
+const TASK_TEAM_PAGE = 12;
+/** Reads in flight at once for one team page: live children's questions, then page rows. */
+const TASK_TEAM_READS = 4;
+
+/** Whole seconds, minutes, hours or days, the largest unit that fits. */
+function compactAge(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1_000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 48 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
+
+/**
+ * A team page row's state from the child's record alone. A later turn's activity outranks the
+ * original task's settled status, as the ownership read in ProjectionStore does.
+ */
+function teamTaskState(task: OrchestrationV2Subagent, now: number) {
+  const activity = task.childActivity;
+  const recorded = activity?.status ?? task.status;
+  const status: OrchestratorMcpTaskTeamEntry["status"] =
+    recorded === "pending" ? "queued" : recorded === "idle" ? "unknown" : recorded;
+  const terminal = status !== "unknown" && isTerminalTaskStatus(status);
+  const since =
+    activity !== undefined
+      ? ((terminal ? activity.completedAt : null) ?? activity.startedAt)
+      : DateTime.toEpochMillis((terminal ? task.completedAt : task.startedAt) ?? task.updatedAt);
+  return {
+    status,
+    terminal,
+    age: compactAge(now - since),
+    hasResult: task.result !== null || (activity?.result ?? null) !== null,
+  };
 }
 
 function isLocalSubagentOf(thread: OrchestrationV2ThreadProjection["thread"], parentId: ThreadId) {
@@ -1358,6 +1436,7 @@ export const layerThreadCompletionWatchStore = Layer.effect(
 );
 
 const make = Effect.gen(function* () {
+  const layerScope = yield* Effect.scope;
   const workflows = yield* Effect.serviceOption(WorkflowsService.WorkflowsService);
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const pathService = yield* Effect.serviceOption(Path.Path);
@@ -1384,7 +1463,6 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const localFiles = yield* LocalFiles.LocalFileAttachments;
-  const layerScope = yield* Effect.scope;
   const createThreadLock = yield* KeyedLock.make<CommandId>();
 
   // Settings' grading switch: off drops the rule from agent instructions and
@@ -1491,6 +1569,39 @@ const make = Effect.gen(function* () {
 
   const deliverHeld = (parentThreadId: ThreadId) =>
     Effect.gen(function* () {
+      // A subagent another chat took over since: its notes go to that chat instead.
+      const parentOf = new Map<ThreadId, { threadId: ThreadId; projectId: ProjectId } | null>();
+      for (const message of heldByParent.get(parentThreadId) ?? []) {
+        if (!parentOf.has(message.senderThreadId)) {
+          const sender = yield* threadManagement
+            .getThreadShell(message.senderThreadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          const moved = sender?.lineage.parentThreadId;
+          const lead =
+            sender === null ||
+            moved == null ||
+            moved === parentThreadId ||
+            sender.lineage.parentEnvironmentId !== undefined
+              ? null
+              : yield* threadManagement
+                  .getThreadShell(moved)
+                  .pipe(Effect.orElseSucceed(() => null));
+          parentOf.set(
+            message.senderThreadId,
+            lead === null || lead.deletedAt !== null
+              ? null
+              : { threadId: lead.id, projectId: lead.projectId },
+          );
+        }
+        const lead = parentOf.get(message.senderThreadId);
+        if (lead == null) continue;
+        const rest = (heldByParent.get(parentThreadId) ?? []).filter(
+          (candidate) => candidate !== message,
+        );
+        if (rest.length === 0) heldByParent.delete(parentThreadId);
+        else heldByParent.set(parentThreadId, rest);
+        yield* holdForParent(lead.threadId, { ...message, projectId: lead.projectId });
+      }
       const held = heldByParent.get(parentThreadId) ?? [];
       const memberIds = new Set(held.map((message) => message.messageId));
       sendingHeldByParent.set(parentThreadId, memberIds);
@@ -1601,7 +1712,10 @@ const make = Effect.gen(function* () {
       Effect.andThen(deliverHeld(parentThreadId)),
     );
 
-  const holdForParent = (parentThreadId: ThreadId, message: HeldParentMessage) =>
+  const holdForParent = (
+    parentThreadId: ThreadId,
+    message: HeldParentMessage,
+  ): Effect.Effect<void> =>
     Effect.gen(function* () {
       heldByParent.set(
         parentThreadId,
@@ -1657,7 +1771,13 @@ const make = Effect.gen(function* () {
               sender.thread.worktreePath ??
               (yield* requireProject(sender.thread.projectId)).workspaceRoot;
             const copies = yield* localFiles
-              .copyToThread({ paths, threadId: recipient, workspaceRoot })
+              .copyToThread({
+                paths,
+                threadId: recipient,
+                workspaceRoot,
+                callerThreadId: sender.thread.id,
+                attachmentAccess: callerAttachmentAccess(threadManagement, sender.thread),
+              })
               .pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
             let discard = copies.discard;
             return yield* send(copies.attachments, () => {
@@ -2196,7 +2316,11 @@ const make = Effect.gen(function* () {
             candidate.continuation?.groupKey === defaultProvider?.continuation?.groupKey &&
             model !== undefined &&
             invalidOptionSelections(
-              input.target?.options ?? inheritedSelection.options ?? [],
+              agentTargetOptions(
+                model.capabilities?.optionDescriptors,
+                input.target?.options,
+                inheritedSelection.options,
+              ) ?? [],
               model.capabilities?.optionDescriptors,
             ).length === 0
           );
@@ -2422,25 +2546,15 @@ const make = Effect.gen(function* () {
           : antigravitySuffixedModel(provider, input.target.model)?.thinking;
       const inheritedOptions =
         model === providerSelection?.model ? providerSelection.options : undefined;
-      // The suffix's level joins the inherited options; explicit options override it, and an
-      // explicit empty list clears it too.
-      const requestedOptions =
-        suffixThinking === undefined
-          ? (input.target?.options ?? inheritedOptions)
-          : input.target?.options?.length === 0
-            ? []
-            : [
-                ...new Map(
-                  [
-                    ...(input.target?.options === undefined ? (inheritedOptions ?? []) : []),
-                    suffixThinking,
-                    ...(input.target?.options ?? []),
-                  ].map((selection) => [selection.id, selection]),
-                ).values(),
-              ];
+      const descriptors = provider.models.find((candidate) => candidate.slug === model)
+        ?.capabilities?.optionDescriptors;
+      const requestedOptions = agentTargetOptions(
+        descriptors,
+        input.target?.options,
+        inheritedOptions,
+        suffixThinking,
+      );
       if (requestedOptions !== undefined) {
-        const descriptors = provider.models.find((candidate) => candidate.slug === model)
-          ?.capabilities?.optionDescriptors;
         const invalid = invalidOptionSelections(requestedOptions, descriptors);
         if (invalid.length > 0) {
           return yield* rejectTarget(
@@ -2451,13 +2565,9 @@ const make = Effect.gen(function* () {
       }
 
       let modelSelection: ModelSelection =
-        model === providerSelection?.model &&
-        input.target?.options === undefined &&
-        suffixThinking === undefined
-          ? { ...providerSelection, instanceId }
-          : requestedOptions === undefined
-            ? { instanceId, model }
-            : { instanceId, model, options: requestedOptions };
+        requestedOptions === undefined
+          ? { instanceId, model }
+          : { instanceId, model, options: requestedOptions };
       let planNotice: string | undefined;
       if (
         settings.balanceAccounts &&
@@ -3099,8 +3209,7 @@ const make = Effect.gen(function* () {
         caller.parent === undefined
           ? scope.client?.access !== "read-only"
           : Exit.isSuccess(yield* Effect.exit(assertLiveCaller(scope, caller.parent)));
-      // This runs after a save, so a failed lookup of the bound thread hides
-      // the webhook URL instead of reporting a saved task as an error.
+      // The setup note reflects whether this caller may run the saved task.
       const modes = yield* scheduledTaskRunModes(task).pipe(Effect.option);
       return scheduledTaskSummary(
         task,
@@ -3283,8 +3392,85 @@ const make = Effect.gen(function* () {
       Effect.uninterruptible,
     );
 
+  const modelUpdates = makeThreadModelUpdates({
+    threads: threadManagement,
+    validate: (thread, target) =>
+      Effect.gen(function* () {
+        // Pin the destination exactly. An edit never searches for a sibling account,
+        // guesses a model from another provider, or allows a custom id on an empty list.
+        const before = thread.modelSelection;
+        const instanceId = target.providerInstanceId ?? before.instanceId;
+        const model = target.model ?? before.model;
+        if (instanceId !== before.instanceId && !target.model)
+          return yield* failure("invalid_request", "Name the exact model when changing provider.");
+        const providers = yield* loadProviders;
+        const provider = providers.find((row) => row.instanceId === instanceId);
+        if (!provider)
+          return yield* failure(
+            "provider_unavailable",
+            "This provider is unavailable on the target computer.",
+          );
+        if (target.driverKind !== undefined && provider.driver !== target.driverKind)
+          return yield* failure(
+            "invalid_request",
+            "The driver does not match the selected provider instance.",
+          );
+        const advertised = provider.models.find((entry) => entry.slug === model);
+        if (!advertised || advertised.unavailableReason)
+          return yield* failure(
+            "model_unavailable",
+            "The selected model is unavailable on that route.",
+          );
+        const same = before.instanceId === instanceId && before.model === model;
+        const settings = yield* serverSettings.getSettings.pipe(Effect.mapError(unavailable));
+        const reason = accountRefusal(provider, model, {
+          now: yield* Clock.currentTimeMillis,
+          supportsOrchestrationV2: (yield* loadOrchestrationCapableInstanceIds()).has(instanceId),
+          acceptsModel: accountAcceptsModel(settings, thread.projectId),
+          userNamedModel: target.userNamedModel === true || same,
+          superseded:
+            !same &&
+            modelFamilySupersessions(providers).has(
+              modelRankingSelectionKey({ instanceId, model }),
+            ),
+        });
+        if (reason) return yield* failure("model_unavailable", reason);
+        const descriptors = advertised.capabilities?.optionDescriptors ?? [];
+        const changes = target.options ?? [];
+        const keep = same
+          ? (before.options ?? []).filter(
+              (option) => !changes.some((change) => option.id === change.id),
+            )
+          : carriedModelOptions(before.options ?? [], changes, descriptors);
+        const options = [...keep, ...changes];
+        const invalid = invalidOptionSelections(options, descriptors);
+        if (invalid.length) return yield* failure("invalid_request", invalid.join(" "));
+        const modelSelection = { instanceId, model, ...(options.length ? { options } : {}) };
+        return {
+          modelSelection,
+          description: modelEditDescription(
+            before,
+            modelSelection,
+            advertised,
+            provider.displayName || provider.instanceId,
+          ),
+        };
+      }),
+  });
+
+  const keyScope = makeChatKeyScope(
+    threadManagement,
+    projects,
+    secretRequests.projectCommands,
+    (thread) =>
+      callerThreadAccess(threadManagement, thread).pipe(
+        Effect.map((access) => (access.restricted ? ("shared" as const) : ("clear" as const))),
+      ),
+  );
   const repeatTaskChecks = makeRepeatChecks();
   const service = {
+    setThreadModel: modelUpdates.update,
+    keyCaller: keyScope.caller,
     scheduleTask: (scope, input) =>
       Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope);
@@ -3315,8 +3501,19 @@ const make = Effect.gen(function* () {
               : "bindToCurrentThread binds to this thread, which belongs to a different project.",
           );
         }
-        const modelSelection =
+        const inherited =
           parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+        const descriptors = inherited.options?.length
+          ? (yield* loadProviders)
+              .find((p) => p.instanceId === inherited.instanceId)
+              ?.models.find((m) => m.slug === inherited.model)?.capabilities?.optionDescriptors
+          : undefined;
+        const options = agentTargetOptions(descriptors, undefined, inherited.options);
+        const modelSelection = {
+          instanceId: inherited.instanceId,
+          model: inherited.model,
+          ...(options && { options }),
+        };
         const derivedTitle = input.prompt.split("\n")[0]?.trim() ?? "";
         const title =
           input.title ?? (derivedTitle.length > 0 ? derivedTitle.slice(0, 80) : "Scheduled task");
@@ -3399,7 +3596,7 @@ const make = Effect.gen(function* () {
           allowedIds === null
             ? matching
             : matching.filter((task) => task.threadId !== null && allowedIds.has(task.threadId));
-        // Webhook URLs are bearer secrets: only creation returns one.
+        // Summaries never expose the bearer URL.
         return {
           tasks: visible.map((task) =>
             scheduledTaskSummary(
@@ -3527,13 +3724,49 @@ const make = Effect.gen(function* () {
           RuntimeRequestId.make(
             `q${Hex.encode(yield* crypto.digest("SHA-256", new TextEncoder().encode(legacyId)).pipe(Effect.orDie)).slice(0, 24)}`,
           );
+        // Pictures are copied into the chat before the card exists, so it never shows a broken one.
+        const imagePaths = input.questions.flatMap((question) => [
+          ...(question.image === undefined ? [] : [question.image]),
+          ...(question.options ?? []).flatMap((option) =>
+            option.image === undefined ? [] : [option.image],
+          ),
+        ]);
+        const storedImages =
+          imagePaths.length === 0
+            ? []
+            : yield* Effect.gen(function* () {
+                const restricted = (yield* callerThreadAccess(threadManagement, parent.thread))
+                  .restricted;
+                const projectRoot = requireProject(parent.thread.projectId).pipe(
+                  Effect.map((project): string | null => project.workspaceRoot),
+                );
+                const workspaceRoot =
+                  parent.thread.worktreePath ??
+                  (yield* !restricted
+                    ? projectRoot.pipe(Effect.orElseSucceed(() => null))
+                    : projectRoot);
+                return yield* localFiles
+                  .storeQuestionImages({
+                    threadId,
+                    key: requestId,
+                    paths: imagePaths,
+                    workspaceRoot,
+                    shared: restricted,
+                  })
+                  .pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
+              });
+        let nextImage = 0;
+        const takeImage = (path: string | undefined) =>
+          path === undefined ? {} : { image: storedImages[nextImage++]! };
         const baseQuestions = input.questions.map((question, index) => ({
           id: `q${index + 1}`,
           header: question.header ?? "Question",
           question: question.question,
+          ...takeImage(question.image),
           options: (question.options ?? []).map((option) => ({
             label: option.label,
             description: option.description ?? option.label,
+            ...takeImage(option.image),
           })),
           ...(question.multiSelect === undefined ? {} : { multiSelect: question.multiSelect }),
           ...(question.important === true ? { waitsForUser: true } : {}),
@@ -3639,7 +3872,7 @@ const make = Effect.gen(function* () {
         if (existing?.type === "secret_request" && existing.apiKey !== undefined)
           return {
             status: "api_key_saved" as const,
-            note: "API key saved privately. Call list_api_keys to check availability, then prepare_api_key to get a one-use sshcode secret run command. Never ask for the value in chat.",
+            note: "API key saved privately. Call list_api_keys to check availability, then prepare_api_key to get a command for this project. Never ask for the value in chat.",
           };
         if (existing?.type === "secret_request" && existing.fields !== undefined) {
           const { fields } = existing;
@@ -3696,6 +3929,8 @@ const make = Effect.gen(function* () {
     capabilities: (scope, input = {}) =>
       Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope);
+        // Refresh the controller inventory even when nobody has a picker open.
+        // No harness or model endpoint is probed for this listing.
         const providers = yield* loadProviders;
         const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
         const modelPreferences = yield* loadModelPreferences;
@@ -3739,12 +3974,15 @@ const make = Effect.gen(function* () {
             provider,
             orchestrationCapableInstanceIds.has(provider.instanceId),
           );
+          const displayName =
+            provider.driver === "acpRegistry" &&
+            provider.models.some((model) => model.slug === "mistral-5-0-nano")
+              ? "Mistral Vibe · Mistral cloud"
+              : provider.displayName;
           const identity = {
             providerInstanceId: provider.instanceId,
             driverKind: provider.driver,
-            ...(provider.displayName && provider.displayName !== provider.instanceId
-              ? { displayName: provider.displayName }
-              : {}),
+            ...(displayName && displayName !== provider.instanceId ? { displayName } : {}),
           };
           if (overview && (constraints.length > 0 || account !== undefined)) {
             return [
@@ -3837,12 +4075,18 @@ const make = Effect.gen(function* () {
                     ? scopedNote
                     : { recentFailure: modelFailureNote(modelFailure, now) }),
                   ...(readsImages === false ? { images: false as const } : {}),
+                  ...(provider.driver === "codex" && model.capabilities?.audioInput === true
+                    ? { audio: true as const }
+                    : {}),
                   ...(readsAudioVideoFiles(provider.driver, family)
                     ? { audioVideo: true as const }
                     : {}),
                   ...(family === model.slug ? {} : { family }),
                   ...(model.isLegacy ? { isLegacy: true } : {}),
                   ...(model.name && model.name !== model.slug ? { label: model.name } : {}),
+                  ...(input.includeOptions && model.capabilities?.contextWindow !== undefined
+                    ? { contextWindow: model.capabilities.contextWindow }
+                    : {}),
                   ...(input.includeOptions && model.capabilities?.optionDescriptors !== undefined
                     ? { options: model.capabilities.optionDescriptors }
                     : {}),
@@ -4101,9 +4345,9 @@ const make = Effect.gen(function* () {
                     "invalid_request",
                     "This workflow box requires a Git worktree. Pass repositoryPath with a committed Git checkout.",
                   );
-                // A scratch chat's folder is not a Git checkout, so there is nothing
-                // to isolate; the child shares it, as a retry without worktree would.
-                notice = `No worktree: "${cwd}" is not a Git checkout with a commit, so the child shares the parent's folder. To isolate work in a repository elsewhere, pass repositoryPath.`;
+                // A scratch chat's folder is not a Git checkout. Sharing it instead would
+                // put edits the caller asked to isolate where it did not expect them.
+                return yield* failure("invalid_request", noWorktreeRefusalMessage(cwd));
               }
             } else if (input.repositoryPath !== undefined && !isRetryOfAcceptedDelegation) {
               workspaceStrategy = { type: "existing_worktree", worktreePath: input.repositoryPath };
@@ -4121,6 +4365,7 @@ const make = Effect.gen(function* () {
               parentNodeId,
               task: input.task,
               ...(taskRole(input) === undefined ? {} : { role: taskRole(input) }),
+              ...(input.teamBoard === undefined ? {} : { teamBoard: input.teamBoard }),
               ...(context ? { context: { version: 1, records: [context] } } : {}),
               ...(input.title === undefined ? {} : { title: input.title }),
               modelSelection: target.modelSelection,
@@ -4288,9 +4533,7 @@ const make = Effect.gen(function* () {
         const readMember = (timedOut = false) =>
           readTask(scope, taskId, timedOut, deferAcknowledgement ?? true);
         const waitEffect =
-          timeoutMs === 0
-            ? Effect.succeed(Option.none())
-            : waitForTask(scope, taskId, timeoutMs, readMember());
+          timeoutMs === 0 ? Effect.succeed(Option.none()) : waitForTask(scope, taskId, timeoutMs, readMember());
         const outcome = yield* raceWithSteer(waitEffect, steer).pipe(
           Effect.onExit((exit) =>
             Exit.isSuccess(exit) && Option.isSome(exit.value) && delivered(exit.value.value)
@@ -4460,6 +4703,69 @@ const make = Effect.gen(function* () {
             }
           : task;
       }).pipe(Effect.map(withTaskReference)),
+    taskTeamStatus: (callerScope, cursor) =>
+      Effect.gen(function* () {
+        const scope = yield* requireThreadScope(callerScope, "task_status");
+        yield* requireCapability(scope);
+        const parent = scope.thread.threadId;
+        const { subagents } = yield* threadManagement
+          .getThreadRecords(parent, ["subagents"])
+          .pipe(Effect.mapError(threadManagementFailure));
+        // The same direct-child gate as one task's read: a grandchild's record names its own parent.
+        const owned = subagents.filter(
+          (task) =>
+            task.origin === "app_owned" && task.threadId === parent && task.childThreadId !== null,
+        );
+        const now = yield* Clock.currentTimeMillis;
+        // Use the last report from each peer. A waiting status by itself does not establish
+        // that a child needs input. No list operation may acknowledge a request or contact a peer.
+        const rows = owned.toReversed().map((task) => ({ task, state: teamTaskState(task, now) }));
+        const live = rows.filter((row) => !row.state.terminal);
+        const asksQuestion = (task: OrchestrationV2Subagent) => {
+          if (task.remote !== undefined || task.childThreadId === null) return Effect.succeed(false);
+          return threadManagement
+            .getThreadRecords(task.childThreadId, ["runtimeRequests"], {
+              pendingRuntimeRequestsOnly: true,
+            })
+            .pipe(
+              Effect.map((child) => pendingTaskNeeds(child) !== undefined),
+              Effect.orElseSucceed(() => false),
+            );
+        };
+        const asking = yield* Effect.forEach(live, (row) => asksQuestion(row.task), {
+          concurrency: TASK_TEAM_READS,
+        });
+        const blocked = new Set(live.filter((_, index) => asking[index]));
+        // Blocked, then live, then finished; newest first within each.
+        const sorted = [
+          ...blocked,
+          ...live.filter((row) => !blocked.has(row)),
+          ...rows.filter((row) => row.state.terminal),
+        ];
+        const next = cursor + TASK_TEAM_PAGE;
+        const tasks = yield* Effect.forEach(
+          sorted.slice(cursor, next),
+          (row) =>
+            Effect.gen(function* () {
+              const { task, state } = row;
+              return {
+                taskId: taskReference(task.id),
+                status: state.status,
+                ...(task.model === null ? {} : { model: task.model }),
+                ...(task.remote !== undefined ? { computer: "unknown" as const } : {}),
+                age: state.age,
+                ...(blocked.has(row) ? { needsInput: true as const } : {}),
+                ...(state.hasResult ? { hasResult: true as const } : {}),
+              } satisfies OrchestratorMcpTaskTeamEntry;
+            }),
+          { concurrency: TASK_TEAM_READS },
+        );
+        return {
+          tasks,
+          total: sorted.length,
+          ...(next < sorted.length ? { nextCursor: next } : {}),
+        };
+      }),
     cancelTask: (callerScope, input) =>
       Effect.gen(function* () {
         const scope = yield* requireThreadScope(callerScope, "task_cancel");
@@ -5781,6 +6087,7 @@ const make = Effect.gen(function* () {
                 {
                   task,
                   target: member,
+                  teamBoard: false,
                   title: `Council: ${member.model ?? member.providerInstanceId ?? `member ${index + 1}`}`,
                   mode: "wait",
                   timeoutMs: requestedTimeoutMs,

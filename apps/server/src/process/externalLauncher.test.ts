@@ -1527,6 +1527,47 @@ it.effect.skipIf(windowsHost)("ignores unusable app bundles and keeps PATH launc
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("checks each PATH directory once per editor scan and rechecks it on a fresh scan", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    let stats = 0;
+    let lists = 0;
+    const discovery = ExternalLauncher.layer.pipe(
+      Layer.provide(
+        Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          stat(file) {
+            if (file === dir) stats++;
+            return fs.stat(file);
+          },
+          readDirectory(file, options) {
+            if (file === dir) lists++;
+            return fs.readDirectory(file, options);
+          },
+        }),
+      ),
+    );
+    const scan = Effect.gen(function* () {
+      const launcher = yield* ExternalLauncher.ExternalLauncher;
+      return yield* launcher.resolveAvailableEditors();
+    }).pipe(Effect.provide(discovery));
+    yield* Effect.gen(function* () {
+      assert.notInclude(yield* scan, "vscode");
+      assert.deepEqual([stats, lists], [1, 1]);
+      yield* fs.writeFileString(NodePath.join(dir, "code.CMD"), "");
+      yield* TestClock.adjust("61 seconds");
+      assert.include(yield* scan, "vscode");
+      assert.deepEqual([stats, lists], [2, 2]);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { PATH: dir, PATHEXT: ".EXE;.CMD" } })),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("memoizes editor discovery and refreshes after the cache window", () => {
   let statCalls = 0;
   const fileInfo = { type: "File" } as FileSystem.File.Info;

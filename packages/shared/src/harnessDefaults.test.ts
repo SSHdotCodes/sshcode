@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import {
+  effortPicked,
+  draftPickerChoice,
+  rememberedOptionsForModel,
+  defaultModelOptions,
   harnessDefaultsControls,
   harnessDefaultsSummary,
   patchHarnessDefaults,
@@ -36,6 +40,48 @@ const provider = {
 } as unknown as ServerProvider;
 
 describe("shared Mac and iPhone defaults controls", () => {
+  it("keeps speed but defers stale device effort and records only explicit thinking choices", () => {
+    const thinking = {
+      type: "select",
+      role: "reasoning",
+      id: "thought_level",
+      label: "Thinking",
+      effortSource: "personal",
+      currentValue: "high",
+      options: [
+        { id: "high", label: "High" },
+        { id: "xhigh", label: "Extra" },
+      ],
+    } as const;
+    const speed = { id: "fast", value: true };
+    const stale = { id: "thought_level", value: "xhigh" };
+    expect(rememberedOptionsForModel([thinking], [speed, stale])).toEqual([speed]);
+    const model = {
+      slug: "neon",
+      name: "Neon",
+      isCustom: false,
+      capabilities: { optionDescriptors: [thinking] },
+    };
+    expect(defaultModelOptions(model, ProviderDriverKind.make("antigravity"), [stale])).toEqual([]);
+    expect(defaultModelOptions(model)).toEqual([{ id: "thought_level", value: "high" }]);
+    expect(rememberedOptionsForModel([], [speed, stale])).toEqual([speed, stale]);
+    expect(effortPicked([thinking], speed, 1)).toBeUndefined();
+    expect(effortPicked([thinking], { ...stale, value: "unknown" }, 2)).toBeUndefined();
+    expect(effortPicked([thinking], { ...stale, value: "" }, 3)).toEqual({
+      id: stale.id,
+      value: null,
+      pickedAt: 3,
+    });
+    const pick = { model: "neon", modelPickedAt: 4, effort: effortPicked([thinking], stale, 5)! };
+    expect(draftPickerChoice(pick, { model: "neon", modelPickedAt: 6 })).toEqual({
+      ...pick,
+      modelPickedAt: 6,
+    });
+    expect(draftPickerChoice(pick, { model: "other", modelPickedAt: 7 })).toEqual({
+      model: "other",
+      modelPickedAt: 7,
+    });
+  });
   it("retains independent model and option edits and resets only the requested choice", () => {
     const state = {
       harnesses: {

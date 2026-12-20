@@ -10,7 +10,7 @@ import {
   continueOnProviders,
   usedModels,
 } from "@t3tools/shared/continueOnModel";
-import { defaultModelOptions } from "@t3tools/shared/harnessDefaults";
+import { defaultModelOptions, rememberedOptionsForModel } from "@t3tools/shared/harnessDefaults";
 
 import { modelSelectionForDispatch, type ProviderGroup } from "../../lib/modelOptions";
 import { resolveProviderInteractionMode } from "../../state/legacy-plan-mode";
@@ -108,13 +108,17 @@ export function phoneContinueCandidates(
           ),
       );
     if (option === undefined) return [];
+    const options = rememberedOptionsForModel(
+      option.capabilities?.optionDescriptors,
+      entry.options,
+    );
     return [
       {
         key: `${entry.instanceId}\0${entry.model}`,
         instanceId: entry.instanceId,
         label: option.label,
-        selection: entry.options
-          ? { ...option.selection, options: [...entry.options] }
+        selection: options?.length
+          ? { ...option.selection, options: [...options] }
           : option.selection,
       },
     ];
@@ -136,7 +140,7 @@ export function phoneContinueCandidates(
   return [...plan, ...defaults].slice(0, 5);
 }
 
-/** Freeze target defaults and clamp interactionMode for the target provider before dispatching. */
+/** Keep omitted effort live for Codex and Claude and clamp the target interaction mode. */
 export function resolvePhoneContinueDispatch(input: {
   readonly config: T3ServerConfig | null | undefined;
   readonly selection: ModelSelection;
@@ -149,10 +153,11 @@ export function resolvePhoneContinueDispatch(input: {
     (provider) => provider.instanceId === input.selection.instanceId,
   );
   const model = targetProvider?.models.find((entry) => entry.slug === input.selection.model);
-  const selection =
-    model && input.selection.options === undefined
-      ? { ...input.selection, options: defaultModelOptions(model) }
-      : input.selection;
+  const options =
+    targetProvider && model && input.selection.options === undefined
+      ? defaultModelOptions(model, targetProvider.driver)
+      : undefined;
+  const selection = options?.length ? { ...input.selection, options } : input.selection;
   return {
     modelSelection: modelSelectionForDispatch(input.config, selection),
     interactionMode: resolveProviderInteractionMode(targetProvider, input.interactionMode),

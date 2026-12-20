@@ -139,6 +139,39 @@ it("puts Ultracode at the top of the slider, leaves Ultrathink out, and steps be
   }
 });
 
+it("marks Default while positioning the slider on the resolved effort", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const onPick = vi.fn();
+  try {
+    act(() =>
+      root.render(
+        <ThreadSettingsEffort
+          label="Reasoning"
+          value={undefined}
+          defaultValue="xhigh"
+          options={[
+            { id: "low", label: "Low" },
+            { id: "xhigh", label: "Extra High" },
+            { id: "max", label: "Max" },
+          ]}
+          onPick={onPick}
+          isLast
+        />,
+      ),
+    );
+    const slider = host.querySelector("[role=slider]");
+    expect(slider?.getAttribute("aria-valuetext")).toBe("Default · Extra High");
+    expect(host.querySelector("[aria-checked=true]")?.textContent).toBe("Default");
+    act(() => slider!.querySelector("button")!.click());
+    expect(onPick).toHaveBeenCalledWith("max");
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
 it("offers the route's choices when no ranked effort is selected", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const onPick = vi.fn();

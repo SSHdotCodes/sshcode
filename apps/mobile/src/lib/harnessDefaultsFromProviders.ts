@@ -24,6 +24,7 @@ export function harnessDefaultsFromProviders(
     for (const descriptor of model.capabilities?.optionDescriptors ?? []) {
       if (
         descriptor.type === "select" &&
+        descriptor.effortSource !== "personal" &&
         descriptor.currentValue !== undefined &&
         descriptor.nativeValue !== undefined &&
         descriptor.currentValue !== descriptor.nativeValue

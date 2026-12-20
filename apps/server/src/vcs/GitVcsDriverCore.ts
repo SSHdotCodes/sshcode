@@ -2911,7 +2911,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const prepareReviewIndex = Effect.fn("prepareReviewIndex")(function* (
     cwd: string,
     untrackedPaths: ReadonlyArray<string>,
-  ) {
+  ): Effect.fn.Return<
+    { readonly env: NodeJS.ProcessEnv | undefined } | { readonly unavailable: string },
+    GitCommandError | PlatformError.PlatformError,
+    Scope.Scope
+  > {
     const [stagedDeletionsStdout, indexValue] = yield* Effect.all(
       [
         runGitStdoutWithOptions(
@@ -2929,8 +2933,30 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: 2 },
     );
     const stagedDeletions = new Set(stagedDeletionsStdout.split("\0").filter(Boolean));
-    const pathsToAdd = untrackedPaths.filter((relativePath) => !stagedDeletions.has(relativePath));
-    if (pathsToAdd.length === 0) return undefined;
+    const candidates = untrackedPaths.filter((relativePath) => !stagedDeletions.has(relativePath));
+    const existing = yield* Effect.forEach(
+      candidates,
+      (relativePath) => {
+        const fullPath = path.resolve(cwd, relativePath);
+        return fileSystem.stat(fullPath).pipe(
+          // A dangling symlink still exists for git add --intent-to-add; readLink distinguishes it from a vanished path.
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound",
+            () => fileSystem.readLink(fullPath),
+          ),
+          Effect.as<string | null>(relativePath),
+          // A path deleted since ls-files listed it would fail the whole intent-to-add.
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound",
+            () => Effect.succeed(null),
+          ),
+          Effect.orElseSucceed(() => relativePath),
+        );
+      },
+      { concurrency: 16 },
+    );
+    const pathsToAdd = existing.filter((candidate): candidate is string => candidate !== null);
+    if (pathsToAdd.length === 0) return { env: undefined };
 
     const indexPath = path.isAbsolute(indexValue.trim())
       ? indexValue.trim()
@@ -2965,7 +2991,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       [...tempIndexConfig, "update-index", "--no-split-index"],
       { env },
     );
-    yield* executeGit(
+    const added = yield* executeGit(
       "GitVcsDriver.readUnifiedWorkingTreeReviewDiff.addUntracked",
       cwd,
       [
@@ -2976,9 +3002,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "--pathspec-from-file=-",
         "--pathspec-file-nul",
       ],
-      { env, stdin: `${pathsToAdd.join("\0")}\0` },
+      { env, stdin: `${pathsToAdd.join("\0")}\0`, allowNonZeroExit: true },
     );
-    return env;
+    // One listed path that vanished or became ignored since ls-files fails the whole add.
+    if (added.exitCode !== 0) {
+      return { unavailable: "Untracked files changed while they were being counted." };
+    }
+    return { env };
   });
 
   // Before the first commit, review diffs compare with the empty tree instead of HEAD.
@@ -3015,8 +3045,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       (candidate) => onlyPath === undefined || candidate === onlyPath,
     );
     if (paths.length === 0) return { env: undefined };
-    if (paths.length > REVIEW_UNTRACKED_MAX_FILES) return null;
-    const env = yield* prepareReviewIndex(cwd, paths).pipe(
+    if (paths.length > REVIEW_UNTRACKED_MAX_FILES) {
+      return { unavailable: "Too many untracked files to count." };
+    }
+    return yield* prepareReviewIndex(cwd, paths).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
           Effect.fail(
@@ -3030,7 +3062,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ),
       }),
     );
-    return { env };
   });
 
   // The diff panel's Changes view compares the working tree with merge-base(base, HEAD).
@@ -3090,12 +3121,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : [];
     // Empty status can mean untracked files are hidden; retain the full scan.
     const untracked = yield* prepareUntrackedReviewIndex(cwd, pathspecs);
-    if (untracked === null) {
+    if (untracked === null || "unavailable" in untracked) {
       return yield* new GitCommandError({
         operation: "GitVcsDriver.readBranchChangeTotals",
         command: "git ls-files",
         cwd,
-        detail: "Too many untracked files to count.",
+        detail:
+          untracked === null ? "Too many untracked files to count." : untracked.unavailable,
       });
     }
     const readNumstat = (ref: string) =>
@@ -3250,16 +3282,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
     const [dirtyTrackedResult, baseResult] = yield* Effect.gen(function* () {
       const untracked = yield* prepareUntrackedReviewIndex(cwd, pathArgs, input.file?.path);
+      const untrackedUnavailable = untracked === null || "unavailable" in untracked;
+      const untrackedEnv = untrackedUnavailable ? undefined : untracked.env;
       // With no base both sources diff HEAD, so read it once.
       const [dirty, base] =
         review.mergeBase === dirtyRef
-          ? yield* readTrackedDiff(dirtyRef, untracked?.env, untracked === null).pipe(
+          ? yield* readTrackedDiff(dirtyRef, untrackedEnv, untrackedUnavailable).pipe(
               Effect.map((result) => [result, result] as const),
             )
           : yield* Effect.all(
               [
-                readTrackedDiff(dirtyRef, untracked?.env, untracked === null),
-                readTrackedDiff(review.mergeBase, untracked?.env, untracked === null),
+                readTrackedDiff(dirtyRef, untrackedEnv, untrackedUnavailable),
+                readTrackedDiff(review.mergeBase, untrackedEnv, untrackedUnavailable),
               ],
               { concurrency: 2 },
             );

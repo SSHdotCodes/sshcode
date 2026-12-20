@@ -55,6 +55,28 @@ describe("native device stream document", () => {
       status: "error",
     });
   });
+  it("pins CSP connect-src and img-src to the authorized device-hub origin", () => {
+    const configuration = JSON.stringify({
+      access: {
+        httpBase: "https://mac.tailnet.ts.net/api/device-hub",
+        wsBase: "wss://mac.tailnet.ts.net/api/device-hub",
+        query: { wsTicket: "synthetic" },
+        credentials: false,
+      },
+      platform: "ios",
+      deviceId: "sim-1",
+    });
+    const html = deviceStreamDocument(configuration, "var T3DeviceStream={start(){}};");
+
+    expect(html).toContain(
+      `content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob: https://mac.tailnet.ts.net; connect-src https://mac.tailnet.ts.net wss://mac.tailnet.ts.net; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"`,
+    );
+  });
+
+  it("locks CSP network access to 'none' when configuration carries no valid access origin", () => {
+    const html = deviceStreamDocument("{}", "var T3DeviceStream={start(){}};");
+    expect(html).toContain("connect-src 'none'");
+  });
 });
 
 describe("native device stream messages", () => {

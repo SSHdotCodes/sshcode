@@ -21,6 +21,13 @@ import {
   type SessionBoxTopic,
 } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  formatElapsedLabel,
+  longRunningStatusForShell,
+  quietTurnLabel,
+  quietTurnSince,
+} from "@t3tools/shared/chatControls";
 
 import { arrayElementsEqual } from "./entities.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -196,6 +203,79 @@ export function sessionBoxStepText(
   }
 }
 
+/** The timer describes a reported operation. Commands and tools may be
+ * arbitrarily named, so don't classify them by their arguments here. */
+export function reportedStepText(step: NonNullable<OrchestrationV2ThreadShell["currentStep"]>) {
+  if (step.itemType === "command_execution" || step.itemType === "dynamic_tool")
+    return sessionBoxStepText("running", step);
+  return sessionBoxStepText(sessionBoxActivity(step), step);
+}
+
+/** Evidence behind the working timer. Use the same facts as the chat list,
+ * without echoing command arguments, paths or any message body. */
+export function workStatusLines(shell: OrchestrationV2ThreadShell, now: number): string[] {
+  const status = shell.activityRunStatus === undefined ? shell.status : shell.activityRunStatus;
+  const live =
+    status === "running" || status === "preparing" || status === "starting" || status === "waiting";
+  const active = shell.activityRunStartedAt ?? shell.latestRunStartedAt;
+  const started = active ? DateTime.toEpochMillis(active) : null;
+  const age = (time: number) =>
+    now - time < 60_000 ? "just now" : formatElapsedLabel(now - time) + " ago";
+  if (shell.pendingRuntimeRequest && shell.pendingRuntimeRequest.kind !== "auth_refresh") {
+    return [
+      shell.pendingRuntimeRequest.kind === "user_input"
+        ? "Waiting for your answer"
+        : "Waiting for approval",
+    ];
+  }
+  const lines: string[] = [];
+  const step = shell.currentStep;
+  if (live && step?.running) {
+    const title = reportedStepText(step);
+    lines.push(
+      step.startedAt ? title + " · started " + age(DateTime.toEpochMillis(step.startedAt)) : title,
+    );
+  }
+  const background = longRunningStatusForShell({
+    runtimeStatus: null,
+    workingStartedAt: null,
+    pendingBackgroundTasks: shell.pendingBackgroundTasks ?? [],
+    longRunningWork: shell.longRunningWork,
+    nowMs: now,
+  });
+  if (background) lines.push(background);
+  if (!live && !background) return [];
+  const latest = shell.latestVisibleMessage;
+  const lastReply =
+    latest?.role === "assistant" &&
+    started !== null &&
+    DateTime.toEpochMillis(latest.updatedAt) >= started
+      ? DateTime.toEpochMillis(latest.updatedAt)
+      : null;
+  if (!lines.length) {
+    const quiet = quietTurnLabel(quietTurnSince(shell), now);
+    if (shell.blockedOnThreadWait) lines.push("Waiting on another chat");
+    else if (quiet) lines.push(quiet);
+    else if (status === "preparing" || status === "starting") lines.push("Starting work");
+    else if (lastReply === null) lines.push("Waiting for a progress update");
+  }
+  const update = step?.lastCommandUpdateAt && Date.parse(step.lastCommandUpdateAt);
+  if (
+    live &&
+    step?.running &&
+    typeof update === "number" &&
+    Number.isFinite(update) &&
+    (!step.startedAt || update > DateTime.toEpochMillis(step.startedAt))
+  ) {
+    lines.push("Last command update " + age(update));
+  }
+  if (lastReply !== null) lines.push("Last reply " + age(lastReply));
+  else if (live && started !== null && !step?.running && now - started >= 60_000) {
+    lines.push("Work started " + age(started));
+  }
+  return lines;
+}
+
 export function presentSessionBox(
   thread: EnvironmentThreadShell,
   context: SessionBoxContext,
@@ -367,6 +447,7 @@ interface FaceInput {
 }
 let lastFaces: {
   readonly inputs: readonly FaceInput[];
+  readonly byId: ReadonlyMap<string, FaceInput>;
   readonly faces: ReadonlyMap<string, SessionBoxIconId>;
 } | null = null;
 const topicByTitle = new Map<string, SessionBoxTopic>();
@@ -381,17 +462,35 @@ function topicOf(title: string): SessionBoxTopic {
 }
 
 /**
- * Paintings for the chats on screen, keyed by thread id: chats on the same topic get
- * different ones (`sessionBoxFaces`). Activity alone leaves their paintings unchanged.
+ * The canonical full chat set for assigning topic paintings: every non-deleted,
+ * non-archived, non-subagent chat. Callers pass this instead of a searched,
+ * paged, tab-filtered, or shelf-collapsed subset so a chat keeps one painting
+ * everywhere.
+ */
+export function sessionBoxFaceThreads<
+  T extends Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> & {
+    readonly deletedAt?: string | null | undefined;
+  },
+>(threads: ReadonlyArray<T>): T[] {
+  return threads.filter(
+    (thread) =>
+      thread.deletedAt == null &&
+      thread.archivedAt === null &&
+      thread.lineage.relationshipToParent !== "subagent",
+  );
+}
+
+/**
+ * Paintings for the full chat set, keyed by thread id: chats on the same topic get
+ * different ones (`sessionBoxFaces`). Activity and ordering leave their paintings
+ * unchanged.
  */
 export function sessionBoxFacesFor(
   threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "title" | "createdAt" | "source">>,
 ): ReadonlyMap<string, SessionBoxIconId> {
   const previous = lastFaces;
-  if (
-    previous &&
-    previous.inputs.length === threads.length &&
-    threads.every((thread, index) => {
+  if (previous && previous.inputs.length === threads.length) {
+    const sameOrder = threads.every((thread, index) => {
       const row = previous.inputs[index]!;
       return (
         row.id === thread.id &&
@@ -399,9 +498,34 @@ export function sessionBoxFacesFor(
         row.createdAt === thread.createdAt &&
         row.preferred === thread.source.boxFace
       );
-    })
-  )
-    return previous.faces;
+    });
+    if (sameOrder) return previous.faces;
+    // Different order (e.g. a chat moved to the top, or another surface holds the
+    // same set in a different order): `sessionBoxFaces` sorts by creation order,
+    // so an identical set produces the exact same faces.
+    if (previous.byId.size === threads.length) {
+      let sameSet = true;
+      const seen = new Set<string>();
+      for (const thread of threads) {
+        if (seen.has(thread.id)) {
+          sameSet = false;
+          break;
+        }
+        const row = previous.byId.get(thread.id);
+        if (
+          row === undefined ||
+          row.title !== thread.title ||
+          row.createdAt !== thread.createdAt ||
+          row.preferred !== thread.source.boxFace
+        ) {
+          sameSet = false;
+          break;
+        }
+        seen.add(thread.id);
+      }
+      if (sameSet) return previous.faces;
+    }
+  }
   const previousSize = topicByTitle.size;
   const inputs = threads.map((thread) => ({
     id: thread.id,
@@ -410,7 +534,9 @@ export function sessionBoxFacesFor(
     createdAt: thread.createdAt,
     preferred: thread.source.boxFace,
   }));
-  lastFaces = { inputs, faces: sessionBoxFaces(inputs) };
+  const byId = new Map<string, FaceInput>();
+  for (const input of inputs) byId.set(input.id, input);
+  lastFaces = { inputs, byId, faces: sessionBoxFaces(inputs) };
   // Prune after a miss. Clearing mid-list makes every reorder of a long
   // list rerun topic classification. Filtering alone can reuse the titles.
   if (topicByTitle.size > 4096 && topicByTitle.size > previousSize) {

@@ -378,10 +378,38 @@ it.effect(
       });
       assert.isAbove(fresh.turnItems.at(-1)!.ordinal, 900);
       yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("queue-before-archive"),
+        threadId,
+        messageId: MessageId.make("queued-before-archive"),
+        text: "Follow up",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      assert.equal(
+        (yield* projections.getThreadRecords(threadId, ["runs"])).runs.at(-1)?.status,
+        "queued",
+      );
+      // Finished attempts and provider-native children are unrelated to queue cancellation.
+      yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+        (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+        VALUES ('old-attempt',${threadId},'previous',1,'old-node','codex','old-provider','completed','{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json)
+        VALUES ('old-child',${threadId},'old-node','codex','provider_native','completed',${DateTime.formatIso(now)},'{}')`;
+      yield* orchestrator.dispatch({
         type: "thread.archive",
         commandId: CommandId.make("archive-with-old-history"),
         threadId,
       });
+      assert.equal(
+        (yield* projections.getThreadRecords(threadId, ["runs"])).runs.at(-1)?.status,
+        "cancelled",
+      );
+      yield* sql`DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id = 'old-attempt'`;
+      yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = 'old-child'`;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       assert.isTrue(
         (yield* outbox.listByCommandId(CommandId.make("archive-with-old-history"))).some(
@@ -657,6 +685,78 @@ it.effect("settles only the stopped run's background work, once", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect(
+  "keeps research and review independent in the lead's checkout unless explicitly included",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const parentThreadId = ThreadId.make("thread:board-parent");
+      const worktreePath = "/shared/scratch";
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("board-parent"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:board"),
+        title: "Research and editing",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("board-parent-start"),
+        threadId: parentThreadId,
+        messageId: MessageId.make("message:board-parent"),
+        text: "Investigate and implement",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const run = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
+      for (const [role, preference, expected] of [
+        ["research", undefined, false],
+        ["review", undefined, false],
+        ["review", true, true],
+        ["research", true, true],
+        ["implementation", undefined, true],
+        ["implementation", false, false],
+      ] as const) {
+        const command = {
+          type: "delegated_task.request",
+          commandId: CommandId.make(`board-${role}-${String(preference)}`),
+          parentThreadId,
+          parentRunId: run.id,
+          parentNodeId: run.rootNodeId!,
+          task: "Check a separate report",
+          role,
+          ...(preference === undefined ? {} : { teamBoard: preference }),
+          ...(role === "review"
+            ? {}
+            : { workspaceStrategy: { type: "existing_worktree" as const, worktreePath } }),
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        } as const;
+        const result = yield* orchestrator.dispatch(command);
+        const created = result.storedEvents.find(
+          ({ event }) => event.type === "thread.created",
+        )?.event;
+        if (created?.type !== "thread.created") throw new Error("Missing delegated thread");
+        assert.equal(created.payload.lineage.teamBoard, expected, command.commandId);
+        const child = yield* projections.getThreadProjection(created.payload.id);
+        assert.equal(child.thread.lineage.teamBoard, expected, command.commandId);
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("keeps delegated child pull-request links independent of the parent", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -723,6 +823,32 @@ it.effect("keeps delegated child pull-request links independent of the parent", 
     assert.equal(child.thread.branch, parent.thread.branch);
     assert.equal(child.thread.worktreePath, parent.thread.worktreePath);
     assert.equal(child.thread.lineage.parentThreadId, parentThreadId);
+    assert.isTrue(child.thread.lineage.teamBoard);
+
+    // A new checkout must already be independent while preparation is pending.
+    for (const optIn of [undefined, true]) {
+      const result = yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`delegate-branch-${String(optIn)}`),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Independent implementation",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+        workspaceStrategy: { type: "worktree", baseRef: "HEAD" },
+        ...(optIn ? { teamBoard: true } : {}),
+      });
+      const created = result.storedEvents.find(
+        ({ event }) => event.type === "thread.created",
+      )?.event;
+      if (created?.type !== "thread.created") throw new Error("Missing delegated thread");
+      assert.isTrue(created.payload.worktreePending);
+      assert.equal(created.payload.lineage.teamBoard, optIn === true);
+    }
 
     const childPullRequest = {
       ...parentPullRequest,
@@ -2723,8 +2849,14 @@ it.effect(
         }),
       );
 
-      // 4. thread.created.record
-      yield* runTraced(
+      // An unreadable turn from an earlier run must not affect this receipt.
+      const sql = yield* SqlClient.SqlClient;
+      const [previous] = yield* sql<{ payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_provider_turns
+        WHERE provider_turn_id = 'provider-turn:bounded-controls:1'`;
+      yield* sql`UPDATE orchestration_v2_projection_provider_turns SET payload_json = '{}'
+        WHERE provider_turn_id = 'provider-turn:bounded-controls:1'`;
+      const recorded = yield* runTraced(
         "thread.created.record",
         orchestrator.dispatch({
           type: "thread.created.record",
@@ -2736,6 +2868,13 @@ it.effect(
           targetRunId: null,
         }),
       );
+
+      assert.deepInclude(recorded.storedEvents.at(-1)?.event.payload, {
+        type: "thread_created",
+        providerTurnId: ProviderTurnId.make("provider-turn:bounded-controls:2"),
+      });
+      yield* sql`UPDATE orchestration_v2_projection_provider_turns SET payload_json = ${previous!.payload_json}
+        WHERE provider_turn_id = 'provider-turn:bounded-controls:1'`;
 
       // 5. thread.background-work.settle
       yield* runTraced(

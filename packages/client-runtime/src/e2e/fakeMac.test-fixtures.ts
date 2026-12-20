@@ -9,6 +9,7 @@ import {
   createClientTrustStore,
   type ClientTrustStorage,
 } from "@t3tools/shared/e2e/client/trustStore";
+import { deriveEnrollmentPsk, type EnrollmentSecret } from "@t3tools/shared/e2e/enrollment";
 import { webCryptoNoisePrimitives } from "@t3tools/shared/e2e/webCrypto";
 import {
   createNoiseHandshake,
@@ -66,6 +67,10 @@ export interface FakeMacOptions {
   readonly environmentId: string;
   /** Answer message 3 with CONTROL close instead of ready. */
   readonly refuse?: string;
+  /** Answer non-enrollment reconnects (`mode === 1`) with CONTROL close instead of ready. */
+  readonly refuseReconnect?: string;
+  /** Enrollment secret accepted on mode-2 (`XXpsk3`) handshakes. */
+  readonly enrollmentSecret?: EnrollmentSecret;
   /** Hold every client→Mac record until this resolves (slow network, slow decrypt on the Mac). */
   readonly onRequest?: (head: RequestHead, stream: EncryptedStream, fin: boolean) => void;
   readonly onBody?: (stream: EncryptedStream, bytes: Uint8Array, fin: boolean) => void;
@@ -144,6 +149,7 @@ export function fakeMac(options: FakeMacOptions) {
           return;
       }
     };
+    let enrollMode = false;
     const receive = async (bytes: Uint8Array) => {
       if (stage === "open") {
         session!.receiveCiphertext(bytes);
@@ -151,14 +157,30 @@ export function fakeMac(options: FakeMacOptions) {
       }
       if (stage === "m1") {
         stage = "m3";
+        enrollMode = bytes[5] === 2;
+        if (enrollMode && !options.enrollmentSecret) {
+          throw new Error("Unexpected enrollment handshake");
+        }
+        const hybrid = !enrollMode && bytes[4] === 2;
+        const offer = hybrid ? bytes[6] : undefined;
+        const psk = enrollMode
+          ? deriveEnrollmentPsk(primitives, options.enrollmentSecret!, options.environmentId)
+          : undefined;
         handshake = createNoiseHandshake(primitives, {
           identity,
           role: "responder",
-          prologue: sshCodeNoisePrologue("XX", options.environmentId),
-          pattern: "XX",
+          hybrid,
+          prologue: sshCodeNoisePrologue(
+            enrollMode ? "XXpsk3" : "XX",
+            options.environmentId,
+            offer,
+          ),
+          ...(psk ? { pattern: "XXpsk3" as const, psk } : { pattern: "XX" as const }),
         });
-        await handshake.readMessage(bytes.subarray(6));
-        const body = await handshake.writeMessage(encoder.encode('{"v":1,"vmax":1}'));
+        await handshake.readMessage(bytes.subarray(hybrid ? 7 : 6));
+        const body = await handshake.writeMessage(
+          encoder.encode(hybrid ? '{"v":2,"vmax":2}' : '{"v":1,"vmax":1}'),
+        );
         transcript = btoa(String.fromCharCode(...handshake.handshakeHash()))
           .replaceAll("+", "-")
           .replaceAll("/", "_")
@@ -180,9 +202,10 @@ export function fakeMac(options: FakeMacOptions) {
         sendCiphertext: (out) => toClient(out),
         onEvent,
       });
+      const refusal = options.refuse ?? (!enrollMode ? options.refuseReconnect : undefined);
       await session.sendControl(
-        options.refuse
-          ? { t: "close", reason: options.refuse, message: "This Mac doesn't know this device." }
+        refusal
+          ? { t: "close", reason: refusal, message: "This Mac doesn't know this device." }
           : {
               t: "ready",
               v: 1,

@@ -18,6 +18,8 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { sanitizeDiagnosticText } from "./commandRedaction.ts";
+
 interface TraceRecordLike {
   readonly type?: unknown;
   readonly name?: unknown;
@@ -115,9 +117,10 @@ function readExitTag(exit: unknown): string | null {
   return toStringValue(exit._tag);
 }
 
-function readExitCause(exit: unknown): string {
+function readExitCause(exit: unknown, sanitize: (text: string) => string): string {
   if (!isRecordObject(exit) || !("cause" in exit)) return "Failure";
-  return toStringValue(exit.cause)?.trim() ?? "Failure";
+  const raw = toStringValue(exit.cause)?.trim();
+  return raw ? sanitize(raw) : "Failure";
 }
 
 function isTraceEvent(value: unknown): value is TraceEventLike {
@@ -226,6 +229,16 @@ export function makeTraceDiagnosticsAggregator(
   const slowestSpans: ServerTraceDiagnosticsSpanOccurrence[] = [];
   const latestWarningAndErrorLogs: ServerTraceDiagnosticsLogEvent[] = [];
   const logLevelCounts: Record<string, number> = {};
+  const sanitizedTextCache = new Map<string, string>();
+  const sanitizeCached = (text: string): string => {
+    const cached = sanitizedTextCache.get(text);
+    if (cached !== undefined) return cached;
+    const sanitized = sanitizeDiagnosticText(text);
+    if (sanitizedTextCache.size < 4_096) {
+      sanitizedTextCache.set(text, sanitized);
+    }
+    return sanitized;
+  };
 
   const addLine = (line: string) => {
     if (line.trim().length === 0) return;
@@ -293,7 +306,7 @@ export function makeTraceDiagnosticsAggregator(
     insertBounded(slowestSpans, spanItem, TOP_LIMIT, slowestFirst);
 
     if (isFailure) {
-      const cause = readExitCause(parsed.exit);
+      const cause = readExitCause(parsed.exit, sanitizeCached);
       insertBounded(latestFailures, { ...spanItem, cause }, RECENT_LIMIT, latestEndedFirst);
 
       const failureKey = `${name}\0${cause}`;
@@ -328,7 +341,8 @@ export function makeTraceDiagnosticsAggregator(
         }
 
         const seenAt = unixNanoToDateTime(rawEvent.timeUnixNano) ?? endedAt;
-        const message = toStringValue(rawEvent.name)?.trim() ?? "Log event";
+        const rawMessage = toStringValue(rawEvent.name)?.trim();
+        const message = rawMessage ? sanitizeCached(rawMessage) : "Log event";
         insertBounded(
           latestWarningAndErrorLogs,
           { spanName: name, level, message, seenAt, traceId, spanId },

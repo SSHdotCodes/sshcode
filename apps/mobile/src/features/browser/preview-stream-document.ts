@@ -1,4 +1,4 @@
-import type { DeviceHubAccess } from "@t3tools/client-runtime/device/hub-access";
+import type { PreviewStreamAccess } from "@t3tools/client-runtime/state/deviceHubAccess";
 import type { PreviewStreamHostSetup } from "@t3tools/contracts";
 import type {
   PreviewStreamControl,
@@ -6,8 +6,14 @@ import type {
   PreviewStreamFileChooser,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
 
+import {
+  buildStreamDocumentCsp,
+  escapeInlineJsonForScript,
+  parseStreamConfigurationOrigins,
+} from "../../lib/streamWebViewSecurity";
+
 export interface PreviewStreamConfiguration {
-  readonly access: DeviceHubAccess;
+  readonly access: PreviewStreamAccess;
   readonly threadId: string;
   readonly tabId: string;
   /** Taps, scrolls, keys, and `resize` to the view size. The floating player only watches. */
@@ -39,10 +45,13 @@ export type PreviewStreamMessage =
 
 export function previewStreamDocument(configuration: string, script: string) {
   // Tickets and URLs are data, including any HTML delimiter characters.
-  const safeConfiguration = configuration.replace(/</g, "\\u003c");
+  const safeConfiguration = escapeInlineJsonForScript(configuration);
   const safeScript = script.replace(/<\/script/gi, "<\\/script");
+  const csp = buildStreamDocumentCsp(parseStreamConfigurationOrigins(configuration), {
+    allowMediaStream: true,
+  });
   const failure = `window.ReactNativeWebView.postMessage(JSON.stringify({type:"status",status:"error",detail:"Browser viewer stopped unexpectedly."}));`;
-  return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <style>
   html, body { height: 100%; overflow: hidden; }
   body { margin: 0; }
@@ -74,10 +83,150 @@ export function previewStreamDocument(configuration: string, script: string) {
 </style></head><body><script>window.addEventListener("error",function(){${failure}});window.addEventListener("unhandledrejection",function(){${failure}});\n${safeScript}\ntry{T3PreviewStream.start(${safeConfiguration});}catch{${failure}}</script></body></html>`;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPreviewDialog(value: unknown): value is PreviewStreamControl["dialog"] {
+  if (value === null) return true;
+  return (
+    isRecord(value) &&
+    typeof value.type === "string" &&
+    typeof value.message === "string" &&
+    typeof value.defaultValue === "string"
+  );
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
 export function previewStreamMessage(data: string): PreviewStreamMessage | null {
   try {
-    // Only our bundled viewer runs in this WebView; the remote page never does.
-    return JSON.parse(data) as PreviewStreamMessage;
+    const message: unknown = JSON.parse(data);
+    if (!isRecord(message) || typeof message.type !== "string") return null;
+    switch (message.type) {
+      case "unauthorized":
+        return { type: "unauthorized" };
+      case "gone":
+        return { type: "gone" };
+      case "control": {
+        if (
+          typeof message.canOperate !== "boolean" ||
+          (message.controller !== "agent" &&
+            message.controller !== "you" &&
+            message.controller !== "another-viewer" &&
+            message.controller !== "unclaimed") ||
+          !isFiniteNumber(message.generation) ||
+          !isPreviewDialog(message.dialog)
+        ) {
+          return null;
+        }
+        return {
+          type: "control",
+          canOperate: message.canOperate,
+          controller: message.controller,
+          generation: message.generation,
+          dialog: message.dialog,
+        };
+      }
+      case "status": {
+        if (
+          (message.status !== "connecting" &&
+            message.status !== "streaming" &&
+            message.status !== "error") ||
+          (message.detail !== undefined && typeof message.detail !== "string")
+        ) {
+          return null;
+        }
+        return {
+          type: "status",
+          status: message.status,
+          ...(message.detail !== undefined ? { detail: message.detail } : {}),
+        };
+      }
+      case "hostSetup": {
+        if (
+          (message.need !== "sandbox" && message.need !== "libraries") ||
+          typeof message.command !== "string"
+        ) {
+          return null;
+        }
+        return { type: "hostSetup", need: message.need, command: message.command };
+      }
+      case "viewport": {
+        if (
+          !isFiniteNumber(message.width) ||
+          !isFiniteNumber(message.height) ||
+          message.width <= 0 ||
+          message.height <= 0
+        ) {
+          return null;
+        }
+        return { type: "viewport", width: message.width, height: message.height };
+      }
+      case "clipboard": {
+        if (typeof message.text !== "string") return null;
+        return { type: "clipboard", text: message.text };
+      }
+      case "download": {
+        if (
+          typeof message.fileName !== "string" ||
+          message.fileName.trim().length === 0 ||
+          !isFiniteNumber(message.sizeBytes) ||
+          message.sizeBytes < 0 ||
+          typeof message.url !== "string"
+        ) {
+          return null;
+        }
+        return {
+          type: "download",
+          fileName: message.fileName,
+          sizeBytes: message.sizeBytes,
+          url: message.url,
+        };
+      }
+      case "fileChooser": {
+        if (message.chooser === null) {
+          return { type: "fileChooser", chooser: null };
+        }
+        if (
+          !isRecord(message.chooser) ||
+          typeof message.chooser.multiple !== "boolean" ||
+          typeof message.chooser.accept !== "string" ||
+          typeof message.chooser.uploadUrl !== "string" ||
+          typeof message.chooser.credentials !== "boolean"
+        ) {
+          return null;
+        }
+        return {
+          type: "fileChooser",
+          chooser: {
+            multiple: message.chooser.multiple,
+            accept: message.chooser.accept,
+            uploadUrl: message.chooser.uploadUrl,
+            credentials: message.chooser.credentials,
+          },
+        };
+      }
+      case "pictureInPicture": {
+        if (
+          typeof message.supported !== "boolean" ||
+          typeof message.active !== "boolean" ||
+          (message.detail !== undefined && typeof message.detail !== "string")
+        ) {
+          return null;
+        }
+        return {
+          type: "pictureInPicture",
+          supported: message.supported,
+          active: message.active,
+          ...(message.detail !== undefined ? { detail: message.detail } : {}),
+        };
+      }
+      default:
+        return null;
+    }
   } catch {
     return null;
   }

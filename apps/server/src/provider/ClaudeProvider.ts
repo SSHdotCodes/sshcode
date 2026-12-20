@@ -8,6 +8,8 @@ import {
   type ServerProviderSlashCommand,
   type ServerProviderResetCredits,
 } from "@t3tools/contracts";
+import { configuredCompactLimit, homeInstructions } from "./harnessProfile.ts";
+import { claudeCompaction, withModelCompaction } from "./modelCompaction.ts";
 import { applyNativeModelDefaults, type NativeModelDefaults } from "./nativeModelDefaults.ts";
 import * as Cache from "effect/Cache";
 import * as DateTime from "effect/DateTime";
@@ -30,7 +32,6 @@ import {
   query as claudeQuery,
   type Options as ClaudeQueryOptions,
   type SlashCommand as ClaudeSlashCommand,
-  type SDKControlGetUsageResponse,
   type SDKUserMessage,
   type SettingSource,
   type SpawnOptions as ClaudeSpawnOptions,
@@ -49,6 +50,12 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import { hasClaudeManagedMcpConfig, makeClaudeEnvironment } from "./Drivers/ClaudeHome.ts";
+import {
+  CLAUDE_TOKEN_ENV,
+  type ClaudePlanUsage,
+  hasFreshClaudePlanUsage,
+  usesClaudeLogin,
+} from "./Drivers/ClaudeLogin.ts";
 import { discoverClaudeSkills, resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
@@ -200,7 +207,7 @@ function apiProviderAuthMetadata(
 function claudeAuthStatus(
   capabilities: Pick<
     ClaudeCapabilitiesProbe,
-    "email" | "subscriptionType" | "tokenSource" | "apiKeySource" | "apiProvider"
+    "email" | "subscriptionType" | "tokenSource" | "apiKeySource" | "apiProvider" | "usage"
   >,
 ): "authenticated" | "unauthenticated" {
   if (capabilities.apiProvider !== undefined && capabilities.apiProvider !== "firstParty") {
@@ -210,10 +217,56 @@ function claudeAuthStatus(
   // An `ANTHROPIC_API_KEY` install reports no token source but is authenticated
   // all the same, so the key and account fields still get a say.
   const hasApiKey = Boolean(capabilities.apiKeySource) && capabilities.apiKeySource !== "none";
-  return hasApiKey || capabilities.email || capabilities.subscriptionType
+  // Usage is read after initialization. A renewal can finish between the two.
+  return hasApiKey ||
+    capabilities.email ||
+    capabilities.subscriptionType ||
+    hasFreshClaudePlanUsage(capabilities.usage)
     ? "authenticated"
     : "unauthenticated";
 }
+
+/**
+ * The CLI also sets rate_limits_available to false while it lacks the
+ * login's profile scope. Unless we know the launch bypasses that login,
+ * "unsupported" would discard both the last reading and the next live
+ * rate_limit_event, even when initialization omitted the account entirely.
+ */
+function missingClaudePlanUsage(account: ClaudeCapabilitiesProbe): boolean {
+  return (
+    (!account.usage?.rate_limits_available || !account.usage.rate_limits) &&
+    !account.externalAuth &&
+    (account.apiProvider === undefined || account.apiProvider === "firstParty") &&
+    (!account.apiKeySource || account.apiKeySource === "none") &&
+    account.tokenSource !== CLAUDE_TOKEN_ENV &&
+    normalizeClaudeAuthMethod(account.tokenSource) !== "apiKey"
+  );
+}
+
+export const makeClaudeCapabilitiesCache = <R>(
+  probe: (startup: boolean) => Effect.Effect<ClaudeCapabilitiesProbe | undefined, never, R>,
+) =>
+  Effect.gen(function* () {
+    let first = true;
+    return yield* Cache.makeWith(
+      (_key: string) => {
+        const read = probe(first);
+        first = false;
+        return read;
+      },
+      {
+        capacity: 1,
+        // A recheck after a failed read must reach Claude inside the normal TTL.
+        timeToLive: (exit) =>
+          Exit.isSuccess(exit) &&
+          exit.value &&
+          claudeAuthStatus(exit.value) === "authenticated" &&
+          !missingClaudePlanUsage(exit.value)
+            ? Duration.minutes(5)
+            : Duration.zero,
+      },
+    );
+  });
 
 // ── SDK capability probe ────────────────────────────────────────────
 
@@ -324,15 +377,17 @@ type ClaudeCapabilitiesProbe = {
    * the subscription/token fields are absent and auth is external AWS creds.
    */
   readonly apiProvider: string | undefined;
+  /** A token-only or external launch may still report the stored profile. */
+  readonly externalAuth?: true;
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
   /** The models this CLI offers; the manifest may not list the newest yet. */
   readonly reportedModels?: ReadonlyArray<ClaudeReportedModel>;
   /**
    * Subscription windows from the SDK's `get_usage` control request, or
-   * `undefined` when the request itself failed. Absent windows on an
-   * otherwise successful response mean the account has none (API key).
+   * `undefined` when the request itself failed. The login determines
+   * whether absent windows are expected.
    */
-  readonly usage?: Pick<SDKControlGetUsageResponse, "rate_limits_available" | "rate_limits">;
+  readonly usage?: ClaudePlanUsage;
   readonly usageCheckedAt?: string;
 };
 
@@ -423,6 +478,14 @@ function probeLock(configDir: string): Semaphore.Semaphore {
   return lock;
 }
 
+/**
+ * A status or workspace check can still be saving a renewed login after it
+ * answered. Join that process before choosing the next process's credential.
+ * With no probe running this never starts one or waits for the first check.
+ */
+export const awaitClaudeLoginRenewal = (configDir: string) =>
+  Effect.suspend(() => probeLocks.get(configDir)?.withPermit(Effect.void) ?? Effect.void);
+
 interface ClaudeProbeSession {
   readonly query: ReturnType<typeof claudeQuery>;
   readonly endInput: () => void;
@@ -499,7 +562,9 @@ const runClaudeProbe = (
         return yield* Effect.failCause(started.cause);
       }
       const session = started.value;
-      const read = yield* Effect.exit(restore(readClaudeProbe(session.query, includeUsage)));
+      const read = yield* Effect.exit(
+        restore(readClaudeProbe(session.query, includeUsage, options.environment)),
+      );
       session.endInput();
       yield* awaitClaudeProbeExit(session).pipe(
         Effect.ensuring(lock.release(1)),
@@ -510,7 +575,11 @@ const runClaudeProbe = (
   );
 
 /** Reads initialization and, if asked, usage from a running probe. */
-const readClaudeProbe = (query: ClaudeProbeSession["query"], includeUsage: boolean) =>
+const readClaudeProbe = (
+  query: ClaudeProbeSession["query"],
+  includeUsage: boolean,
+  environment: NodeJS.ProcessEnv,
+) =>
   Effect.tryPromise(() => query.initializationResult()).pipe(
     Effect.timeout(CAPABILITIES_PROBE_TIMEOUT_MS),
     Effect.flatMap((init) =>
@@ -555,6 +624,9 @@ const readClaudeProbe = (query: ClaudeProbeSession["query"], includeUsage: boole
           tokenSource: account?.tokenSource,
           apiKeySource: account?.apiKeySource,
           apiProvider: account?.apiProvider,
+          ...(!usesClaudeLogin(environment) || environment.ANTHROPIC_BASE_URL
+            ? { externalAuth: true as const }
+            : {}),
           slashCommands: parseClaudeInitializationCommands(init.commands),
           reportedModels: parseClaudeReportedModels(init.models),
           ...(usage ? { usage, usageCheckedAt } : {}),
@@ -761,6 +833,8 @@ export const makeClaudeWorkspaceSnapshots = Effect.fn("makeClaudeWorkspaceSnapsh
 const ClaudeUserSettings = Schema.Struct({
   model: Schema.optional(Schema.String),
   effortLevel: Schema.optional(Schema.String),
+  autoCompactWindow: Schema.optional(Schema.Unknown),
+  autoCompactEnabled: Schema.optional(Schema.Unknown),
 });
 const decodeClaudeUserSettings = Schema.decodeUnknownOption(
   Schema.fromJsonString(ClaudeUserSettings),
@@ -770,7 +844,15 @@ const decodeClaudeUserSettings = Schema.decodeUnknownOption(
 const readClaudeNativeModelDefaults = Effect.fn("readClaudeNativeModelDefaults")(function* (
   claudeSettings: ClaudeSettings,
   environment: NodeJS.ProcessEnv,
-): Effect.fn.Return<NativeModelDefaults, never, FileSystem.FileSystem | Path.Path> {
+): Effect.fn.Return<
+  NativeModelDefaults & {
+    configDir: string;
+    compact?: number | null | undefined;
+    automatic?: boolean | undefined;
+  },
+  never,
+  FileSystem.FileSystem | Path.Path
+> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const configDir = yield* resolveClaudeConfigDirPath(claudeSettings, environment);
@@ -779,8 +861,15 @@ const readClaudeNativeModelDefaults = Effect.fn("readClaudeNativeModelDefaults")
     Effect.orElseSucceed(() => Option.none()),
   );
   return Option.match(settings, {
-    onNone: () => ({}),
-    onSome: (value) => ({ model: value.model, options: { effort: value.effortLevel } }),
+    onNone: () => ({ configDir }),
+    onSome: (value) => ({
+      configDir,
+      model: value.model,
+      options: { effort: value.effortLevel },
+      compact: configuredCompactLimit(value.autoCompactWindow),
+      automatic:
+        typeof value.autoCompactEnabled === "boolean" ? value.autoCompactEnabled : undefined,
+    }),
   });
 });
 
@@ -944,7 +1033,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     });
   }
 
-  const models = modelsOffering(capabilities.reportedModels ?? []);
+  const compact = claudeCompaction(claudeSettings.autoCompactWindow, nativeDefaults);
+  const models = modelsOffering(capabilities.reportedModels ?? []).map((model) =>
+    withModelCompaction(model, compact),
+  );
   if (claudeAuthStatus(capabilities) === "unauthenticated") {
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
@@ -969,15 +1061,16 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       authMethod: capabilities.tokenSource,
     }) ?? apiProviderAuthMetadata(capabilities.apiProvider);
   const usageCheckedAt = capabilities.usageCheckedAt ?? checkedAt;
-  const usageLimits = !capabilities.usage
-    ? makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" })
-    : scopedLimitNames
-      ? yield* recordClaudeUsageResponse(scopedLimitNames, {
-          response: capabilities.usage,
-          checkedAt: usageCheckedAt,
-        })
-      : claudeUsageResponseToLimits({ response: capabilities.usage, checkedAt: usageCheckedAt })
-          .limits;
+  const usageLimits =
+    !capabilities.usage || missingClaudePlanUsage(capabilities)
+      ? makeUnavailableUsageLimits({ checkedAt: usageCheckedAt, reason: "probeFailed" })
+      : scopedLimitNames
+        ? yield* recordClaudeUsageResponse(scopedLimitNames, {
+            response: capabilities.usage,
+            checkedAt: usageCheckedAt,
+          })
+        : claudeUsageResponseToLimits({ response: capabilities.usage, checkedAt: usageCheckedAt })
+            .limits;
   const resetCredits =
     resolveResetCredits &&
     capabilities.subscriptionType &&
@@ -991,6 +1084,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     checkedAt,
     models,
     updateRequiredModels,
+    nativeAutoCompactTokens: nativeDefaults.compact,
+    homeInstructions: yield* homeInstructions(nativeDefaults.configDir, "claudeAgent"),
     slashCommands: dedupedSlashCommands,
     skills,
     probe: {
@@ -1069,19 +1164,35 @@ const probeClaudeCapabilitiesWithFallbackToken = (
   environment: NodeJS.ProcessEnv,
   fallbackToken: string | undefined,
   cwd?: string,
+  startup = false,
 ) =>
-  probeClaudeCapabilities(claudeSettings, environment, cwd).pipe(
-    Effect.flatMap((capabilities) =>
-      fallbackToken === undefined ||
-      (capabilities !== undefined && claudeAuthStatus(capabilities) === "authenticated")
-        ? Effect.succeed<ClaudeCapabilitiesProbe | undefined>(capabilities)
-        : probeClaudeCapabilities(
-            claudeSettings,
-            { ...environment, CLAUDE_CODE_OAUTH_TOKEN: fallbackToken },
-            cwd,
-          ).pipe(Effect.map((withToken) => withToken ?? capabilities)),
-    ),
-  );
+  Effect.gen(function* () {
+    const read = probeClaudeCapabilities(claudeSettings, environment, cwd);
+    let account = yield* read;
+    // Confirm a missing login or profile scope once, before switching the
+    // status check to a token that can never report the subscription's limits.
+    // The folder lock lets the first process finish any renewal before this one.
+    if (startup && account && !account.externalAuth) {
+      if (claudeAuthStatus(account) === "unauthenticated") {
+        // A timeout on confirmation leaves the login unknown.
+        account = yield* read;
+      } else if (
+        account.usage?.rate_limits_available === false &&
+        missingClaudePlanUsage(account)
+      ) {
+        account = (yield* read) ?? account;
+      }
+    }
+    if (fallbackToken === undefined || (account && claudeAuthStatus(account) === "authenticated")) {
+      return account;
+    }
+    const withToken = yield* probeClaudeCapabilities(
+      claudeSettings,
+      { ...environment, CLAUDE_CODE_OAUTH_TOKEN: fallbackToken },
+      cwd,
+    );
+    return withToken ?? account;
+  });
 
 /**
  * The status check of an instance that always runs on its saved token. The

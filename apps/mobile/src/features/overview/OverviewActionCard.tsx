@@ -12,6 +12,7 @@ import { useRef, useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
+import { cn } from "../../lib/cn";
 import { useThreadShells } from "../../state/entities";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { useEnvironmentScope } from "../../state/session";
@@ -25,9 +26,12 @@ const COMMAND_OPTIONS = { reportFailure: false, reportDefect: false } as const;
 export function OverviewActionCard({
   offer,
   environmentId,
+  first,
 }: {
   readonly offer: OverviewOfferedAction;
   readonly environmentId: EnvironmentId;
+  /** Offers stack as flat hairline rows under their answer. */
+  readonly first: boolean;
 }) {
   const preferences = useAtomValue(mobilePreferencesAtom);
   const save = useAtomSet(updateMobilePreferencesAtom);
@@ -78,7 +82,7 @@ export function OverviewActionCard({
     }
   };
   return (
-    <View className="gap-2 rounded-[18px] border border-border bg-card p-3">
+    <View className={cn("gap-2 py-3", !first && "border-t border-border-subtle")}>
       {copy.detail ? (
         <Text className="text-sm leading-normal text-foreground">{copy.detail}</Text>
       ) : null}

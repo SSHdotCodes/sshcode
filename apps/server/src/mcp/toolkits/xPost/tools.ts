@@ -7,8 +7,7 @@ import { XPostInput, XPostToolResult, XSearchToolResult } from "../../../xPost/s
 import * as XSearch from "../../../xPost/XSearch.ts";
 
 const ReadXPostTool = Tool.make("read_x_post", {
-  description:
-    "Read an X (Twitter) post from its link: text, author, media, quoted post and earlier posts in its thread. Use it when the user sends an x.com or twitter.com link.",
+  description: "Read an X post URL. Returns text, author, media, quote and prior thread replies.",
   parameters: Schema.Struct({
     ...XPostInput.fields,
     includeImages: Schema.optional(

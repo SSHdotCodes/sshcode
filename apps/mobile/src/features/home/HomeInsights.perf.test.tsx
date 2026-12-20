@@ -28,6 +28,7 @@ vi.mock("@effect/atom-react", () => {
 });
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => harness.navigation,
+  useIsFocused: () => true,
 }));
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, right: 84, bottom: 34, left: 0 }),
@@ -44,8 +45,25 @@ vi.mock("react-native", () => ({
     absoluteFill: {},
     hairlineWidth: 0.5,
   },
-  View: (props: { children?: React.ReactNode; testID?: string }) => (
-    <div data-testid={props.testID}>{props.children}</div>
+  View: (props: {
+    children?: React.ReactNode;
+    testID?: string;
+    ref?: React.RefObject<unknown>;
+  }) => (
+    <div
+      data-testid={props.testID}
+      ref={(node) => {
+        if (props.ref && props.testID === "work-card-slot")
+          props.ref.current = node
+            ? {
+                measureInWindow: (report: (x: number, y: number, w: number, h: number) => void) =>
+                  report(0, 2200, 340, 290),
+              }
+            : null;
+      }}
+    >
+      {props.children}
+    </div>
   ),
   useWindowDimensions: () => ({ width: 466, height: 678 }),
 }));
@@ -216,7 +234,7 @@ vi.mock("./insightsViewport", async (importOriginal) => {
 
 import { HomeInsights } from "./HomeInsights";
 import { DitherLayers } from "./ditherViews";
-import { createInsightsViewport } from "./insightsViewport";
+import { createInsightsViewport, InsightsViewportContext } from "./insightsViewport";
 import { skyLayers } from "./skyField";
 
 let root: ReturnType<typeof createRoot> | null = null;
@@ -248,13 +266,26 @@ describe("HomeInsights scroll performance", () => {
     expect(harness.usageCalls).toBe(0);
   });
 
-  it("fetches WorkCard usage once Insights is revealed so data is ready without a height jump", () => {
+  it("waits until Work is near the screen, then stops reading usage back at Chats", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    // Cards are still unarrived when Insights first reveals below the fold, but WorkCard
-    // starts loading immediately so it lays out at its real height before scrolling into view.
+    const viewport = createInsightsViewport();
     root = createRoot(document.createElement("div"));
-    act(() => root!.render(<HomeInsights revealed />));
+    act(() =>
+      root!.render(
+        <InsightsViewportContext value={viewport}>
+          <HomeInsights revealed />
+        </InsightsViewportContext>,
+      ),
+    );
+    act(() => viewport.remeasure());
+    expect(harness.usageCalls).toBe(0);
+    act(() => viewport.setOffset(1200));
     expect(harness.usageCalls).toBe(1);
+    expect(harness.usageListeners.size).toBe(1);
+    act(() => viewport.setOffset(1300));
+    expect(harness.usageCalls).toBe(1);
+    act(() => viewport.setOffset(0));
+    expect(harness.usageListeners.size).toBe(0);
   });
 
   it("rolls the WorkCard usage window forward when a new chat updates Insights after midnight", () => {

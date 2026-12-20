@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/account-routes";
 import {
   modelMakerSearchNames,
+  hasVibeRoutes,
   type ModelMakerLogo,
   type ModelRoute,
   type ModelRouteMemory,
@@ -177,6 +178,31 @@ function makerCatalogItems(
         ) {
           return [];
         }
+        if (hasVibeRoutes(model)) {
+          const matching = model.routes.filter((route) =>
+            favoritesOnly
+              ? route.sources.some((source) => session.favoriteKeys.has(source.option.key))
+              : modelMatchesCatalogQuery({
+                  model: routeRowOption(model, route),
+                  providerLabel: modelMakerSearchNames(group.maker) + " " + route.label,
+                  query: session.searchQuery,
+                }),
+          );
+          const route =
+            matching.length === 1
+              ? matching[0]
+              : matching.length > 0
+                ? makerModelRoute(model, session.displayedOption, session.routeMemory, account)
+                : null;
+          return route
+            ? [
+                {
+                  option: routeRowOption(model, route, 1, session.displayedOption),
+                  routes: routeOptions(model),
+                },
+              ]
+            : [];
+        }
         const isRunnable = (route: ModelRoute<ModelOptionRoute>) =>
           !route.source.option.isUnavailable && !route.source.option.isHidden;
         // One row per model per provider across all plans,
@@ -194,7 +220,7 @@ function makerCatalogItems(
           );
           const hasFavorite = allOptions.some((option) => session.favoriteKeys.has(option.key));
           if (favoritesOnly && !hasFavorite) return [];
-          const option = routeRowOption(model, route);
+          const option = routeRowOption(model, route, 0, session.displayedOption);
           const providerLabels = [
             ...new Set(planRoutes.map((entry) => entry.source.option.providerLabel)),
           ].join(" ");
@@ -212,7 +238,12 @@ function makerCatalogItems(
       return route
         ? [
             {
-              option: routeRowOption(model, route, model.routes.length - 1),
+              option: routeRowOption(
+                model,
+                route,
+                model.routes.length - 1,
+                session.displayedOption,
+              ),
               routes: routeOptions(model),
             },
           ]

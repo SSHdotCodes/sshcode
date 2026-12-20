@@ -41,6 +41,8 @@ function start(ready) {
     EventLog.layerCursorMemory(),
     Layer.mock(Threads.ThreadManagementService)({
       ensureLegacyTranscript: () => Effect.void,
+      // An ordinary chat, not a fork: a resume reads its fork link from the shell.
+      getThreadShell: () => Effect.succeed({ forkedFrom: null }),
       getThreadSnapshot: () =>
         Effect.sync(() => ({
           snapshotSequence: 1,

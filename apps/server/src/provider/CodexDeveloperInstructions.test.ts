@@ -49,7 +49,7 @@ describe("buildCodexDeveloperInstructions", () => {
     });
     NodeAssert.match(
       instructions,
-      /^<runtime_info>.*images and videos.*Markdown.*absolute file path.*<\/runtime_info>$/,
+      /^<runtime_info>.*images\/videos.*Markdown.*absolute file path.*<\/runtime_info>$/,
     );
     NodeAssert.doesNotMatch(instructions, /\n/);
   });

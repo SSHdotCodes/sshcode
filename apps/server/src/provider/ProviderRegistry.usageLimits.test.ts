@@ -771,3 +771,139 @@ it.effect(
       );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+it.effect(
+  "coalesces overlapping refreshInstance and untargeted refresh calls for the same instance",
+  () =>
+    Effect.gen(function* () {
+      const codex = provider("codex");
+      const refreshCalls = yield* Ref.make(0);
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      yield* withRegistry(
+        [
+          {
+            provider: codex,
+            refresh: Ref.update(refreshCalls, (n) => n + 1).pipe(
+              Effect.andThen(Deferred.succeed(started, undefined)),
+              Effect.andThen(Deferred.await(release)),
+              Effect.as(codex),
+            ),
+          },
+        ],
+        Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          const explicitA = yield* registry
+            .refreshInstance(codex.instanceId)
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          const explicitB = yield* registry
+            .refreshInstance(codex.instanceId)
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const all = yield* registry.refresh().pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.yieldNow;
+          expect(yield* Ref.get(refreshCalls)).toBe(1);
+
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(explicitA);
+          yield* Fiber.join(explicitB);
+          yield* Fiber.join(all);
+          expect(yield* Ref.get(refreshCalls)).toBe(1);
+        }),
+      );
+    }),
+);
+
+it.effect(
+  "backs off persistently stale quota probes exponentially and resets on explicit refresh",
+  () =>
+    Effect.gen(function* () {
+      const calls = yield* Ref.make(0);
+      yield* TestClock.setTime(11 * 60_000);
+      const stuck = provider("codex");
+      yield* withRegistry(
+        [{ provider: stuck, refresh: Ref.update(calls, (n) => n + 1).pipe(Effect.as(stuck)) }],
+        Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          // 1st attempt runs immediately -> next retry after 1m.
+          yield* registry.getProvidersForUsageLimits();
+          expect(yield* Ref.get(calls)).toBe(1);
+
+          // +1m: 2nd attempt runs -> next retry backs off to 2m.
+          yield* TestClock.adjust("1 minute");
+          yield* registry.getProvidersForUsageLimits();
+          expect(yield* Ref.get(calls)).toBe(2);
+
+          // +1m (only 1m into 2m backoff): skipped!
+          yield* TestClock.adjust("1 minute");
+          yield* registry.getProvidersForUsageLimits();
+          expect(yield* Ref.get(calls)).toBe(2);
+
+          // +1m more (2m elapsed): 3rd attempt runs -> backs off to 4m.
+          yield* TestClock.adjust("1 minute");
+          yield* registry.getProvidersForUsageLimits();
+          expect(yield* Ref.get(calls)).toBe(3);
+
+          // +3m (still inside 4m backoff): skipped!
+          yield* TestClock.adjust("3 minutes");
+          yield* registry.getProvidersForUsageLimits();
+          expect(yield* Ref.get(calls)).toBe(3);
+
+          // Explicit manual refresh retries immediately and resets the backoff.
+          yield* registry.refreshInstance(stuck.instanceId);
+          expect(yield* Ref.get(calls)).toBe(4);
+          yield* registry.getProvidersForUsageLimits();
+          expect(yield* Ref.get(calls)).toBe(5);
+        }),
+      );
+    }),
+);
+
+it.effect("uses lightweight refreshUsageLimits instead of full refresh when supported", () =>
+  Effect.gen(function* () {
+    const stale = provider("codex", "1970-01-01T00:00:00.000Z");
+    const fresh = provider("codex", "1970-01-01T00:11:00.000Z");
+    const fullRefreshCalls = yield* Ref.make(0);
+    const usageRefreshCalls = yield* Ref.make(0);
+    const instance: ProviderInstance = {
+      instanceId: stale.instanceId,
+      driverKind: stale.driver,
+      continuationIdentity: { driverKind: stale.driver, continuationKey: stale.instanceId },
+      displayName: undefined,
+      enabled: true,
+      snapshot: {
+        getSnapshot: Effect.succeed(stale),
+        refresh: Ref.update(fullRefreshCalls, (n) => n + 1).pipe(Effect.as(fresh)),
+        refreshUsageLimits: Ref.update(usageRefreshCalls, (n) => n + 1).pipe(Effect.as(fresh)),
+        streamChanges: Stream.empty,
+        applyUsageLimits: () => Effect.void,
+        resolveMaintenance: () => Effect.die("unused"),
+      },
+      orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+      textGeneration: {} as ProviderInstance["textGeneration"],
+    };
+    const instanceRegistryLayer = Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+      listInstances: Effect.succeed([instance]),
+      listUnavailable: Effect.succeed([]),
+      getInstance: (id) => Effect.succeed(id === stale.instanceId ? instance : undefined),
+      streamChanges: Stream.empty,
+      subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+    });
+    yield* TestClock.setTime(11 * 60_000);
+    yield* Effect.gen(function* () {
+      const registry = yield* ProviderRegistry.ProviderRegistry;
+      const result = yield* registry.getProvidersForUsageLimits();
+      expect(result[0]?.usageLimits?.checkedAt).toBe(fresh.usageLimits?.checkedAt);
+      expect(yield* Ref.get(usageRefreshCalls)).toBe(1);
+      expect(yield* Ref.get(fullRefreshCalls)).toBe(0);
+    }).pipe(
+      Effect.provide(
+        ProviderRegistry.layer.pipe(
+          Layer.provide(instanceRegistryLayer),
+          Layer.provide(ModelManifest.layerTest),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-light-usage-" })),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }),
+);

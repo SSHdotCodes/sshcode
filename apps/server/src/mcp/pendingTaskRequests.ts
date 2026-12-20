@@ -20,9 +20,10 @@ export function pendingTaskNeeds(projection: {
   return input ? "input" : undefined;
 }
 
-/** Compact handles only; full questions and permission-checked responses stay in the request tools. */
+/** Include question details only for a direct child on the other computer. */
 export function pendingTaskRequests(
   projection: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems">,
+  options?: { includeQuestions: boolean },
 ): NonNullable<OrchestratorMcpDelegateTaskResult["pendingRequests"]> {
   return projection.runtimeRequests
     .filter((request) => request.status === "pending")
@@ -36,6 +37,15 @@ export function pendingTaskRequests(
         item?.type === "user_input_request"
           ? (item.questions[0]?.header ?? item.title ?? request.kind)
           : (item?.title ?? request.kind);
-      return { id: request.id, kind: request.kind, label: label.slice(0, 80) };
+      return {
+        id: request.id,
+        kind: request.kind,
+        label: label.slice(0, 80),
+        ...(options?.includeQuestions &&
+        request.kind === "user_input" &&
+        item?.type === "user_input_request"
+          ? { questions: item.questions }
+          : {}),
+      };
     });
 }

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { View } from "react-native";
 import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area-context";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
@@ -7,6 +7,7 @@ import { EmptyState } from "../../components/EmptyState";
 import { MaterialScreenContent } from "../../components/MaterialScreenContent";
 import { useAndroidControlSizing } from "../../components/useAndroidControlSizing";
 import { HomeRouteScreen } from "../home/HomeRouteScreen";
+import { markLaunchHomeRoutePainted } from "../home/home-launch-splash";
 import { PullRequestsScreen } from "../pull-requests/PullRequestsScreen";
 import { MaterialPullRequestToolbar } from "../pull-requests/MaterialPullRequestToolbar.android";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
@@ -15,6 +16,8 @@ import { WorkspaceTabsContext, useWorkspaceTabs } from "./WorkspaceTabsContext";
 
 export function WorkspaceRootScreen() {
   const { layout } = useAdaptiveWorkspaceLayout();
+  // Runs after Home's own effects, which hold the splash while its rows lay out.
+  useEffect(markLaunchHomeRoutePainted, []);
   const workspace = useWorkspaceTabs()!;
   const insets = useSafeAreaInsets();
   const { fabClearance } = useAndroidControlSizing();

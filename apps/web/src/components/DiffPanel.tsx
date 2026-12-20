@@ -1026,7 +1026,8 @@ export default function DiffPanel({
           <DiffStatLabel
             additions={diffLineStat.additions}
             deletions={diffLineStat.deletions}
-            className="mr-1.5 text-2xs tabular-nums"
+            // Narrow panels give the space to the scope name ("Changes") instead.
+            className="mr-1.5 hidden text-2xs tabular-nums @min-[32rem]/diff-head:inline-flex"
             layout="inline"
           />
         ) : null}

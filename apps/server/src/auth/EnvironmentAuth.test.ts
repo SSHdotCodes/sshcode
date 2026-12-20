@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   authScopeResponse,
   AuthAdministrativeScopes,
+  AuthOwnerConnectScopes,
   AuthStandardClientScopes,
   EnvironmentAuthenticatedAuth,
   type EnvironmentAuthInvalidError,
@@ -39,6 +40,8 @@ import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import { ownerMediaRoute, canUseOwnerBrowser } from "../preview/OwnerMediaRoute.ts";
+import { httpRequestProvenance, isDirectOwnerProof } from "../requestProvenance.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PersistenceErrors from "../persistence/Errors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -1140,6 +1143,49 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
     ),
   );
 
+  it.effect("a T3 Connect phone gets no owner media ticket from a direct route alone", () =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const key = makeDpopKey();
+      const link = yield* auth.createPairingLink({
+        subject: "cloud-connect",
+        scopes: AuthOwnerConnectScopes,
+        proofKeyThumbprint: key.thumbprint,
+      });
+      const issued = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        link.credential,
+        undefined,
+        requestMetadata,
+        { proofKeyThumbprint: key.thumbprint },
+      );
+      const host = "100.64.0.2:3774";
+      const address = "100.64.0.3";
+      const post = "http://" + host + "/api/auth/websocket-ticket/media";
+      const mint = HttpServerRequest.fromWeb(
+        new Request(post, {
+          method: "POST",
+          headers: {
+            host,
+            authorization: "DPoP " + issued.access_token,
+            dpop: key.sign({
+              method: "POST",
+              url: post,
+              token: issued.access_token,
+              iat: Math.floor((yield* DateTime.now).epochMilliseconds / 1000),
+            }),
+          },
+        }),
+      ).modify({ remoteAddress: Option.some(address) });
+      const session = yield* auth.authenticateHttpRequest(mint);
+      const binding = ownerMediaRoute(session, mint);
+      // The relay mints phone sessions and can reach this server from another of the
+      // owner's machines, so the route proves nothing; owner media needs the owner's
+      // added phone key inside the encrypted socket.
+      expect(binding).toBeUndefined();
+      expect(canUseOwnerBrowser(session, mint)).toBe(false);
+    }).pipe(Effect.provide(layerEnvironmentAuth())),
+  );
+
   it.effect("rejects a replayed proof on a bound RPC socket ticket", () =>
     Effect.gen(function* () {
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -1174,5 +1220,154 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
     }).pipe(
       Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
     ),
+  );
+
+  it.effect(
+    "refuses cloud-connect codes over browser-session or without a matching DPoP proof key",
+    () =>
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const key = makeDpopKey();
+        const other = makeDpopKey();
+
+        const link = yield* auth.createPairingLink({
+          subject: "cloud-connect",
+          scopes: ["orchestration:read", "settings:write", "sharing:write"],
+          proofKeyThumbprint: key.thumbprint,
+        });
+
+        // Browser cookie exchange and bare bearer exchange must fail without consuming the link.
+        const browserError = yield* Effect.flip(
+          auth.createBrowserSession(link.credential, requestMetadata),
+        );
+        expect(browserError._tag).toBe("ServerAuthInvalidCredentialError");
+        const bareTokenError = yield* Effect.flip(
+          auth.exchangeBootstrapCredentialForAccessToken(
+            link.credential,
+            undefined,
+            requestMetadata,
+          ),
+        );
+        expect(bareTokenError._tag).toBe("ServerAuthInvalidCredentialError");
+        const wrongKeyError = yield* Effect.flip(
+          auth.exchangeBootstrapCredentialForAccessToken(
+            link.credential,
+            undefined,
+            requestMetadata,
+            { proofKeyThumbprint: other.thumbprint },
+          ),
+        );
+        expect(wrongKeyError._tag).toBe("ServerAuthInvalidCredentialError");
+
+        // Matching proof key succeeds once and issues a DPoP-bound session.
+        const exchanged = yield* auth.exchangeBootstrapCredentialForAccessToken(
+          link.credential,
+          undefined,
+          requestMetadata,
+          { proofKeyThumbprint: key.thumbprint },
+        );
+        expect(exchanged.token_type).toBe("DPoP");
+
+        // Second exchange of the same one-time code fails.
+        const replayError = yield* Effect.flip(
+          auth.exchangeBootstrapCredentialForAccessToken(
+            link.credential,
+            undefined,
+            requestMetadata,
+            { proofKeyThumbprint: key.thumbprint },
+          ),
+        );
+        expect(replayError._tag).toBe("ServerAuthInvalidCredentialError");
+      }).pipe(Effect.provide(layerEnvironmentAuth())),
+  );
+
+  it.effect("refuses an unbound RPC WebSocket ticket for a DPoP-bound session", () =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const sessions = yield* SessionStore.SessionStore;
+      const key = makeDpopKey();
+      const exchanged = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        "desktop-bootstrap-token",
+        ["orchestration:read"],
+        requestMetadata,
+        { proofKeyThumbprint: key.thumbprint },
+      );
+      const verified = yield* sessions.verify(exchanged.access_token);
+      // Issue a ticket directly through SessionStore omitting proofKeyThumbprint.
+      const unboundTicket = yield* sessions.issueWebSocketToken(verified.sessionId, {
+        audience: "rpc",
+      });
+      const upgradeError = yield* Effect.flip(
+        auth.authenticateWebSocketUpgrade(
+          {
+            method: "GET",
+            url: `/ws?wsTicket=${unboundTicket.token}`,
+            cookies: {},
+            headers: { host: "127.0.0.1:3773" },
+          } as never,
+          "rpc",
+        ),
+      );
+      expect(upgradeError._tag).toBe("ServerAuthInvalidCredentialError");
+    }).pipe(
+      Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+    ),
+  );
+
+  it.effect(
+    "clears desktop owner authority when a desktop session is revoked or swept by revokeOtherSessionsExcept",
+    () =>
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+
+        const firstBrowser = yield* auth.createBrowserSession(
+          "desktop-bootstrap-token",
+          requestMetadata,
+        );
+        const firstVerified = yield* auth.authenticateHttpRequest(
+          makeCookieRequest(sessions.cookieName, firstBrowser.sessionToken),
+        );
+        expect(firstVerified.desktopBootstrap).toBe(true);
+
+        expect(yield* auth.revokeSession(firstVerified.sessionId)).toBe(true);
+        const revokedError = yield* Effect.flip(
+          auth.authenticateHttpRequest(
+            makeCookieRequest(sessions.cookieName, firstBrowser.sessionToken),
+          ),
+        );
+        expect(revokedError._tag).toBe("ServerAuthInvalidCredentialError");
+
+        // Second desktop browser session + desktop bearer session: sweeping others drops the other desktop session.
+        const secondBrowser = yield* auth.createBrowserSession(
+          "desktop-bootstrap-token",
+          requestMetadata,
+        );
+        const bearer = yield* auth.exchangeBootstrapCredentialForAccessToken(
+          "desktop-bootstrap-token",
+          undefined,
+          requestMetadata,
+        );
+        const browserSession = yield* auth.authenticateHttpRequest(
+          makeCookieRequest(sessions.cookieName, secondBrowser.sessionToken),
+        );
+        const bearerSession = yield* auth.authenticateHttpRequest(
+          makeBearerRequest(bearer.access_token),
+        );
+        expect(browserSession.desktopBootstrap).toBe(true);
+        expect(bearerSession.desktopBootstrap).toBe(true);
+
+        expect(yield* auth.revokeOtherSessionsExcept(bearerSession.sessionId)).toBe(1);
+        const kept = yield* auth.authenticateHttpRequest(makeBearerRequest(bearer.access_token));
+        expect(kept.desktopBootstrap).toBe(true);
+        const sweptError = yield* Effect.flip(
+          auth.authenticateHttpRequest(
+            makeCookieRequest(sessions.cookieName, secondBrowser.sessionToken),
+          ),
+        );
+        expect(sweptError._tag).toBe("ServerAuthInvalidCredentialError");
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+      ),
   );
 });

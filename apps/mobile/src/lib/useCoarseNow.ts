@@ -63,8 +63,12 @@ function subscribeSharedInterval(intervalMs: number, listener: TickSubscriber): 
  * cadence across all active subscribers. Pauses when `enabled` is false or the
  * app is not active, and refreshes before paint when ticking resumes.
  */
-export function useActiveClock(enabled: boolean, intervalMs: number): number {
-  const [nowMs, setNowMs] = useState(() => Date.now());
+export function useActiveClock(
+  enabled: boolean,
+  intervalMs: number,
+  project?: (now: number) => number,
+): number {
+  const [nowMs, setNowMs] = useState(() => (project ? project(Date.now()) : Date.now()));
   const reconcileRef = useRef<AppStateSubscriber | null>(null);
 
   useLayoutEffect(() => {
@@ -72,12 +76,13 @@ export function useActiveClock(enabled: boolean, intervalMs: number): number {
       reconcileRef.current = null;
       return;
     }
+    const publish = project ? (now: number) => setNowMs(project(now)) : setNowMs;
     let unsubscribeInterval: (() => void) | null = null;
     const reconcile = (active: boolean) => {
       if (active) {
         if (unsubscribeInterval === null) {
-          unsubscribeInterval = subscribeSharedInterval(intervalMs, setNowMs);
-          setNowMs(Date.now());
+          unsubscribeInterval = subscribeSharedInterval(intervalMs, publish);
+          publish(Date.now());
         }
       } else if (unsubscribeInterval !== null) {
         unsubscribeInterval();
@@ -93,7 +98,7 @@ export function useActiveClock(enabled: boolean, intervalMs: number): number {
       unsubscribeInterval?.();
       unsubscribeInterval = null;
     };
-  }, [enabled, intervalMs]);
+  }, [enabled, intervalMs, project]);
 
   useEffect(() => {
     if (!enabled) return;

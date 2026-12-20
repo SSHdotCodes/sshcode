@@ -633,6 +633,28 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
   } satisfies TraceSink;
 });
 
+/**
+ * Effect's Toolkit annotates every tool call's span with its raw arguments as
+ * `parameters`. Agents pass typed text, page scripts and message bodies there,
+ * so a trace keeps only the argument names. A name that is not a plain
+ * identifier could itself carry text, so then nothing is kept.
+ */
+const TOOL_PARAMETERS_ATTRIBUTE = "parameters";
+const REDACTED_TOOL_ARGUMENT = "[redacted]";
+const TOOL_ARGUMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const MAX_TRACED_TOOL_ARGUMENTS = 64;
+
+const redactToolParameters = (value: unknown): unknown => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return REDACTED_TOOL_ARGUMENT;
+  }
+  const names = Object.keys(value);
+  return names.length <= MAX_TRACED_TOOL_ARGUMENTS &&
+    names.every((name) => TOOL_ARGUMENT_NAME.test(name))
+    ? Object.fromEntries(names.map((name) => [name, REDACTED_TOOL_ARGUMENT]))
+    : REDACTED_TOOL_ARGUMENT;
+};
+
 class LocalFileSpan implements Tracer.Span {
   readonly _tag = "Span";
   readonly name: string;
@@ -703,7 +725,10 @@ class LocalFileSpan implements Tracer.Span {
   }
 
   attribute(key: string, value: unknown): void {
-    const safeValue = redactHttpAttribute(key, value);
+    const safeValue =
+      key === TOOL_PARAMETERS_ATTRIBUTE
+        ? redactToolParameters(value)
+        : redactHttpAttribute(key, value);
     this.attributes.set(key, safeValue);
     this.delegate.attribute(key, safeValue);
   }

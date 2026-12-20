@@ -25,6 +25,7 @@ import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/rela
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import { isTrustedDesktopOriginUrl } from "../ipc/trustedOrigin.ts";
 import * as DesktopUserData from "./DesktopUserData.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { openClerkTokenStorage } from "./ClerkTokenStore.ts";
@@ -222,16 +223,22 @@ export const make = Effect.gen(function* () {
       const resumeProviderAuth = (value: string | undefined) => {
         const destination = providerAuthReturnUrl(value);
         const linkOrigin = `${desktopLinkScheme(environment.isDevelopment)}://${ElectronProtocol.DESKTOP_HOST}/`;
-        if (!destination?.startsWith(linkOrigin)) return false;
-        const page = `${ElectronProtocol.getDesktopUrl(environment.isDevelopment)}${destination.slice(linkOrigin.length)}`;
+        if (
+          !destination ||
+          !isTrustedDesktopOriginUrl({ expectedOriginUrl: linkOrigin, candidateUrl: destination })
+        ) {
+          return false;
+        }
+        const parsed = new URL(destination);
+        const page = `${ElectronProtocol.getDesktopUrl(environment.isDevelopment)}${parsed.pathname.replace(/^\/+/u, "")}${parsed.search}${parsed.hash}`;
         void runPromise(
           Effect.gen(function* () {
-            let mainWindow = yield* electronWindow.currentMainOrFirst;
+            let mainWindow = yield* electronWindow.main;
             if (Option.isNone(mainWindow)) {
               if (yield* Ref.get(desktopState.quitting)) return;
               yield* electronApp.whenReady;
               yield* desktopWindow.activate;
-              mainWindow = yield* electronWindow.currentMainOrFirst;
+              mainWindow = yield* electronWindow.main;
             }
             if (Option.isNone(mainWindow)) return;
             yield* Effect.promise(() => mainWindow.value.loadURL(page));

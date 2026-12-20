@@ -7,6 +7,7 @@ import { CommandId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -39,6 +40,7 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { EffectWorkerSlot } from "./EffectWorkerSlot.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 
 export class OrchestrationEffectExecutionError extends Schema.TaggedError<OrchestrationEffectExecutionError>()(
@@ -1056,6 +1058,8 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
       // missed in-process notification or work inserted by another process.
       const runWorker = Effect.gen(function* () {
         while (true) {
+          // An effect waiting on a busy model slot gives its slot back right away.
+          const released = yield* Deferred.make<void>();
           const attempt = yield* worker.runOnce.pipe(
             Effect.map((worked) => (worked ? ("worked" as const) : ("idle" as const))),
             Effect.catchCause((cause) =>
@@ -1063,9 +1067,13 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                 Effect.as("failed" as const),
               ),
             ),
+            Effect.provideService(EffectWorkerSlot, {
+              release: Deferred.succeed(released, undefined).pipe(Effect.asVoid),
+            }),
             Effect.forkIn(scope),
           );
           const outcome = yield* Fiber.join(attempt).pipe(
+            Effect.raceFirst(Deferred.await(released).pipe(Effect.as("worked" as const))),
             Effect.timeoutOption(EFFECT_WORKER_SLOT_WAIT),
             Effect.map(Option.getOrElse(() => "worked" as const)),
           );

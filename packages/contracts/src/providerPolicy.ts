@@ -1,5 +1,6 @@
 import {
   ChatImageAttachment,
+  UserInputImage,
   ChatFileAttachment,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
 } from "./chatAttachment.ts";
@@ -84,5 +85,9 @@ export const UserInputAttachmentAnswerPayload = Schema.Struct({
   questionTextById: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   answers: ProviderUserInputAnswers,
   attachmentsByQuestionId: UserInputAttachments,
+  /** The pictures of the options picked, copied from the card so history can show them. */
+  pickedImagesByQuestionId: Schema.optional(
+    Schema.Record(Schema.String, Schema.Array(UserInputImage)),
+  ),
 });
 export type UserInputAttachmentAnswerPayload = typeof UserInputAttachmentAnswerPayload.Type;

@@ -1,7 +1,8 @@
-import type { ProviderInstanceId } from "@t3tools/contracts";
+import type { MacAppId, ProviderInstanceId } from "@t3tools/contracts";
 
 const MODEL_KEY_PREFIX = "model:";
 const LEGACY_SECTION_KEY_PREFIX = "legacy-models:";
+const MAC_APP_KEY_PREFIX = "mac-app:";
 
 export function modelPickerModelKey(instanceId: ProviderInstanceId, slug: string): string {
   return `${MODEL_KEY_PREFIX}${instanceId.length}:${instanceId}${slug}`;
@@ -45,4 +46,13 @@ export function parseModelPickerLegacySectionKey(key: string): string | null {
   return key.startsWith(LEGACY_SECTION_KEY_PREFIX)
     ? key.slice(LEGACY_SECTION_KEY_PREFIX.length)
     : null;
+}
+
+/** A Mac app listed among a maker's models (Skydive under OpenAI): picking it opens the app. */
+export function modelPickerMacAppKey(app: MacAppId): string {
+  return `${MAC_APP_KEY_PREFIX}${app}`;
+}
+
+export function parseModelPickerMacAppKey(key: string): MacAppId | null {
+  return key === modelPickerMacAppKey("skydive") ? "skydive" : null;
 }

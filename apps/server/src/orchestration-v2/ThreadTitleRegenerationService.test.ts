@@ -50,6 +50,7 @@ const adapter = {
 
 function makeHarness(
   options: {
+    readonly generateTabs?: TextGeneration.TextGeneration["Service"]["generateChatTabs"];
     readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
   } = {},
 ) {
@@ -72,6 +73,9 @@ function makeHarness(
   const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
   const generateThreadTitle = vi.fn(
     options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" })),
+  );
+  const generateChatTabs = vi.fn(
+    options.generateTabs ?? (() => Effect.succeed({ assignments: [] })),
   );
   const layerProjectedProjects = Layer.mock(ProjectStore.ProjectStoreV2)({
     get: (requestedProjectId) =>
@@ -101,7 +105,7 @@ function makeHarness(
       Layer.mergeAll(
         layerThreadManagement,
         layerProjectedProjects,
-        Layer.mock(TextGeneration.TextGeneration)({ generateThreadTitle }),
+        Layer.mock(TextGeneration.TextGeneration)({ generateThreadTitle, generateChatTabs }),
         layerServerSettings,
       ),
     ),
@@ -114,11 +118,16 @@ function makeHarness(
       layerDatabase,
     ),
     generateThreadTitle,
+    generateChatTabs,
     chatTabs,
   };
 }
 
-function createThread(input: { readonly command: string; readonly thread: string }) {
+function createThread(input: {
+  readonly command: string;
+  readonly thread: string;
+  readonly title?: string;
+}) {
   return Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
     const threadId = ThreadId.make(input.thread);
@@ -127,7 +136,7 @@ function createThread(input: { readonly command: string; readonly thread: string
       commandId: CommandId.make(input.command),
       threadId,
       projectId,
-      title: "Seed title",
+      title: input.title ?? "Seed title",
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -276,6 +285,134 @@ describe("formatThreadTitleContext", () => {
 });
 
 describe("ThreadTitleRegenerationService", () => {
+  it.effect(
+    "backfills duplicate titles in one batch including archived chats, without changing history or the manual look",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({
+          generateTabs: ({ chats }) =>
+            Effect.succeed({ assignments: chats.map(({ id }) => ({ id, look: "TWL212" })) }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadManagement.ThreadManagementService;
+          const a = yield* createThread({ command: "new-a", thread: "a" });
+          const b = yield* createThread({ command: "new-b", thread: "b" });
+          const c = yield* createThread({ command: "new-c", thread: "c" });
+          yield* service.dispatch({
+            type: "thread.metadata.update",
+            threadId: c,
+            commandId: CommandId.make("set-manual"),
+            appearancePatch: { background: { effect: "none", color: "auto" } },
+          });
+          yield* service.dispatch({
+            type: "thread.archive",
+            threadId: b,
+            commandId: CommandId.make("archive-b"),
+          });
+          const before = (yield* service.getThreadProjection(a)).thread;
+          yield* TestClock.adjust("16 seconds");
+          assert.equal(harness.generateChatTabs.mock.calls.length, 1);
+          const batch = harness.generateChatTabs.mock.calls[0]![0];
+          assert.isTrue(batch.looksOnly);
+          assert.deepStrictEqual(batch.chats, [{ id: "c1", title: "Seed title" }]);
+          const current = (yield* service.getThreadProjection(a)).thread;
+          assert.equal(current.appearance?.titleLook, "TWL212");
+          assert.deepStrictEqual(current.updatedAt, before.updatedAt);
+          const archived = (yield* service.getThreadProjection(b)).thread;
+          assert.equal(archived.appearance?.titleLook, "TWL212");
+          assert.isNotNull(archived.archivedAt);
+          assert.isTrue(harness.chatTabs.looksPicked());
+          assert.equal(harness.generateThreadTitle.mock.calls.length, 0);
+          assert.deepStrictEqual((yield* service.getThreadProjection(c)).thread.appearance, {
+            background: { effect: "none", color: "auto" },
+          });
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+  it.effect(
+    "fills misses even after a whole blank batch, without repeating successful titles",
+    () =>
+      Effect.gen(function* () {
+        const seen: string[][] = [];
+        const harness = makeHarness({
+          generateTabs: ({ chats }) => {
+            seen.push(chats.map((c) => c.title));
+            return Effect.succeed({
+              assignments: chats.flatMap(({ id, title }) => {
+                if (seen.length === 1 && title !== "A") return [];
+                if (seen.length === 2) return [];
+                return [{ id, look: seen.length === 1 ? "TWL212" : "MAO111" }];
+              }),
+            });
+          },
+        });
+        harness.chatTabs.markExistingSorted();
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadManagement.ThreadManagementService;
+          const a = yield* createThread({ command: "a", thread: "a", title: "A" });
+          const b = yield* createThread({ command: "b", thread: "b", title: "B" });
+          yield* TestClock.adjust("16 seconds");
+          assert.equal(harness.chatTabs.looksPicked(), false);
+          yield* TestClock.adjust("42 seconds");
+          assert.deepStrictEqual(
+            seen.map((titles) => titles.toSorted()),
+            [["A", "B"], ["B"], ["B"]],
+          );
+          assert.equal(
+            (yield* service.getThreadProjection(a)).thread.appearance?.titleLook,
+            "TWL212",
+          );
+          assert.equal(
+            (yield* service.getThreadProjection(b)).thread.appearance?.titleLook,
+            "MAO111",
+          );
+          assert.isTrue(harness.chatTabs.looksPicked());
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+  it.effect("stops after bounded retries and leaves an unavailable model resumable", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness();
+      harness.chatTabs.markExistingSorted();
+      yield* Effect.gen(function* () {
+        yield* createThread({ command: "no-pick", thread: "no-pick" });
+        yield* TestClock.adjust("15 minutes");
+        assert.equal(harness.generateChatTabs.mock.calls.length, 3);
+        assert.isFalse(harness.chatTabs.looksPicked());
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+  it.effect(
+    "rejects stale model replies after a rename or manual edit inside the thread lock",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeHarness();
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadManagement.ThreadManagementService;
+          const a = yield* createThread({ command: "create-race", thread: "look-race" });
+          const update = (name: string, forTitle: string) =>
+            service.dispatch({
+              type: "thread.metadata.update",
+              threadId: a,
+              commandId: CommandId.make(name),
+              appearancePatch: { suggested: { code: "TWL212", forTitle } },
+            });
+          yield* update("renamed", "Old title");
+          assert.isUndefined((yield* service.getThreadProjection(a)).thread.appearance?.titleLook);
+          yield* service.dispatch({
+            type: "thread.metadata.update",
+            threadId: a,
+            commandId: CommandId.make("set-custom"),
+            appearancePatch: { background: { effect: "rain", color: "auto" } },
+          });
+          yield* update("changed", "Seed title");
+          assert.deepStrictEqual((yield* service.getThreadProjection(a)).thread.appearance, {
+            background: { effect: "rain", color: "auto" },
+          });
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
   it.effect("keeps a title set before the first message unless it is a placeholder", () =>
     Effect.gen(function* () {
       const seed = "work on this and pr to dev";
@@ -557,10 +694,69 @@ describe("ThreadTitleRegenerationService", () => {
     }),
   );
 
+  it.effect(
+    "accepts one look with a changed title, preserving edits and ignoring later repeats",
+    () =>
+      Effect.gen(function* () {
+        const replies = [
+          { title: "Ship the phone app", icon: "mobile-2/TW" },
+          { title: "Ship the phone app ", icon: "mobile/RE" },
+          { title: "Check the server", icon: "server/FG" },
+          { title: "Read the logs", icon: "server/no-such-look" },
+        ];
+        const harness = makeHarness({ generateTitle: () => Effect.succeed(replies.shift()!) });
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const generator = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+          const threadId = yield* createThread({ command: "look:create", thread: "thread:look" });
+          yield* dispatchUserMessage({
+            command: "look:message",
+            threadId,
+            text: "Build the iOS app",
+          });
+          const generate = (id: string) =>
+            Effect.gen(function* () {
+              const requestId = yield* armRegeneration({ command: id, threadId });
+              yield* generator.execute({ threadId, requestId, kind: { type: "regenerate" } });
+              return (yield* threads.getThreadProjection(threadId)).thread;
+            });
+          const manual = { color: "#804321", effect: "none" } as const;
+          yield* threads.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("look:owner"),
+            threadId,
+            appearancePatch: { background: manual },
+          });
+          assert.deepEqual((yield* generate("look:first")).appearance, {
+            background: manual,
+            titleLook: "TW",
+          });
+          assert.deepEqual((yield* generate("look:again")).appearance, {
+            background: manual,
+            titleLook: "TW",
+          });
+          assert.deepEqual((yield* generate("look:new")).appearance, {
+            background: manual,
+            titleLook: "FG",
+          });
+          yield* threads.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("look:auto"),
+            threadId,
+            appearancePatch: { background: null },
+          });
+          const final = yield* generate("look:bad");
+          assert.equal(final.title, "Read the logs");
+          assert.deepEqual(final.appearance, { titleLook: "FG" });
+          assert.equal(harness.generateThreadTitle.mock.calls.length, 4);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
   it.effect("keeps the current title when regeneration reproduces it", () =>
     Effect.gen(function* () {
       const harness = makeHarness({
-        generateTitle: () => Effect.succeed({ title: "Seed title" }),
+        generateTitle: () => Effect.succeed({ title: "Seed title", icon: "mobile/TW" }),
       });
       yield* Effect.gen(function* () {
         const threads = yield* ThreadManagement.ThreadManagementService;
@@ -583,6 +779,7 @@ describe("ThreadTitleRegenerationService", () => {
 
         const projection = yield* threads.getThreadProjection(threadId);
         assert.equal(projection.thread.title, "Seed title");
+        assert.isUndefined(projection.thread.appearance?.titleLook);
         assert.isNotOk(projection.thread.titleRegeneration);
       }).pipe(Effect.provide(harness.layer));
     }),

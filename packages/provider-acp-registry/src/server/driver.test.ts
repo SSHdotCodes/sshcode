@@ -17,6 +17,7 @@ import { toCustomModelSetting } from "@t3tools/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -1373,6 +1374,344 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
     }),
   );
 
+  it.effect("brings the models back after a chat session's start made discovery step aside", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "acp-driver-" });
+      const agentPath = path.join(directory, "agent.mjs");
+      const modelsPath = path.join(directory, "models.json");
+      yield* fileSystem.writeFileString(agentPath, fakeAgentSource);
+      yield* fileSystem.writeFileString(modelsPath, JSON.stringify(["model-a", "model-b"]));
+      const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+      const steppedAside = yield* Deferred.make<void>();
+      let chatStarting = false;
+
+      const instance = yield* AcpRegistryDriver.create({
+        instanceId: identity.instanceId,
+        displayName: identity.displayName,
+        enabled: true,
+        environment: [],
+        config: decodeSettings({ agentId: "test-agent" }),
+      }).pipe(
+        Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+          ...catalogWithInspection({
+            status: "ready",
+            agentId: "test-agent",
+            version: "1.0.0",
+            distribution: "npx",
+          }),
+          resolve: () =>
+            Effect.succeed({
+              distribution: "npx" as const,
+              spawn: { command: process.execPath, args: [agentPath, modelsPath] },
+            }),
+          maintenance: () =>
+            Effect.succeed({
+              provider: ProviderDriverKind.make("acpRegistry"),
+              packageName: null,
+              update: null,
+              latestVersion: null,
+            }),
+        }),
+        // The real coordinator, saying when it turned away the discovery of a check made
+        // during the chat start. Sign-in discovery reuses a probe built before that.
+        Effect.provideService(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator, {
+          ...coordinator,
+          runBackgroundProbe: (agentId, effect) => {
+            const madeDuringChatStart = chatStarting;
+            return coordinator
+              .runBackgroundProbe(agentId, effect)
+              .pipe(
+                Effect.tap((result) =>
+                  madeDuringChatStart && Option.isNone(result)
+                    ? Deferred.succeed(steppedAside, undefined)
+                    : Effect.void,
+                ),
+              );
+          },
+        }),
+      );
+      const slugs = (snapshot: ServerProvider) => snapshot.models.map((model) => model.slug);
+      const waitForModels = instance.snapshot.streamChanges.pipe(
+        Stream.filter((snapshot) => slugs(snapshot).join() === "model-a,model-b"),
+        Stream.runHead,
+      );
+
+      // The startup check reads the models. It is the only check so far, so nothing is left running.
+      const probed = yield* waitForModels.pipe(Effect.forkScoped({ startImmediately: true }));
+      if (slugs(yield* instance.snapshot.getSnapshot).join() !== "model-a,model-b") {
+        yield* Fiber.join(probed);
+      }
+
+      // A chat of this agent is starting, so a check made now cannot run its discovery.
+      // It keeps the last known good model list instead of replacing it with "default".
+      const sessionStarting = yield* Deferred.make<void>();
+      const sessionStarted = yield* Deferred.make<void>();
+      const session = yield* coordinator
+        .withForegroundStartup(
+          "test-agent",
+          Deferred.succeed(sessionStarting, undefined).pipe(
+            Effect.andThen(Deferred.await(sessionStarted)),
+          ),
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(sessionStarting);
+      chatStarting = true;
+      const duringStart = yield* instance.snapshot.refresh;
+      expect(slugs(duringStart)).toEqual(["model-a", "model-b"]);
+      expect(duringStart.refreshing).toBe(true);
+      yield* Deferred.await(steppedAside);
+      expect(slugs(yield* instance.snapshot.getSnapshot)).toEqual(["model-a", "model-b"]);
+
+      // Nothing else checks this provider again: the start ending is what settles the check.
+      const settled = yield* instance.snapshot.streamChanges.pipe(
+        Stream.filter(
+          (snapshot) =>
+            snapshot.refreshing !== true && slugs(snapshot).join() === "model-a,model-b",
+        ),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(sessionStarted, undefined);
+      yield* Fiber.join(session);
+      expect(Option.isSome(yield* Fiber.join(settled))).toBe(true);
+    }),
+  );
+
+  it("keeps last known good models on unfinished or failed checks, but clears them on auth, version, or binary changes", () => {
+    const previousModels: ServerProvider["models"] = [
+      {
+        slug: "model-a",
+        name: "Model A",
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      },
+      {
+        slug: "model-b",
+        name: "Model B",
+        isCustom: false,
+        capabilities: null,
+      },
+    ];
+    const baseSettings = decodeSettings({ agentId: "test-agent" });
+
+    // Readiness check while binary is unchanged keeps previous models.
+    const readinessSame = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: baseSettings,
+      checkedAt: "2026-12-19T05:00:00.000Z",
+      inspection: {
+        status: "ready",
+        agentId: "test-agent",
+        version: "1.0.0",
+        distribution: "npx",
+      },
+      previousModels,
+      previousVersion: "1.0.0",
+    });
+    expect(readinessSame.models.map((m) => m.slug)).toEqual(["model-a", "model-b"]);
+
+    // Failed discovery probe on the same version keeps previous models.
+    const probeFailedSame = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: baseSettings,
+      checkedAt: "2026-12-19T05:00:00.000Z",
+      inspection: {
+        status: "ready",
+        agentId: "test-agent",
+        version: "1.0.0",
+        distribution: "npx",
+      },
+      probeError: new AcpRegistryOperationError({
+        reason: "probe_failed",
+        message: "Probe timed out.",
+      }),
+      previousModels,
+      previousVersion: "1.0.0",
+    });
+    expect(probeFailedSame.status).toBe("warning");
+    expect(probeFailedSame.refreshing).toBe(true);
+    expect(probeFailedSame.models.map((m) => m.slug)).toEqual(["model-a", "model-b"]);
+
+    // Binary version change does NOT keep old models.
+    const versionChanged = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: baseSettings,
+      checkedAt: "2026-12-19T05:00:00.000Z",
+      inspection: {
+        status: "ready",
+        agentId: "test-agent",
+        version: "2.0.0",
+        distribution: "npx",
+      },
+      probeError: new AcpRegistryOperationError({
+        reason: "probe_failed",
+        message: "Probe timed out.",
+      }),
+      previousModels,
+      previousVersion: "1.0.0",
+    });
+    expect(versionChanged.models.map((m) => m.slug)).toEqual(["default"]);
+
+    // Authentication failure does NOT keep old models.
+    const authFailed = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: baseSettings,
+      checkedAt: "2026-12-19T05:00:00.000Z",
+      inspection: {
+        status: "ready",
+        agentId: "test-agent",
+        version: "1.0.0",
+        distribution: "npx",
+      },
+      probeError: new AcpRegistryOperationError({
+        reason: "authentication_failed",
+        message: "Login required.",
+      }),
+      previousModels,
+      previousVersion: "1.0.0",
+    });
+    expect(authFailed.auth.status).toBe("unauthenticated");
+    expect(authFailed.models.map((m) => m.slug)).toEqual(["default"]);
+
+    // Missing binary does NOT keep old models.
+    const missingBinary = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: baseSettings,
+      checkedAt: "2026-12-19T05:00:00.000Z",
+      inspection: {
+        status: "missing_runner",
+        agentId: "test-agent",
+        version: "1.0.0",
+        distribution: "npx",
+        runner: "npx",
+      },
+      previousModels,
+      previousVersion: "1.0.0",
+    });
+    expect(missingBinary.installed).toBe(false);
+    expect(missingBinary.models.map((m) => m.slug)).toEqual(["default"]);
+  });
+
+  it.effect("marks the aliases Vibe's config defines, and only for Vibe", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "acp-vibe-" });
+      const agentPath = path.join(directory, "agent.mjs");
+      const modelsPath = path.join(directory, "models.json");
+      const vibeHome = path.join(directory, "vibe-home");
+      yield* fileSystem.writeFileString(agentPath, fakeAgentSource);
+      yield* fileSystem.writeFileString(
+        modelsPath,
+        JSON.stringify(["glm-5-3", "work", "mistral-medium-3.5"]),
+      );
+      yield* fileSystem.makeDirectory(vibeHome);
+      yield* fileSystem.writeFileString(
+        path.join(vibeHome, "config.toml"),
+        `[[models]]
+alias = "glm-5-3"
+name = "zai-glm-5-3"
+provider = "mistral"
+
+[[models]]
+alias = "mistral-large-4"
+name = "mistral-large-4-0-8"
+provider = "mistral"
+
+[[models]]
+alias = "work"
+name = "devstral-2-0-1"
+provider = "mistral"
+`,
+      );
+      const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+      const create = (instanceId: ProviderInstanceId, agentId: string) =>
+        AcpRegistryDriver.create({
+          instanceId,
+          displayName: "Vibe",
+          enabled: true,
+          environment: [{ name: "VIBE_HOME", value: vibeHome, sensitive: false }],
+          config: decodeSettings({ agentId }),
+        }).pipe(
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+            ...catalogWithInspection({ ...mistralInspection, agentId, status: "ready" }),
+            resolve: () =>
+              Effect.succeed({
+                distribution: "uvx" as const,
+                spawn: { command: process.execPath, args: [agentPath, modelsPath] },
+              }),
+            maintenance: () =>
+              Effect.succeed({
+                provider: ProviderDriverKind.make("acpRegistry"),
+                packageName: null,
+                update: null,
+                latestVersion: null,
+              }),
+          }),
+        );
+      const marks = (snapshot: ServerProvider) =>
+        snapshot.models.map((model) => [
+          model.slug,
+          "aliasFor" in model ? model.aliasFor : undefined,
+        ]);
+      const discovered = (instance: Effect.Success<ReturnType<typeof create>>) =>
+        instance.snapshot.streamChanges.pipe(
+          Stream.filter((snapshot) => snapshot.models.some(({ slug }) => slug === "work")),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+      const vibeId = ProviderInstanceId.make("acpRegistry_mistral-vibe");
+      const vibe = yield* create(vibeId, "mistral-vibe");
+      const probed = yield* discovered(vibe);
+      yield* vibe.snapshot.refresh;
+      expect(marks(yield* Fiber.join(probed))).toEqual([
+        ["glm-5-3", "zai-glm-5-3"],
+        ["work", "devstral-2-0-1"],
+        ["mistral-medium-3.5", undefined],
+      ]);
+
+      const live = yield* vibe.snapshot.streamChanges.pipe(
+        Stream.filter((snapshot) => snapshot.models.length === 2),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* coordinator.publishLiveConfiguration(
+        vibeId,
+        normalizeAcpRegistryLiveConfiguration([], undefined, {
+          currentModelId: "mistral-large-4",
+          availableModels: [
+            { modelId: "mistral-large-4", name: "mistral-large-4" },
+            { modelId: "mistral-medium-3.5", name: "mistral-medium-3.5" },
+          ],
+        }),
+      );
+      expect(marks(yield* Fiber.join(live))).toEqual([
+        ["mistral-large-4", "mistral-large-4-0-8"],
+        ["mistral-medium-3.5", undefined],
+      ]);
+
+      const other = yield* create(identity.instanceId, "test-agent");
+      const otherProbed = yield* discovered(other);
+      yield* other.snapshot.refresh;
+      expect(marks(yield* Fiber.join(otherProbed))).toEqual([
+        ["glm-5-3", undefined],
+        ["work", undefined],
+        ["mistral-medium-3.5", undefined],
+      ]);
+    }).pipe(
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(FetchHttpClient.Fetch, () => {
+        throw new Error("Vibe aliases must not reach the network");
+      }),
+    ),
+  );
+
   it.effect("publishes Devin daily and weekly usage limits on the ACP registry snapshot", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1858,5 +2197,139 @@ appendFileSync(${JSON.stringify(environmentCheck)}, String(Object.hasOwn(process
         .split("\n");
       expect(new Set(childEnvironments)).toEqual(new Set(["false"]));
     }),
+  );
+
+  it.effect(
+    "seeds auth methods from a single discovery probe and backs off background failures until explicit refresh",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const directory = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "acp-driver-backoff-",
+          });
+          const agentPath = path.join(directory, "agent.mjs");
+          const modePath = path.join(directory, "mode.txt");
+          const spawnsPath = path.join(directory, "spawns.log");
+          yield* fileSystem.writeFileString(modePath, "fail");
+          yield* fileSystem.writeFileString(spawnsPath, "");
+          yield* fileSystem.writeFileString(
+            agentPath,
+            `
+import { appendFileSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+appendFileSync(process.argv[3], "spawn\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === "initialize") {
+    send({
+      id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {},
+        authMethods: [{ id: "browser", name: "Browser", type: "agent" }],
+      },
+    });
+  } else if (method === "session/new") {
+    const mode = readFileSync(process.argv[2], "utf8").trim();
+    if (mode === "fail") {
+      send({ id, error: { code: -32603, message: "temporary probe failure" } });
+    } else {
+      send({
+        id,
+        result: {
+          sessionId: "probe-session",
+          models: {
+            currentModelId: "recovered-model",
+            availableModels: [{ modelId: "recovered-model", name: "Recovered" }],
+          },
+        },
+      });
+    }
+  } else {
+    send({ id, result: {} });
+  }
+});
+`,
+          );
+
+          const instance = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_local_backoff_test"),
+            displayName: "Local ACP",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ source: "local", commandPath: process.execPath }),
+          }).pipe(
+            Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+              ...catalogWithInspection({
+                status: "ready",
+                agentId: "",
+                version: null,
+                distribution: "local",
+              }),
+              resolve: () =>
+                Effect.succeed({
+                  distribution: "local" as const,
+                  spawn: { command: process.execPath, args: [agentPath, modePath, spawnsPath] },
+                }),
+              maintenance: () =>
+                Effect.succeed({
+                  provider: ProviderDriverKind.make("acpRegistry"),
+                  packageName: null,
+                  update: null,
+                  latestVersion: null,
+                }),
+            }),
+          );
+
+          const countSpawns = fileSystem
+            .readFileString(spawnsPath)
+            .pipe(Effect.map((content) => content.trim().split("\n").filter(Boolean).length));
+
+          // Wait for startup failure to land and auth methods to be seeded from that single spawn.
+          const firstFailed = yield* instance.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => snapshot.status === "warning"),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Fiber.join(firstFailed);
+          const authState = yield* instance.auth!.subscribe("owner").pipe(
+            Stream.filter((state) => (state.methods?.length ?? 0) > 0),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+          expect(authState.methods?.[0]?.id).toBe("browser");
+          expect(yield* countSpawns).toBe(1);
+
+          // Background refresh during failure backoff must not spawn another ACP process.
+          const backedOffPublished = yield* instance.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => snapshot.status === "warning"),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* instance.snapshot.refreshBackground!;
+          yield* Fiber.join(backedOffPublished);
+          expect(yield* countSpawns).toBe(1);
+
+          // Once the agent recovers, an explicit manual refresh clears backoff and retries immediately.
+          yield* fileSystem.writeFileString(modePath, "ok");
+          const recovered = yield* instance.snapshot.streamChanges.pipe(
+            Stream.filter(
+              (snapshot) =>
+                snapshot.status === "ready" &&
+                snapshot.models.some((model) => model.slug === "recovered-model"),
+            ),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* instance.snapshot.refresh;
+          expect(Option.isSome(yield* Fiber.join(recovered))).toBe(true);
+          // Exactly 2 spawns total: initial failed probe + explicit recovery probe (0 duplicate auth spawns).
+          expect(yield* countSpawns).toBe(2);
+        }),
+      ),
   );
 });

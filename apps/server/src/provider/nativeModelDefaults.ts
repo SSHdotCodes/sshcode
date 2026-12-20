@@ -1,4 +1,5 @@
 import type { ProviderOptionDescriptor, ServerProviderModel } from "@t3tools/contracts";
+import { supportsDefaultChoice } from "@t3tools/shared/harnessDefaults";
 
 /**
  * What the harness itself is configured to use for a new session: Codex's
@@ -33,15 +34,11 @@ export function resolveNativeModel(
   );
 }
 
-function withDefaultChoice(
+export function withDefaultChoice(
   descriptor: ProviderOptionDescriptor,
   value: string | undefined,
 ): ProviderOptionDescriptor {
-  if (
-    descriptor.type !== "select" ||
-    value === undefined ||
-    !descriptor.options.some((option) => option.id === value)
-  ) {
+  if (descriptor.type !== "select" || !supportsDefaultChoice(descriptor, value)) {
     return descriptor;
   }
   return {

@@ -2,7 +2,7 @@ import { HarnessMascot, useHarnessMascotReady } from "../../components/HarnessMa
 import type { HarnessMascotId, HarnessMascotState } from "@t3tools/shared/harnessMascots";
 import type { SubagentPillSegment } from "@t3tools/client-runtime/state/thread-subagents";
 import type { MascotMoment } from "@t3tools/client-runtime/mascot-moments";
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+import { formatLiveElapsed } from "@t3tools/shared/orchestrationTiming";
 import { formatGenerationRate } from "@t3tools/shared/generationRate";
 import { GlassContainer, GlassView } from "expo-glass-effect";
 import { type ReactNode, useEffect, useRef, useState } from "react";
@@ -30,13 +30,15 @@ import { AppActivityIndicator } from "../../components/AppActivityIndicator";
 import { AppText as Text } from "../../components/AppText";
 import { SymbolView } from "../../components/AppSymbol";
 import { ControlPill } from "../../components/ControlPill";
+import { useNativeLayoutMetrics } from "../../native/native-layout-metrics";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { BrowserPreviewButton } from "../browser/browser-preview-button";
 import { DevicePreviewButton } from "../devices/device-preview-button";
 import { HeldBackgroundWorkActions } from "./HeldBackgroundWork";
 import type { FloatingWorkingStatus } from "./floating-working-status";
 import { ShimmeringWorkContent } from "./thread-work-log";
-import { useVisibleSecondClock } from "./use-visible-second-clock";
+import { useTurnWaitClock, useVisibleSecondClock } from "./use-visible-second-clock";
+import { turnWaitClock, turnWaitLabel } from "@t3tools/shared/chatControls";
 import { LiveProgressBar, useLiveProgressCard } from "./LiveProgress";
 
 const CONTROL_HEIGHT = 38.5; // h-11 with the mobile 14px rem
@@ -120,6 +122,11 @@ export function FloatingWorkingControl(props: {
   readonly lift?: SharedValue<number>;
 }) {
   const { width: windowWidth } = useWindowDimensions();
+  const metrics = useNativeLayoutMetrics();
+  const backing =
+    metrics && metrics.verticalBarEdge !== "none" ? (
+      <View pointerEvents="none" className="absolute inset-px rounded-full bg-card" />
+    ) : null;
   const [overlayWidth, setOverlayWidth] = useState(windowWidth);
   const [queueWidth, setQueueWidth] = useState(0);
   const [agentsWidth, setAgentsWidth] = useState(0);
@@ -236,7 +243,10 @@ export function FloatingWorkingControl(props: {
             <Animated.View className="absolute h-11 w-full items-center justify-center">
               <FloatingStatusLabel
                 key={
-                  props.status.kind === "working" || props.status.kind === "compacting"
+                  // The waiting count and clock update in place, like the working timer.
+                  props.status.kind === "working" ||
+                  props.status.kind === "compacting" ||
+                  props.status.kind === "waiting"
                     ? props.status.kind
                     : `${props.status.kind}:${props.status.label}`
                 }
@@ -421,6 +431,7 @@ export function FloatingWorkingControl(props: {
             className="h-11 items-center justify-center overflow-hidden rounded-full"
             style={capsuleStyle}
           >
+            {backing}
             {capsuleContent}
           </AnimatedGlassView>
 
@@ -435,6 +446,7 @@ export function FloatingWorkingControl(props: {
             className="h-11 w-11 items-center justify-center overflow-hidden rounded-full"
             style={arrowTransformStyle}
           >
+            {showScrollToEnd ? backing : null}
             <Animated.View style={arrowContentStyle}>
               <ScrollToEndButton disabled={!showScrollToEnd} onPress={props.onScrollToEnd} />
             </Animated.View>
@@ -474,6 +486,7 @@ export function FloatingWorkingControl(props: {
           isInteractive
           className="h-11 w-11 items-center justify-center overflow-hidden rounded-full"
         >
+          {backing}
           <ScrollToEndButton onPress={props.onScrollToEnd} />
         </UniwindGlassView>
       ) : (
@@ -609,10 +622,18 @@ function FloatingStatusLabel(props: {
         onLayout={props.onLayout}
         onPress={props.status.onPress}
       >
+        {/* Motion while it retries itself, a quiet dot over cached messages, amber
+            only when the connection has stopped for the owner. */}
         {props.status.tone === "reconnecting" ? (
           <AppActivityIndicator size="small" colorClassName="accent-icon-muted" />
         ) : (
-          <View className="h-2 w-2 rounded-full bg-red-500" />
+          <View
+            className={
+              props.status.tone === "failed"
+                ? "h-2 w-2 rounded-full bg-warning-foreground"
+                : "h-2 w-2 rounded-full bg-foreground-muted"
+            }
+          />
         )}
         <Text
           maxFontSizeMultiplier={CAPSULE_MAX_FONT_SCALE}
@@ -623,6 +644,9 @@ function FloatingStatusLabel(props: {
         </Text>
       </StatusLabelRow>
     );
+  }
+  if (props.status.kind === "waiting") {
+    return <WaitingStatusLabel status={props.status} onLayout={props.onLayout} />;
   }
   if (props.status.kind === "background") {
     return (
@@ -737,6 +761,41 @@ function FloatingStatusLabel(props: {
       onLayout={props.onLayout}
       compactWidth={props.compactWidth}
     />
+  );
+}
+
+/** A running turn that only waits: the background wait's calm bolt, its words and its clock. */
+function WaitingStatusLabel(props: {
+  readonly status: Extract<FloatingWorkingStatus, { kind: "waiting" }>;
+  readonly onLayout: (event: LayoutChangeEvent) => void;
+}) {
+  const { wait, onPress } = props.status;
+  const nowMs = useTurnWaitClock(true, wait);
+  const clock = turnWaitClock(wait, nowMs);
+  const label = turnWaitLabel(wait);
+  const text = clock === null ? label : `${label} · ${clock}`;
+  return (
+    <StatusLabelRow
+      key="waiting"
+      accessibilityLabel={text}
+      className="gap-2"
+      onLayout={props.onLayout}
+      {...(onPress ? { accessibilityRole: "button" as const, onPress } : {})}
+    >
+      <SymbolView
+        name={{ ios: "bolt", android: "bolt" }}
+        size={13}
+        tintColorClassName="accent-foreground"
+        type="monochrome"
+      />
+      <Text
+        maxFontSizeMultiplier={CAPSULE_MAX_FONT_SCALE}
+        className="shrink font-t3-medium text-xs tabular-nums text-foreground"
+        numberOfLines={1}
+      >
+        {text}
+      </Text>
+    </StatusLabelRow>
   );
 }
 
@@ -916,17 +975,7 @@ function formatWorkingDuration(startedAt: string, nowMs: number): string {
     return "0s";
   }
 
-  const totalSeconds = Math.floor((nowMs - startedAtMs) / 1_000);
-  if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
-  }
-  if (totalSeconds >= 3_600) {
-    return formatDuration(totalSeconds * 1_000);
-  }
-
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = String(totalSeconds % 60).padStart(2, "0");
-  return `${minutes}m ${seconds}s`;
+  return formatLiveElapsed((nowMs - startedAtMs) / 1000);
 }
 
 function ScrollToEndButton(props: { readonly disabled?: boolean; readonly onPress: () => void }) {

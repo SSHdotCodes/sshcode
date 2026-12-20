@@ -45,6 +45,8 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -95,6 +97,8 @@ const capturedOnly = Layer.mergeAll(
   Layer.mock(ProjectStoreV2.ProjectStoreV2)({}),
   Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
   Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+  Layer.mock(ModelManifest.ModelManifest)({}),
+  ProviderLatestVersions.layer,
   Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
   Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
   Layer.mock(SecretRequests.SecretRequests)({}),

@@ -16,6 +16,7 @@ import {
   modelOptionRoute,
   orderMakerGroupsByUse,
   readModelRouteMemory,
+  routeOptions,
   routeRowOption,
   routeAccountDetails,
   saveModelRoute,
@@ -85,6 +86,31 @@ describe("mobile account routes", () => {
       description: "10% left · resets Thu",
       trailingText: null,
     });
+  });
+
+  it("keeps the two Runs in rows and the balanced favorite on their own accounts, without compaction", () => {
+    const plans: ReadonlyArray<ServerProvider> = providers.map((provider, index) => ({
+      ...provider,
+      models: provider.models.map((row) => ({
+        ...row,
+        capabilities: { compaction: { kind: "window" as const, tokens: index ? 350000 : 512000 } },
+      })),
+    }));
+    const rows = buildModelOptions({ providers: plans } as ServerConfig, null, undefined, null);
+    const grouped = buildModelOptionMakerCatalog(rows, {
+      providers: plans,
+      favorites: [{ instanceId: first.instanceId, slug: model }],
+    }).groups[0]!.models[0]!;
+    const routes = grouped.routes.map((route) => routeRowOption(grouped, route, 0, rows[0]!));
+    expect(routes.map((row) => row.selection.instanceId)).toEqual([
+      first.instanceId,
+      second.instanceId,
+    ]);
+    expect(routes.map((row) => row.subtitle).join(" ")).not.toContain("compact");
+    const preferred = makerModelRoute(grouped, null, {}, accountRouteStep(plans, { now }))!;
+    const balanced = routeRowOption(grouped, preferred, 1);
+    expect(balanced.selection.instanceId).toBe(second.instanceId);
+    expect(balanced.subtitle).not.toContain("compact");
   });
 
   it("starts on the roomier account only when balancing is enabled", () => {
@@ -269,6 +295,35 @@ describe("mobile maker catalog", () => {
     ]);
   });
 
+  it("keeps compaction out of route labels in favorites and search", () => {
+    const p = provider("codex", "codex", "gpt-6.3-astra");
+    const providers: ReadonlyArray<ServerProvider> = [
+      {
+        ...p,
+        models: [
+          {
+            ...p.models[0]!,
+            name: "GPT-6.3 Astra",
+            capabilities: {
+              contextWindow: 272000,
+              compaction: { kind: "estimate" as const, tokens: 450000 },
+            },
+          },
+        ],
+      },
+    ];
+    for (const search of ["", "astra"]) {
+      const catalog = buildModelOptionMakerCatalog(
+        buildModelOptions({ providers } as ServerConfig, null, undefined, null),
+        { providers, search, favorites: [{ instanceId: p.instanceId, slug: "gpt-6.3-astra" }] },
+      );
+      const row = catalog.groups[0]!.models[0]!;
+      const subtitle = routeRowOption(row, row.routes[0]!).subtitle ?? "";
+      expect(subtitle).not.toContain("compact");
+      expect(subtitle).not.toContain("450k");
+    }
+  });
+
   it("uses the shared native routing policy for rows and remapped favorites", () => {
     const providers = [
       provider("claudeAgent", "claudeAgent", model),
@@ -311,5 +366,53 @@ describe("mobile maker catalog", () => {
       model,
       selected.slug,
     ]);
+  });
+  it("includes sibling effort-suffixed options in routeOptions and matches them in makerModelRoute", () => {
+    const work: ServerProvider = {
+      ...provider("opencode_work", "opencode", "blackwell-glm/glm-5.3-flash"),
+      models: [
+        {
+          slug: "blackwell-glm/glm-5.3-flash",
+          name: "GLM-5.3 Flash",
+          isCustom: false,
+          capabilities: null,
+        },
+        {
+          slug: "blackwell-glm/glm-5.3-flash-max",
+          name: "GLM-5.3 Flash Max",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    };
+    const other: ServerProvider = {
+      ...provider("opencode", "opencode", "zai/glm-5.3-flash"),
+      models: [
+        { slug: "zai/glm-5.3-flash", name: "GLM-5.3 Flash", isCustom: false, capabilities: null },
+      ],
+    };
+    const all = options([other, work]);
+    const catalog = buildModelOptionMakerCatalog(all, {
+      providers: [other, work],
+      search: "glm-5.3-flash",
+    });
+    const makerModel = catalog.groups
+      .flatMap((group) => group.models)
+      .find((entry) => entry.routes.some((route) => route.sources.length > 1));
+    expect(makerModel).toBeDefined();
+    // With opencode remembered as last-used, defaultModelRoute picks opencode; matching
+    // opencode_work proves makerModelRoute inspected route.sources for the effort-suffixed option.
+    const memory = { [makerModel!.key]: { instanceId: "opencode", slug: "zai/glm-5.3-flash" } };
+    expect(makerModelRoute(makerModel!, null, memory)?.source.instanceId).toBe("opencode");
+    const maxOption = all.find(
+      (option) => option.selection.model === "blackwell-glm/glm-5.3-flash-max",
+    )!;
+    expect(routeOptions(makerModel!).map((option) => option.key)).toContain(maxOption.key);
+    expect(
+      makerModelRoute(makerModel!, maxOption, memory)?.sources.map((s) => s.option.key),
+    ).toContain(maxOption.key);
+    expect(makerModelRoute(makerModel!, maxOption, memory)?.source.instanceId).toBe(
+      "opencode_work",
+    );
   });
 });

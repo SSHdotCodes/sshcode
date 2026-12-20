@@ -12,6 +12,8 @@ import { AUTO_MODEL_DECISION_KEY_NAMES, makeAutoModelDecider } from "./AutoModel
 import {
   AUTO_MODEL_DECISION_MODELS,
   AUTO_MODEL_DECISION_URL,
+  GEMINI_DECISION_URL,
+  GEMINI_DECISION_KEY,
   autoModelDecisionQuick,
   autoModelDecisionRequest,
 } from "./decision.logic.ts";
@@ -26,10 +28,16 @@ const [first, second] = AUTO_MODEL_DECISION_MODELS;
 const answer = (quick: number) =>
   `{"answers":{"need":{"type":"choice","choice":"${quick >= 0.5 ? "quick" : "power"}","probabilities":{"quick":${quick},"power":${1 - quick}}}}}`;
 
-type Call = { url: string; authorization: string | null; body: any };
+type Call = {
+  url: string;
+  authorization: string | null;
+  googleKey: string | null;
+  redirect: string;
+  body: any;
+};
 const harness = (
   reply: (model: string) => Response | Promise<Response>,
-  savedKeys: ReadonlyArray<string> = AUTO_MODEL_DECISION_KEY_NAMES,
+  savedKeys: ReadonlyArray<string> = [...AUTO_MODEL_DECISION_KEY_NAMES, GEMINI_DECISION_KEY],
 ) => {
   const calls: Array<Call> = [];
   const fetch = (async (url: any, init: any) => {
@@ -37,6 +45,8 @@ const harness = (
     calls.push({
       url: String(url),
       authorization: new Headers(init?.headers).get("authorization"),
+      googleKey: new Headers(init?.headers).get("x-goog-api-key"),
+      redirect: init?.redirect,
       body,
     });
     return reply(body.model);
@@ -56,19 +66,14 @@ const harness = (
 };
 
 describe("Auto decision model", () => {
-  it("asks only for zero data retention, in every request", () => {
-    for (const model of AUTO_MODEL_DECISION_MODELS) {
-      expect(autoModelDecisionRequest(model, "anything", 0).provider).toEqual({
-        zdr: true,
-        data_collection: "deny",
-      });
-    }
-  });
-
-  it("sends at most the start of a long message", () => {
+  it("keeps the same capped task and choice on both routes and requires ZDR on OpenRouter", () => {
     const request = autoModelDecisionRequest(first, "x".repeat(9000), 2);
-    expect(request.state.startsWith("Attachments: 2\nMessage:\n")).toBe(true);
-    expect(request.state.length).toBeLessThan(2600);
+    const google = autoModelDecisionRequest(second, "x".repeat(9000), 2);
+    expect(first).toBe("perplexity/pplx-decider-v1.3:free");
+    expect(second).toBe("gemini-decision-2");
+    expect(request.provider).toEqual({ zdr: true, data_collection: "deny" });
+    expect(request.state).toBe("Attachments: 2\nMessage:\n" + "x".repeat(2500));
+    expect(google).toEqual({ model: second, input: request.state, questions: request.questions });
   });
 
   it("reads the probability and refuses anything else", () => {
@@ -106,10 +111,43 @@ describe("Auto decision model", () => {
       );
       expect(yield* ask("what time is it in tokyo")).toEqual({ quick: 0.95, model: second });
       expect(calls.map((call) => call.body.model)).toEqual([first, second]);
-      // Still zero retention on the fallback: a refusal is never retried with less.
-      expect(calls.every((call) => call.body.provider.zdr === true)).toBe(true);
+      expect(calls[0]?.body.provider).toEqual({ zdr: true, data_collection: "deny" });
+      expect(calls[0]?.googleKey).toBeNull();
+      expect(calls[1]).toEqual({
+        url: "https://generativelanguage.googleapis.com/v1beta/decisions",
+        authorization: null,
+        googleKey: "secret-GEMINI_API_KEY_ULTRA",
+        redirect: "error",
+        body: { model: second, input: calls[0]?.body.state, questions: calls[0]?.body.questions },
+      });
+      for (const call of calls) {
+        expect(call.redirect).toBe("error");
+        expect(call.url + JSON.stringify(call.body)).not.toContain("secret-");
+      }
       yield* ask("rename foo to itemCount in utils.ts");
       expect(calls.map((call) => call.body.model)).toEqual([first, second, second]);
+    }),
+  );
+
+  it.effect("keeps credential lookup and failures independent across routes", () =>
+    Effect.gen(function* () {
+      const googleOnly = harness(() => new Response(answer(0.5)), [GEMINI_DECISION_KEY]);
+      expect(yield* googleOnly.ask("can you build a black hole.")).toEqual({
+        quick: 0.5,
+        model: second,
+      });
+      expect(googleOnly.calls.map((call) => call.url)).toEqual([GEMINI_DECISION_URL]);
+      const routerOnly = harness(
+        () => new Response("invalid"),
+        ["OPENROUTER_API_KEY", "GEMINI_API_KEY"],
+      );
+      expect(yield* routerOnly.ask("debug this build issue")).toBeNull();
+      expect(routerOnly.calls.map((call) => call.url)).toEqual([AUTO_MODEL_DECISION_URL]);
+      const invalid = harness((model) =>
+        model === first ? new Response("{}") : new Response(answer(0.21)),
+      );
+      expect(yield* invalid.ask("debug this build issue")).toEqual({ quick: 0.21, model: second });
+      expect(invalid.calls).toHaveLength(2);
     }),
   );
 

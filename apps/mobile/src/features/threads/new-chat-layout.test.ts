@@ -1,7 +1,7 @@
-import { expect, it } from "vite-plus/test";
-import { resolveNewChatLayout, scratchHeroTextHeight } from "./new-chat-layout";
+import { describe, expect, it } from "vite-plus/test";
+import { composerDockFill, resolveNewChatLayout, scratchHeroTextHeight } from "./new-chat-layout";
 
-it("keeps the compact iPhone editor, composer, and hero sizes when the keyboard hides the cards", () => {
+it("keeps the compact iPhone padding and hero size when the keyboard hides the cards", () => {
   const phone = { platform: "ios", windowHeight: 667 };
   const resting = resolveNewChatLayout({ ...phone, showsDashboard: true });
   const typing = resolveNewChatLayout({ ...phone, showsDashboard: false });
@@ -10,8 +10,6 @@ it("keeps the compact iPhone editor, composer, and hero sizes when the keyboard 
     compactNewChatLayout: true,
     compactDashboard: true,
     compactProjectHero: false,
-    editorMinHeight: 40,
-    composerMinHeight: 104,
     composerPaddingTop: 12,
     heroSize: 70,
     heroViewportHeight: null,
@@ -28,8 +26,6 @@ it.each([
     compactNewChatLayout: false,
     compactDashboard: false,
     compactProjectHero: false,
-    editorMinHeight: 72,
-    composerMinHeight: 140,
     composerPaddingTop: 14,
     heroSize: 96,
     heroViewportHeight: null,
@@ -45,7 +41,6 @@ it("keeps the project hero above a tall composer without changing its size while
     heroViewportHeight: 235,
     compactProjectHero: true,
     heroSize: 0,
-    composerMinHeight: 140,
   });
   expect(typing).toEqual({ ...resting, heroViewportHeight: null });
   expect(resolveNewChatLayout({ ...draft, composerTop: 380, showsDashboard: true })).toMatchObject({
@@ -101,4 +96,23 @@ it("shrinks the scratch mascot, then drops it, so the computer row stays above a
       scratchHeroTextHeight: 400,
     }).heroSize,
   ).toBe(96);
+});
+
+describe("the new chat's cloud and the keyboard", () => {
+  it("leaves the band around the composer clear over the cloud, keyboard open or closed", () => {
+    // The cards show only while the keyboard is closed.
+    for (const showsDashboard of [true, false]) {
+      expect(composerDockFill({ platform: "ios", showsBackdrop: true, showsDashboard })).toBeNull();
+    }
+    expect(composerDockFill({ platform: "ios", showsBackdrop: false, showsDashboard: false })).toBe(
+      "bg-sheet",
+    );
+    // Android's sheet covers the cloud: its dock still hides the hero while typing.
+    expect(
+      composerDockFill({ platform: "android", showsBackdrop: true, showsDashboard: false }),
+    ).toBe("bg-sheet-solid");
+    expect(
+      composerDockFill({ platform: "android", showsBackdrop: true, showsDashboard: true }),
+    ).toBeNull();
+  });
 });

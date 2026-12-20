@@ -10,9 +10,13 @@ const harness = vi.hoisted(() => ({
   clearOutbox: vi.fn<(environmentId: string) => Promise<void>>(),
   clearDrafts: vi.fn<(environmentId: string) => Promise<void>>(),
   clearPendingSends: vi.fn<(environmentId: string) => Promise<void>>(),
+  clearRecentShortcuts: vi.fn<(environmentId: string) => Promise<void>>(),
   clearComposerErrors: vi.fn(),
 }));
 
+vi.mock("../persistence/imperative", () => ({
+  removeRecentThreadShortcutsForEnvironment: harness.clearRecentShortcuts,
+}));
 vi.mock("../state/thread-outbox-removal", () => ({
   clearThreadOutboxEnvironment: harness.clearOutbox,
 }));
@@ -42,6 +46,7 @@ describe("EnvironmentOwnedDataCleanup", () => {
     });
     return Effect.gen(function* () {
       harness.clearPendingSends.mockResolvedValue(undefined);
+      harness.clearRecentShortcuts.mockResolvedValue(undefined);
       harness.clearOutbox.mockRejectedValue(new Error("Some queued messages could not be read."));
       harness.clearDrafts.mockImplementation(() =>
         new Promise<void>((resolve) => {
@@ -55,6 +60,7 @@ describe("EnvironmentOwnedDataCleanup", () => {
       yield* cleanup.clear(ENVIRONMENT_ID);
 
       expect(draftsCleared).toBe(true);
+      expect(harness.clearRecentShortcuts).toHaveBeenCalledWith(ENVIRONMENT_ID);
       expect(warnings).toEqual([
         [
           "Could not clear mobile environment-owned data.",

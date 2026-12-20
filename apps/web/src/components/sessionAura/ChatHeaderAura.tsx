@@ -6,12 +6,9 @@ import { memo, useMemo } from "react";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useThreadShell } from "../../state/entities";
 import { useThreadAppearance } from "../../state/threadAppearance";
-import { auraLookProps, RowAura, rowAuraBase } from "./RowAura";
+import { glowColor, RowAura, rowAuraBase } from "./RowAura";
 
-/**
- * The open chat's aura, faint, across the right of its header bar: the same effect, color
- * and light as its row in the chat list.
- */
+/** The header keeps its original topic effect and picture hue. Custom looks belong to list rows. */
 export const ChatHeaderAura = memo(function ChatHeaderAura({
   environmentId,
   threadId,
@@ -21,7 +18,8 @@ export const ChatHeaderAura = memo(function ChatHeaderAura({
 }) {
   const ref = useMemo(() => scopeThreadRef(environmentId, threadId), [environmentId, threadId]);
   const shell = useThreadShell(ref);
-  const look = auraLookProps(useThreadAppearance(environmentId, threadId));
+  const { picture } = useThreadAppearance(environmentId, threadId, "header");
+  const color = picture.kind === "image" && picture.color ? glowColor(picture.color) : null;
   const base = useMemo(() => {
     if (shell === null) return undefined;
     const now = Math.floor(Date.now() / 60_000) * 60_000;
@@ -34,13 +32,7 @@ export const ChatHeaderAura = memo(function ChatHeaderAura({
   if (base === undefined || rowLook === "classic") return null;
   return (
     <span aria-hidden data-chat-header-aura="">
-      <RowAura
-        base={base}
-        seed={threadId}
-        effectSetting={look.effectSetting}
-        color={look.color}
-        showEmblem={false}
-      />
+      <RowAura base={base} seed={threadId} color={color} showEmblem={false} />
     </span>
   );
 });

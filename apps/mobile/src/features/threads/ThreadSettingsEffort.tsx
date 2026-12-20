@@ -58,6 +58,7 @@ export function ThreadSettingsEffort(props: {
   readonly label: string;
   readonly options: ReasoningDescriptor["options"];
   readonly value: string | boolean | undefined;
+  readonly defaultValue?: string | boolean | undefined;
   readonly disabled?: boolean;
   readonly isLast: boolean;
   readonly onPick: (id: string) => void;
@@ -70,7 +71,8 @@ export function ThreadSettingsEffort(props: {
   // back to the old stop for a frame.
   const [pendingIndex, setPendingIndex] = useState<number | null>(null);
   const [width, setWidth] = useState(0);
-  const selectedIndex = levels.findIndex((level) => level.id === value);
+  const resolved = value ?? props.defaultValue;
+  const selectedIndex = levels.findIndex((level) => level.id === resolved);
   if (pendingIndex !== null && pendingIndex === selectedIndex) setPendingIndex(null);
   const restingIndex = pendingIndex ?? selectedIndex;
   const activeIndex = dragIndex ?? restingIndex;
@@ -78,8 +80,12 @@ export function ThreadSettingsEffort(props: {
   const showSlider = selectedIndex >= 0 && fontScale < 1.5;
   const rows = reasoningPickerOptions(showSlider ? otherChoices : [...levels, ...otherChoices]);
   const active = showSlider ? levels[activeIndex] : undefined;
-  const currentChoice = active ?? options.find((option) => option.id === value);
-  const currentLabel = currentChoice ? effortChoiceLabel(currentChoice) : null;
+  const currentChoice = active ?? options.find((option) => option.id === resolved);
+  const currentLabel = !currentChoice
+    ? null
+    : value === undefined && activeIndex === selectedIndex
+      ? `Default · ${currentChoice.label}`
+      : effortChoiceLabel(currentChoice);
   const count = levels.length;
   // Each stop sits at the centre of its label's cell.
   const cell = count > 0 ? width / count : 0;

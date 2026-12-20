@@ -30,6 +30,7 @@ import {
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
+import { localAcpKeepsRegistryAgent } from "@t3tools/shared/harnessMascots";
 
 export { normalizeProviderAccentColor, shouldShowInstanceBadge };
 
@@ -212,7 +213,7 @@ export function applyProviderInstanceSettings(
       explicitInstance.config !== null && typeof explicitInstance.config === "object"
         ? (explicitInstance.config as Readonly<Record<string, unknown>>)
         : null;
-    if (config?.source === "local") {
+    if (config?.source === "local" && !localAcpKeepsRegistryAgent(config)) {
       return { ...entry, enabled, acpRegistryAgentId: undefined, acpRegistryIconUrl: undefined };
     }
     const agentId = config?.agentId;

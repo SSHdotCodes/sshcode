@@ -54,6 +54,7 @@ const withService = <A, E>(
     readonly failedRecords?: number;
     readonly committedFailures?: number;
     readonly apiKey?: boolean;
+    readonly access?: boolean;
     readonly settingsWrite?: boolean;
     /** Asks for a credential in parts. */
     readonly fields?: ReadonlyArray<{ readonly label: string }>;
@@ -129,7 +130,30 @@ const withService = <A, E>(
                 type: "secret_request",
                 label: "GitHub token",
                 reason: "Used as GH_TOKEN.",
-                ...(options.apiKey ? { apiKey: { name: "FAKE_API_KEY" } } : {}),
+                ...(options.apiKey
+                  ? { apiKey: { name: "FAKE_API_KEY", provider: "OPENROUTER_API_KEY" } }
+                  : {}),
+                ...(options.access
+                  ? {
+                      apiKey: {
+                        name: "OPENAI_API_KEY",
+                        access: {
+                          chat: { id: threadId, title: "Tests", device: "Mac" },
+                          keys: [
+                            {
+                              id: "test",
+                              title: "OpenAI",
+                              savedAs: "TEST_API_KEY",
+                              name: "OPENAI_API_KEY",
+                              variable: "OPENAI_API_KEY",
+                              endpoint: "https://api.openai.com",
+                              once: false,
+                            },
+                          ],
+                        },
+                      },
+                    }
+                  : {}),
                 ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
                 ...(options.fields === undefined ? {} : { fields: options.fields }),
                 secretStatus,
@@ -179,6 +203,20 @@ const withService = <A, E>(
         SecretRequests.layer.pipe(
           Layer.provide(
             Layer.mock(ApiKeyStore.ApiKeyStore)({
+              ...(options.access
+                ? {
+                    peer: { machine: "Mac" } as never,
+                    projectCommands: {
+                      approve: () =>
+                        Effect.sync(() => {
+                          keyOperations.push("allow");
+                          return "approval-1";
+                        }),
+                      revoke: (id: string) =>
+                        Effect.sync(() => void keyOperations.push("revoke:" + id)),
+                    } as never,
+                  }
+                : {}),
               list: () =>
                 Effect.sync(() => {
                   const id = keyOperations
@@ -202,6 +240,8 @@ const withService = <A, E>(
                 Effect.sync(() => {
                   keyOperations.push(`save:${input.requestId}`);
                   assert.equal(input.name, "FAKE_API_KEY");
+                  // The provider comes from the server's own card, never the answer.
+                  assert.equal(input.provider, "OPENROUTER_API_KEY");
                   assert.equal(input.scope, "all");
                   assert.equal(input.expiresAt, 10_000);
                   return {
@@ -229,6 +269,42 @@ const valuesOf = (stored: Map<string, Uint8Array>) =>
   Array.from(stored.entries())
     .filter(([name]) => name !== "secret-request-salt")
     .map(([, bytes]) => new TextDecoder().decode(bytes));
+
+it.effect.each([
+  ["approves once without a secret", {}, null, ["allow"]],
+  ["rejects a non-owner", { settingsWrite: false }, "settings_write_required", []],
+  [
+    "revokes if the user already closed the request",
+    { closedFirst: true },
+    "already_answered",
+    ["allow", "revoke:approval-1"],
+  ],
+  [
+    "rolls back after a failed receipt",
+    { failedRecords: 1 },
+    "record_failed",
+    ["allow", "revoke:approval-1"],
+  ],
+  [
+    "recognizes a committed answer after a lost response",
+    { committedFailures: 1 },
+    null,
+    ["allow"],
+  ],
+] as const)("key access card %s", ([, opts, status, operations]) =>
+  withService(
+    ({ service, keyOperations, stored }) =>
+      Effect.gen(function* () {
+        const result = yield* service
+          .answer({ threadId, turnItemId, answer: { type: "approve-project", scope: "chat" } })
+          .pipe(Effect.result);
+        assert.equal(result._tag === "Failure" ? result.failure.reason : null, status);
+        assert.deepStrictEqual(keyOperations, [...operations]);
+        assert.deepStrictEqual(valuesOf(stored), []);
+      }),
+    { access: true, ...opts },
+  ),
+);
 
 it.effect("a saved answer becomes a one-use ref, and the thread only learns it was saved", () =>
   withService(({ service, stored, dispatched }) =>
@@ -570,6 +646,9 @@ it.effect(
           });
           assert.equal(dispatched.length, 1);
           assert.include(dispatched[0] as object, { secretStatus: "saved" });
+          assert.include(dispatched[0] as object, {
+            answerNoticeSummary: "Saved GitHub token · all chats",
+          });
           assert.isFalse(JSON.stringify(dispatched).includes("obviously-fake-api-key"));
           assert.lengthOf(valuesOf(stored), 0);
           assert.isTrue(Option.isNone(yield* service.savedRef({ threadId, turnItemId })));
@@ -671,6 +750,26 @@ it.effect("a file card in parts writes one private file per field and lists them
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "a restricted caller cannot answer a private request with a file or a secret reference",
+  () =>
+    Effect.gen(function* () {
+      for (const file of [false, true]) {
+        yield* withService(
+          ({ service, stored, dispatched }) =>
+            Effect.gen(function* () {
+              const failed = yield* service
+                .answer({ threadId, turnItemId, answer: { type: "save", secret: "fixture-only" } })
+                .pipe(Effect.flip);
+              assert.equal(failed.reason, "settings_write_required");
+              assert.deepEqual(valuesOf(stored), []);
+              assert.lengthOf(dispatched, 0);
+            }),
+          { settingsWrite: false, ...(file ? { delivery: "file" as const } : {}) },
+        );
+      }
+    }),
+);
 it.effect("a file request moves its value to an owner-only file, once", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -900,5 +999,24 @@ it.effect("rechecks settings-write when retrying an already saved environment-wi
         assert.deepEqual(keyOperations, before);
       }),
     { apiKey: true },
+  ),
+);
+
+it.effect("an untrusted connection cannot bypass owner checks with a chat-only key", () =>
+  withService(
+    ({ service, keyOperations, dispatched }) =>
+      Effect.gen(function* () {
+        const error = yield* service
+          .answer({
+            threadId,
+            turnItemId,
+            answer: { type: "save", secret: "throwaway", scope: "chat", expiresAt: null },
+          })
+          .pipe(Effect.flip);
+        assert.equal(error.reason, "settings_write_required");
+        assert.deepEqual(keyOperations, []);
+        assert.deepEqual(dispatched, []);
+      }),
+    { apiKey: true, settingsWrite: false },
   ),
 );

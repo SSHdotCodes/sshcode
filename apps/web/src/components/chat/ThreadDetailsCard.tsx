@@ -108,8 +108,13 @@ export function ThreadDetailsCard({
   );
   useLayoutEffect(() => {
     onPresentationChange(mode);
-    if (mode === "inline" && popoverOpen)
-      useRightPanelStore.getState().setThreadPanelOpen(threadRef, "popover", false);
+    // A popover the user opened while the canvas was narrow is a card they asked for:
+    // it stays open as the inline card once there is room beside chat again.
+    if (mode === "inline" && popoverOpen) {
+      const { setThreadPanelOpen } = useRightPanelStore.getState();
+      setThreadPanelOpen(threadRef, "popover", false);
+      setThreadPanelOpen(threadRef, "inline", true);
+    }
   }, [mode, onPresentationChange, threadRef, popoverOpen]);
   useLayoutEffect(() => {
     const element = contentElement;
@@ -119,10 +124,17 @@ export function ThreadDetailsCard({
     const measure = () => {
       const frame = element.closest<HTMLElement>("[data-thread-details-card]");
       const next = element.offsetHeight + (frame ? frame.offsetHeight - frame.clientHeight : 0);
-      // Lineage scrolls as it expands. Counting it toward density would hide
-      // the section and workspace controls when the user asks to see more rows.
+      // Lineage scrolls as it expands, and an opened fold is detail the user asked
+      // for. Counting either toward density would hide sections and workspace
+      // controls in answer to a request to see more rows.
       const lineage = element.querySelector<HTMLElement>("[data-thread-relationships-panel]");
-      const fittingHeight = next - (lineage?.offsetHeight ?? 0);
+      const openFolds = [
+        ...element.querySelectorAll<HTMLElement>("[data-thread-details-fold-body]"),
+      ].filter((fold) => !lineage?.contains(fold));
+      const fittingHeight =
+        next -
+        (lineage?.offsetHeight ?? 0) -
+        openFolds.reduce((height, fold) => height + fold.offsetHeight, 0);
       setMeasurements((current) => {
         const heights = current.key === measurementKey ? current.heights : { full: 0, compact: 0 };
         const fullContentHeight =

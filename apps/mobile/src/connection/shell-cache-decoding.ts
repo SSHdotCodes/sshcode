@@ -165,6 +165,7 @@ const THREAD_SHELL_KEYS = new Set([
   "latestUserAuthoredMessageAt",
   "hasActionableProposedPlan",
   "blockedOnThreadWait",
+  "turnWait",
   "pendingBackgroundTasks",
   "preparingRemoteSubagents",
   "backgroundWaitStartedAt",
@@ -295,6 +296,7 @@ function tryFastHydrateThreadShell(raw: unknown): OrchestrationV2ThreadShell | n
     (raw.linkedPullRequest !== undefined && raw.linkedPullRequest !== null) ||
     (raw.branchPullRequest !== undefined && raw.branchPullRequest !== null) ||
     (raw.currentStep !== undefined && raw.currentStep !== null) ||
+    (raw.turnWait !== undefined && raw.turnWait !== null) ||
     (raw.chatTab !== undefined && raw.chatTab !== null) ||
     (raw.comparison !== undefined && raw.comparison !== null) ||
     (raw.goal !== undefined && raw.goal !== null) ||

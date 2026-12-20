@@ -6,7 +6,6 @@ import {
   subagentStatusVisual,
   plainDetail,
 } from "./SubagentCard";
-export { SubagentAvatar } from "./SubagentCard";
 import { notificationSubagent } from "@t3tools/client-runtime/state/thread-execution";
 import { findProjectedSubagent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { SubagentGradeBadge } from "./SubagentGradeBadge";
@@ -401,8 +400,9 @@ function SubagentTimelineLink(props: {
     startedAt: isoOrNull(agent?.startedAt ?? props.startedAt),
     completedAt: isoOrNull(agent?.completedAt ?? props.completedAt),
   };
+  const model = agent?.model ?? agent?.modelSelection?.model ?? null;
   const { modelLabel } = resolveSubagentMetadata({
-    model: agent?.model ?? null,
+    model,
     modelOptions: agent?.modelSelection?.options,
     provider: props.provider,
   });
@@ -411,6 +411,9 @@ function SubagentTimelineLink(props: {
     const imagePaths = agent.imagePaths ?? [];
     return (
       <ImageGenerationCard
+        model={model}
+        driver={props.driver}
+        provider={props.provider}
         title={props.title}
         status={liveStatus}
         imageCount={imagePaths.length}
@@ -429,7 +432,8 @@ function SubagentTimelineLink(props: {
       status={liveStatus}
     />
   );
-  // Its own line under the card, so the card keeps its width and the buttons stay easy to tap.
+  // Its own line above the card: the card keeps its width, the buttons stay easy to tap, and
+  // several subagents started at once stay together below the question.
   const firstAsk =
     props.event === undefined &&
     agent?.origin === "app_owned" &&
@@ -441,9 +445,13 @@ function SubagentTimelineLink(props: {
     const report = done && liveStatus !== "failed" ? (result ?? null) : null;
     return (
       <div className="min-w-0">
+        {firstAsk}
         <div className="flex min-w-0 items-center">
           <div className="min-w-0 flex-1">
             <ResearchCard
+              model={model}
+              driver={props.driver}
+              provider={props.provider}
               title={props.title}
               status={liveStatus}
               statusLabel={
@@ -476,15 +484,16 @@ function SubagentTimelineLink(props: {
           </div>
           {trailing}
         </div>
-        {firstAsk}
       </div>
     );
   }
   return (
     <div className="min-w-0">
+      {firstAsk}
       <div className="flex min-w-0 items-center">
         <div className="min-w-0 flex-1">
           <SubagentCard
+            model={model}
             title={props.title}
             status={status}
             statusLabel={statusLabel}
@@ -531,7 +540,6 @@ function SubagentTimelineLink(props: {
         </div>
         {trailing}
       </div>
-      {firstAsk}
     </div>
   );
 }
@@ -558,6 +566,7 @@ export function CreatedChatTimelineLink(props: {
   const speed = subagentSpeed(shell?.modelSelection);
   return (
     <SubagentCard
+      model={chat.model}
       title={chat.title}
       status={chat.status}
       statusLabel={chat.statusLabel}
@@ -771,6 +780,7 @@ function HandoffEndpoint(props: {
             className="inline-flex min-w-0 items-center gap-1 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <ProviderInstanceIcon
+              model={props.model}
               driverKind={entry?.driverKind ?? ProviderDriverKind.make(props.instanceId)}
               displayName={entry?.displayName ?? props.instanceId}
               acpRegistryAgentId={entry?.acpRegistryAgentId}

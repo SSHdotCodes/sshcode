@@ -16,9 +16,11 @@ import { RelayClientTracer } from "@t3tools/shared/relayTracing";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 import { TestClock } from "effect/testing";
@@ -604,6 +606,32 @@ describe("authenticated environment HTTP requests", () => {
         rejectedAccessToken: "current-token",
       });
       expect(harness.calls).toHaveLength(2);
+    }),
+  );
+
+  it.effect("waits for an older history page that takes longer than a few seconds to arrive", () =>
+    Effect.gen(function* () {
+      const requests = yield* Queue.unbounded<number>();
+      let answer: () => void = () => {};
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      const harness = makeHarness((requestNumber) => {
+        Queue.offerUnsafe(requests, requestNumber);
+        return answered.then(() => Response.json(THREAD_HISTORY));
+      });
+      const load = yield* fetchEnvironmentThreadHistoryPage({
+        ...harness.input,
+        threadId: THREAD.projection.thread.id,
+        cursor: "older-page",
+      }).pipe(Effect.provide(harness.httpLayer), Effect.forkChild({ startImmediately: true }));
+
+      yield* Queue.take(requests);
+      yield* TestClock.adjust("20 seconds");
+      answer();
+
+      expect(yield* Fiber.await(load)).toStrictEqual(Exit.succeed(THREAD_HISTORY));
+      expect(harness.calls).toHaveLength(1);
     }),
   );
 

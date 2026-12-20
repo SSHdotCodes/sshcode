@@ -1621,5 +1621,62 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
         },
       },
     },
+    {
+      id: "gemini-helium",
+      label: "Gemini Helium",
+      aaSlug: "gemini-helium",
+      scores: {},
+      outputTokensPerTask: 165826,
+      efforts: {
+        xhigh: {
+          aaSlug: "gemini-helium",
+          outputTokensPerTask: 165826,
+        },
+        high: {
+          aaSlug: "gemini-helium-high",
+          outputTokensPerTask: 96988,
+        },
+        medium: {
+          aaSlug: "gemini-helium-medium",
+          outputTokensPerTask: 44277,
+        },
+        low: {
+          aaSlug: "gemini-helium-low",
+          outputTokensPerTask: 13916,
+        },
+        minimal: {
+          aaSlug: "gemini-helium-minimal",
+          outputTokensPerTask: 10838,
+        },
+      },
+    },
+    {
+      id: "mistral-5-0-flash",
+      label: "Mistral 5 Flash",
+      aliases: ["mistral-5-flash"],
+      aaSlug: "mistral-5-0-flash",
+      scores: {},
+      outputTokensPerTask: 135458,
+      efforts: {
+        max: {
+          aaSlug: "mistral-5-0-flash",
+          outputTokensPerTask: 135458,
+        },
+      },
+    },
+    {
+      id: "mistral-5-0-nano",
+      label: "Mistral 5 Nano",
+      aliases: ["mistral-5-nano"],
+      aaSlug: "mistral-5-0-nano",
+      scores: {},
+      outputTokensPerTask: 134369,
+      efforts: {
+        max: {
+          aaSlug: "mistral-5-0-nano",
+          outputTokensPerTask: 134369,
+        },
+      },
+    },
   ],
 };

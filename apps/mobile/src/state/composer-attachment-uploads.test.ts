@@ -305,6 +305,144 @@ function uploadState() {
   ];
 }
 
+it("does not upload the full-size original again when a photo moves from draft to outbox", async () => {
+  const originalFileUri = "file:///documents/t3-composer-attachments/full.png";
+  native.files.set(originalFileUri, Buffer.from("original"));
+  const original = {
+    name: "full.png",
+    mimeType: "image/png" as const,
+    sizeBytes: 8,
+    width: 4032,
+    height: 3024,
+  };
+  appAtomRegistry.set(drafts.composerDraftsAtom, {
+    [draftKey]: {
+      text: "Look at this",
+      attachments: [
+        { ...image, originalFileUri, original, sentSize: { width: 2000, height: 1500 } },
+      ],
+    },
+  });
+  await worker().settled();
+  expect(native.transfer).toHaveBeenCalledTimes(2);
+  const message = queuedMessage();
+  await enqueueThreadOutboxMessage(message);
+  const delivery = await prepareQueuedMessageAttachments(message, true);
+  expect(delivery).toMatchObject({
+    status: "ready",
+    prepared: { attachments: [{ id: "pending-1", original }] },
+  });
+  expect(native.transfer).toHaveBeenCalledTimes(2);
+  expect(message.attachments[0]).toMatchObject({ originalUploaded: true });
+});
+
+it("keeps both simultaneous photo receipts and an edit as ownership moves to the outbox", async () => {
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  for (const signal of [first, second]) {
+    native.transfer.mockImplementationOnce(async (uri, url, options) => {
+      signal.resolve();
+      await finish.promise;
+      if (options.signal.aborted) throw new Error("Cancelled");
+      native.server.set(url.split("/").at(-1)!, native.files.get(uri)!);
+      return { status: 204 };
+    });
+  }
+  const queue = worker();
+  // Add the second photo while the first transfer is running. Both
+  // receipts arrive together, after Send and a subsequent edit.
+  await first.promise;
+  appAtomRegistry.set(drafts.composerDraftsAtom, {
+    [draftKey]: {
+      text: "Compare",
+      attachments: [image, { ...image, id: "image-2", name: "second.png" }],
+    },
+  });
+  native.effects = [];
+  useComposerAttachmentUploadWorker();
+  native.effects[1]!();
+  await second.promise;
+  const message = queuedMessage();
+  await enqueueThreadOutboxMessage(message);
+  drafts.clearComposerDraftContent(draftKey);
+  native.effects = [];
+  useComposerAttachmentUploadWorker();
+  native.effects[1]!();
+  const sending = prepareQueuedMessageAttachments(message, true);
+  await threadOutboxManager.update({ ...message, text: "Use both photos" });
+  finish.resolve();
+  await queue.settled();
+  expect(await sending).toMatchObject({ status: "abandoned" });
+  const [edited] = appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom)[
+    draftKey
+  ]!;
+  expect(edited!.text).toBe("Use both photos");
+  const ready = await prepareQueuedMessageAttachments(edited!, true);
+  expect(ready.status).toBe("ready");
+  if (ready.status === "ready")
+    expect([...ready.prepared.pendingAttachmentIds].sort()).toEqual(["pending-1", "pending-2"]);
+  expect(native.transfer).toHaveBeenCalledTimes(2);
+  expect(native.deleted).toEqual([]);
+});
+
+it("cannot apply a late upload to a removed photo, a different computer or a deleted send", async () => {
+  const message = queuedMessage();
+  await enqueueThreadOutboxMessage(message);
+  const receipt = {
+    ...image,
+    uploadedAttachmentId: "pending-1",
+    uploadEnvironmentId: environmentId,
+  };
+  const retain = (upload = receipt) => threadOutboxManager.retainUpload(message.messageId, upload);
+  expect(await retain({ ...receipt, uploadEnvironmentId: EnvironmentId.make("elsewhere") })).toBe(
+    false,
+  );
+  await threadOutboxManager.update({ ...message, attachments: [] });
+  expect(await retain()).toBe(false);
+  await threadOutboxManager.remove(message);
+  expect(await retain()).toBe(false);
+  expect(
+    appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom)[draftKey],
+  ).toBeUndefined();
+});
+
+it("hands a running upload to Send when the composer clears", async () => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  native.transfer.mockImplementationOnce(async (uri, url, options) => {
+    started.resolve();
+    await finish.promise;
+    if (options.signal.aborted) throw new Error("Cancelled");
+    native.server.set(url.split("/").at(-1)!, native.files.get(uri)!);
+    return { status: 204 };
+  });
+  const queue = worker();
+  await started.promise;
+  const message = queuedMessage();
+  await enqueueThreadOutboxMessage(message);
+  drafts.clearComposerDraftContent(draftKey);
+  native.effects = [];
+  useComposerAttachmentUploadWorker();
+  native.effects[1]!();
+  const sending = prepareQueuedMessageAttachments(message, true);
+  finish.resolve();
+  await queue.settled();
+  const result = await sending;
+  // A flight completing during delivery can replace the queued revision.
+  const latest = appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom)[
+    draftKey
+  ]![0]!;
+  const ready =
+    result.status === "ready" ? result : await prepareQueuedMessageAttachments(latest, true);
+  expect(ready).toMatchObject({
+    status: "ready",
+    prepared: { pendingAttachmentIds: ["pending-1"] },
+  });
+  expect(native.transfer).toHaveBeenCalledTimes(1);
+  expect(native.deleted).toEqual([]);
+});
+
 it.each(["decode", "read", "write"] as const)(
   "keeps an accepted upload ready when the draft %s fails",
   async (fault) => {

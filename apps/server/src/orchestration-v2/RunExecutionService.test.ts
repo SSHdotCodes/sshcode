@@ -34,6 +34,7 @@ import * as Exit from "effect/Exit";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -135,6 +136,21 @@ it.effect("routes shared-runtime events only to their owning root run", () =>
       threadDisposition: "reusable",
     };
 
+    const acceptsFirst = RunExecutionService.makeProviderSnapshotFilter(first);
+    const acceptsSecond = RunExecutionService.makeProviderSnapshotFilter(second);
+    assert.isTrue(acceptsFirst(turnEvent));
+    assert.isTrue(acceptsFirst(messageEvent));
+    assert.isFalse(acceptsSecond(messageEvent));
+    assert.isTrue(
+      RunExecutionService.makeProviderSnapshotFilter(second, [first.threadId])(messageEvent),
+    );
+    assert.isTrue(acceptsFirst(terminalEvent));
+    assert.isTrue(
+      acceptsFirst({
+        ...messageEvent,
+        message: { ...messageEvent.message, threadId: second.threadId, runId: second.runId },
+      }),
+    );
     const firstInitial = RunExecutionService.makeProviderEventRoutingState({
       identity: first,
       providerTurnId: null,
@@ -1524,6 +1540,111 @@ it.effect.each(["failure", "interruption", "stale-attempt", "start-guard"] as co
         assert.equal(errorItem.payload.failure.code, "ServerSettingsError");
       }
     }),
+);
+
+it.effect("releases the event consumer when interruption hits during app-context startup", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:run-execution-stop-during-context");
+    const runId = RunId.make("run:run-execution-stop-during-context");
+    const attemptId = RunAttemptId.make("attempt:run-execution-stop-during-context");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const providerSessionId = ProviderSessionId.make("session:run-execution-stop-during-context");
+    const providerThreadId = ProviderThreadId.make(
+      "provider-thread:run-execution-stop-during-context",
+    );
+    const rootNodeId = NodeId.make("node:run-execution-stop-during-context");
+    const checkpointScope = {
+      id: CheckpointScopeId.make("checkpoint-scope:run-execution-stop-during-context"),
+    } as OrchestrationV2CheckpointScope;
+    const contextEntered = yield* Deferred.make<void>();
+    const subscriptionClosed = yield* Deferred.make<void>();
+    const providerStarts = yield* Ref.make(0);
+
+    const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(McpAppModelContext.McpAppModelContext)({
+            forThread: () =>
+              Deferred.succeed(contextEntered, undefined).pipe(Effect.andThen(Effect.never)),
+          }),
+          Layer.mock(CheckpointService.CheckpointServiceV2)({
+            captureBaseline: () => Effect.void,
+          }),
+          Layer.mock(EventSink.EventSinkV2)({}),
+          IdAllocator.layer,
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+            ingestNormalized: () => Effect.succeed([]),
+          }),
+          ServerSettings.layerTest(),
+          Layer.succeed(RunFinalizationService.RunFinalizationObserver, {
+            refresh: () => Effect.void,
+            refreshAfterTurn: () => Effect.void,
+          }),
+        ),
+      ),
+    );
+
+    const startupFiber = yield* Effect.gen(function* () {
+      const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+      yield* runExecution.startRootRun({
+        commandId: CommandId.make("command:run-execution-stop-during-context"),
+        appThread: { id: threadId } as OrchestrationV2AppThread,
+        providerSessionId,
+        session: {
+          events: Stream.never,
+          subscribeEvents: Effect.succeed({
+            events: Stream.never,
+            close: Deferred.succeed(subscriptionClosed, undefined).pipe(Effect.asVoid),
+          }),
+          startTurn: () => Ref.update(providerStarts, (count) => count + 1),
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        run: {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId,
+          status: "running",
+        } as OrchestrationV2Run,
+        rootNode: { id: rootNodeId, status: "running" } as OrchestrationV2ExecutionNode,
+        checkpointScope,
+        providerThread: {
+          id: providerThreadId,
+          driver,
+        } as OrchestrationV2ProviderThread,
+        attempt: {
+          id: attemptId,
+          providerTurnId: null,
+          status: "running",
+        } as OrchestrationV2RunAttempt,
+        attemptId,
+        providerTurnOrdinal: 1,
+        message: {
+          messageId: MessageId.make("message:run-execution-stop-during-context"),
+          text: "Stop while reading context.",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+          approvalPolicy: "never",
+          sandboxPolicy: {
+            type: "readOnly",
+            access: { type: "fullAccess" },
+            networkAccess: false,
+          },
+        },
+      });
+    }).pipe(Effect.provide(layerTest), Effect.forkChild({ startImmediately: true }));
+
+    yield* Deferred.await(contextEntered);
+    yield* Fiber.interrupt(startupFiber);
+    yield* Deferred.await(subscriptionClosed);
+    assert.equal(yield* Ref.get(providerStarts), 0);
+  }),
 );
 
 it.effect("ingests new member threads of an owned child after the root turn terminalizes", () =>

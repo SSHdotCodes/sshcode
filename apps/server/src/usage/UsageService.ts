@@ -26,6 +26,8 @@ import {
   USAGE_CONTRACT_VERSION,
   type ServerSettings as ServerSettingsValue,
   type UsageProviderKind,
+  type UsageContributors,
+  type UsageContributorsInput,
   type UsageSource,
   type UsagePricing,
   UsageSummary,
@@ -66,6 +68,11 @@ import type {
   UsageRecord,
 } from "@t3tools/provider-core/server/usage";
 import { claudeUsageFormat } from "../provider/Drivers/claudeUsage.ts";
+import {
+  aggregateContributors,
+  contributorSamples,
+  type ContributorTurn,
+} from "./usageContributors.ts";
 import { resolveModelAliases, UsageAggregator } from "./usageAggregation.ts";
 import { createUsageAttribution, type UsageAccountBinding } from "./usageAttribution.ts";
 import { claudeSidechain } from "./usageSessionDetails.ts";
@@ -202,6 +209,24 @@ const encodeRatesCache = Schema.encodeEffect(
 const ScanCacheJson = Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>);
 const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
 const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
+/** Keep identical responses within one file, and count moved copies only once. */
+function occurrenceKey(record: UsageRecord, occurrences: Map<string, number>) {
+  const key = encodeUsageRecordKey([
+    record.provider,
+    record.sessionId,
+    record.timestampMs,
+    record.model,
+    record.totals,
+  ]);
+  const occurrence = (occurrences.get(key) ?? 0) + 1;
+  occurrences.set(key, occurrence);
+  return key + ":" + occurrence;
+}
+
+const transcriptProviders = new Map<string, UsageProviderKind>(
+  transcriptReaders.map(({ driver, reader }) => [driver.driverKind, reader.provider]),
+);
+
 const CachedSource = Schema.Struct({ dir: Schema.String, volumeId: Schema.String });
 
 /**
@@ -260,6 +285,9 @@ const decodeCachedSources = Schema.decodeUnknownOption(
 export class UsageService extends Context.Service<
   UsageService,
   {
+    readonly readContributors: (
+      input: UsageContributorsInput,
+    ) => Effect.Effect<UsageContributors, UsageReadError>;
     readonly readSummary: (
       input: UsageSummaryInput,
       options?: { readonly preferCached?: boolean },
@@ -292,6 +320,15 @@ const EMPTY_PRICING: UsagePricing = {
 const layerTest = Layer.succeed(
   UsageService,
   UsageService.of({
+    readContributors: () =>
+      Effect.succeed({
+        readAt: "1970-01-01T00:00:00.000Z",
+        totalTokens: 0,
+        cachedTokens: 0,
+        subagentTokens: 0,
+        incompleteTurns: 0,
+        chats: [],
+      }),
     readSummary: (input) =>
       Effect.succeed({
         contractVersion: USAGE_CONTRACT_VERSION,
@@ -576,7 +613,7 @@ export const make = Effect.gen(function* () {
     const dirs: Array<TranscriptSource> = [];
     if (
       (yield* fileSystem.exists(warmDir).pipe(Effect.orElseSucceed(() => false))) ||
-      [...fileCache.keys()].some((file) => isWithinDirectory(file, warmDir))
+      fileCache.keys().some((file) => isWithinDirectory(file, warmDir))
     ) {
       dirs.push({
         provider: "claude",
@@ -588,23 +625,30 @@ export const make = Effect.gen(function* () {
         fileName: "usage.jsonl",
       });
     }
-    const seen = new Map<string, TranscriptSource>();
-    for (const { driver, reader } of transcriptReaders) {
-      const { provider, format } = reader;
-      const directories = yield* Effect.forEach(
-        yield* usageInstances(driver, settings),
-        (instance) =>
+    // Keep driver order for shared directories, even when a slower disk replies last.
+    const homes = yield* Effect.forEach(
+      transcriptReaders,
+      Effect.fnUntraced(function* ({ driver, reader }) {
+        const instances = yield* usageInstances(driver, settings);
+        return yield* Effect.forEach(instances, (instance) =>
           reader.directories(instance).pipe(
             Effect.map((directories) =>
               directories.map((directory) => ({
                 ...directory,
+                provider: reader.provider,
+                format: reader.format,
                 instanceId: instance.instanceId,
                 displayName: instance.displayName ?? driver.metadata.displayName,
               })),
             ),
           ),
-      );
-      for (const { dir: directory, fileName, instanceId, displayName } of directories.flat()) {
+        );
+      }),
+      { concurrency: TRANSCRIPT_DIR_CONCURRENCY },
+    );
+    const resolved = yield* Effect.forEach(
+      homes.flat(2),
+      Effect.fnUntraced(function* ({ dir: directory, provider, ...rest }) {
         const sourceKey = provider + "\0" + directory;
         const previous = sourceCache.get(sourceKey);
         // Keep canonical paths and source fingerprints stable after root cleanup,
@@ -613,7 +657,27 @@ export const make = Effect.gen(function* () {
           .realPath(directory)
           .pipe(Effect.orElseSucceed(() => previous?.dir ?? directory));
         const currentVolumeId = yield* Effect.promise(() => readDirectoryVolumeId(dir));
-        const hasRetainedHistory = fileCache
+        return { ...rest, provider, sourceKey, dir, currentVolumeId };
+      }),
+      { concurrency: TRANSCRIPT_DIR_CONCURRENCY },
+    );
+    const seen = new Map<string, TranscriptSource>();
+    for (const {
+      dir,
+      provider,
+      format,
+      fileName,
+      instanceId,
+      displayName,
+      sourceKey,
+      currentVolumeId,
+    } of resolved) {
+      const previous = sourceCache.get(sourceKey);
+      // Retained history matters only when an existing home moved to a new volume.
+      const hasRetainedHistory =
+        previous?.dir === dir &&
+        previous.volumeId !== currentVolumeId &&
+        fileCache
           .entries()
           .some(
             ([filePath, entry]) =>
@@ -622,34 +686,33 @@ export const make = Effect.gen(function* () {
               entry.records.length + entry.tailRecords.length > 0 &&
               isWithinDirectory(filePath, dir),
           );
-        // A recreated directory still reports the retained history under its old identity.
-        const volumeId =
-          previous?.dir === dir && (hasRetainedHistory || !currentVolumeId)
-            ? previous.volumeId || currentVolumeId
-            : currentVolumeId;
-        if (previous?.dir !== dir || previous.volumeId !== volumeId) {
-          sourceCache.set(sourceKey, { dir, volumeId });
-          cacheDirty = true;
-        }
-        const key = `${provider}\0${dir}`;
-        const shared = seen.get(key);
-        if (shared) {
-          shared.instanceIds.push(instanceId);
-          continue;
-        }
-        const source: TranscriptSource = {
-          instanceIds: [instanceId],
-          instanceId,
-          displayName,
-          provider,
-          format,
-          dir,
-          volumeId,
-          ...(fileName === undefined ? {} : { fileName }),
-        };
-        seen.set(key, source);
-        dirs.push(source);
+      // A recreated directory still reports the retained history under its old identity.
+      const volumeId =
+        previous?.dir === dir && (hasRetainedHistory || !currentVolumeId)
+          ? previous.volumeId || currentVolumeId
+          : currentVolumeId;
+      if (previous?.dir !== dir || previous.volumeId !== volumeId) {
+        sourceCache.set(sourceKey, { dir, volumeId });
+        cacheDirty = true;
       }
+      const key = `${provider}\0${dir}`;
+      const shared = seen.get(key);
+      if (shared) {
+        shared.instanceIds.push(instanceId);
+        continue;
+      }
+      const source: TranscriptSource = {
+        instanceIds: [instanceId],
+        instanceId,
+        displayName,
+        provider,
+        format,
+        dir,
+        volumeId,
+        ...(fileName === undefined ? {} : { fileName }),
+      };
+      seen.set(key, source);
+      dirs.push(source);
     }
     return dirs;
   });
@@ -1079,10 +1142,6 @@ export const make = Effect.gen(function* () {
     retentionCutoffMs: number,
     awaitRefresh: boolean,
   ) {
-    const dirs = yield* resolveTranscriptDirs(settings, retentionCutoffMs).pipe(
-      Effect.provideContext(readerContext),
-    );
-
     const scans = Effect.forEach(
       scanReaders,
       ({ driver, reader }) =>
@@ -1119,10 +1178,15 @@ export const make = Effect.gen(function* () {
     const readSemaphore = yield* Semaphore.make(TRANSCRIPT_READ_CONCURRENCY);
     const [transcripts, scanDirs] = yield* Effect.all(
       [
-        Effect.forEach(
-          dirs,
-          (dir) => scanTranscriptDir(dir, windowStartMs, retentionCutoffMs, readSemaphore),
-          { concurrency: TRANSCRIPT_DIR_CONCURRENCY },
+        resolveTranscriptDirs(settings, retentionCutoffMs).pipe(
+          Effect.provideContext(readerContext),
+          Effect.flatMap((dirs) =>
+            Effect.forEach(
+              dirs,
+              (dir) => scanTranscriptDir(dir, windowStartMs, retentionCutoffMs, readSemaphore),
+              { concurrency: TRANSCRIPT_DIR_CONCURRENCY },
+            ),
+          ),
         ),
         scans,
       ],
@@ -1355,16 +1419,7 @@ export const make = Effect.gen(function* () {
             // Match moved copies without collapsing repeated equal events
             // within one file (timestamps can have only second precision).
             // Only sessions seen in several files can have a copy to match.
-            const key = encodeUsageRecordKey([
-              record.provider,
-              record.sessionId,
-              record.timestampMs,
-              record.model,
-              record.totals,
-            ]);
-            const occurrence = (eventOccurrences.get(key) ?? 0) + 1;
-            eventOccurrences.set(key, occurrence);
-            usageRecord = { ...record, dedupeKey: key + ":" + occurrence };
+            usageRecord = { ...record, dedupeKey: occurrenceKey(record, eventOccurrences) };
           }
           // Only sessions contributing in-window count; the mtime slack can
           // admit boundary files whose records fall outside the range.
@@ -1648,16 +1703,7 @@ export const make = Effect.gen(function* () {
                       !shared.has(record.sessionId)
                     )
                       return record;
-                    const key = encodeUsageRecordKey([
-                      record.provider,
-                      record.sessionId,
-                      record.timestampMs,
-                      record.model,
-                      record.totals,
-                    ]);
-                    const occurrence = (occurrences.get(key) ?? 0) + 1;
-                    occurrences.set(key, occurrence);
-                    return { ...record, dedupeKey: key + ":" + occurrence };
+                    return { ...record, dedupeKey: occurrenceKey(record, occurrences) };
                   }),
                 };
               }),
@@ -1742,6 +1788,81 @@ export const make = Effect.gen(function* () {
   const awaitThreadRecordsRefreshed = Effect.suspend(() =>
     Fiber.awaitAll([...pendingThreadRecordRefreshes]),
   ).pipe(Effect.asVoid);
+  // Attribute each turn to the account used for that attempt. Reading plan
+  // activity must never trigger a transcript scan, login or pricing refresh.
+  const readContributors = Effect.fn("UsageService.readContributors")(function* (
+    input: UsageContributorsInput,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const day = 86_400_000;
+    const from = input.since === null ? now - 7 * day : Date.parse(input.since);
+    if (!Number.isFinite(from) || from > now || from < now - 32 * day) {
+      return yield* new UsageReadError({
+        reason: "invalidWindow",
+        detail: "Choose a current plan period.",
+      });
+    }
+    const since = DateTime.formatIso(DateTime.makeUnsafe(from));
+    const readAt = DateTime.formatIso(DateTime.makeUnsafe(now));
+    const rows = yield* sql<ContributorTurn>`
+      SELECT t.thread_id AS threadId, substr(c.title, 1, 120) AS title,
+        json_extract(c.payload_json, '$.lineage.relationshipToParent') IS 'subagent' AS subagent,
+        p.driver, t.started_at AS start, t.completed_at AS end,
+        coalesce(json_extract(t.payload_json, '$.nativeThreadRef.nativeId'),
+          json_extract(a.payload_json, '$.nativeThreadId'),
+          json_extract(p.payload_json, '$.nativeThreadRef.nativeId')) AS sessionId,
+        json_extract(t.payload_json, '$.turnTokenUsage.usageStatus') IS 'complete' AS complete,
+        coalesce(json_extract(t.payload_json, '$.turnTokenUsage.inputTokens'), 0)
+          + coalesce(json_extract(t.payload_json, '$.turnTokenUsage.outputTokens'), 0) AS tokens,
+        coalesce(json_extract(t.payload_json, '$.turnTokenUsage.cachedInputTokens'), 0) AS cached,
+        coalesce(json_extract(t.payload_json, '$.turnTokenUsage.outputTokens'), 0) AS output
+      FROM orchestration_v2_projection_provider_turns t
+      JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = t.provider_thread_id
+      JOIN orchestration_v2_projection_threads c ON c.thread_id = t.thread_id
+      LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id
+      WHERE (t.completed_at BETWEEN ${since} AND ${readAt}
+        OR (t.completed_at IS NULL AND t.status = 'running' AND t.started_at <= ${readAt}))
+        AND c.deleted_at IS NULL
+        AND coalesce(a.provider_instance_id, p.provider_instance_id) IN ${sql.in(input.instanceIds)}
+    `.pipe(
+      NodeSqliteClient.readOnly,
+      Effect.mapError(
+        (cause) =>
+          new UsageReadError({
+            reason: "scanFailed",
+            detail: "Could not read plan activity.",
+            cause,
+          }),
+      ),
+    );
+    const activity = contributorSamples(rows, from, now, transcriptProviders);
+    const oldestUseful = activity.oldestUseful;
+    if (oldestUseful !== undefined) {
+      yield* withCorpusUse(
+        Effect.gen(function* () {
+          yield* ensureScanCacheLoaded;
+          const seen = new Set<string>();
+          for (const file of fileCache.values()) {
+            if (file.mtimeMs < oldestUseful) continue;
+            const occurrences = new Map<string, number>();
+            const unique = (record: UsageRecord) => {
+              const key =
+                record.dedupeKey === null
+                  ? occurrenceKey(record, occurrences)
+                  : encodeUsageRecordKey([record.provider, record.sessionId, record.dedupeKey]);
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            };
+            activity.collect(file.provider, file.records, unique);
+            activity.collect(file.provider, file.tailRecords, unique);
+          }
+        }),
+      );
+    }
+    return aggregateContributors(rows, activity, since, readAt);
+  });
+
   /** In-memory corpus residency counts for memory-release tests. */
   const inMemoryCorpusStats = Effect.sync(() => ({
     cachedFiles: fileCache.size,
@@ -1749,6 +1870,7 @@ export const make = Effect.gen(function* () {
   }));
   return {
     readSummary,
+    readContributors,
     readThreadRecords,
     refreshRates,
     threadUsageCacheVersion: Effect.sync(() => threadUsageVersion),

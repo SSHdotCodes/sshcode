@@ -469,6 +469,57 @@ it.effect("gives a waiting read the reader before a loop of reads takes it back"
   ),
 );
 
+it.effect("reuses a worker query with different bindings and row formats", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      const query = (name: string) => sql`SELECT name FROM entries WHERE name = ${name}`;
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            assert.deepEqual(yield* query("first"), [{ name: "first" }]);
+            assert.deepEqual(yield* query("missing").values, []);
+            assert.deepEqual(yield* query("first").values, [["first"]]);
+            assert.deepEqual(yield* query("first"), [{ name: "first" }]);
+          }),
+        )
+        .pipe(SqliteClient.readOnly);
+    }),
+  ),
+);
+
+it.effect("skips a canceled query before its first SQLite step and keeps the reader usable", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      const reads = Effect.gen(function* () {
+        const worker = startedWorkers.at(-1)!;
+        // Hold delivery until the requester cancels. Stepping the query would raise integer overflow.
+        const send = worker.postMessage.bind(worker);
+        const posted = yield* Deferred.make<unknown>();
+        const intercept = vi.spyOn(worker, "postMessage").mockImplementationOnce((message) => {
+          Deferred.doneUnsafe(posted, Effect.succeed(message));
+        });
+        const queued = yield* Effect.forkChild(sql`SELECT abs(-9223372036854775808)`);
+        const message = yield* Deferred.await(posted);
+        intercept.mockRestore();
+        yield* Fiber.interrupt(queued);
+        const replies: number[] = [];
+        const record = (reply: { rows?: readonly unknown[] }) =>
+          replies.push(reply.rows?.length ?? -1);
+        worker.prependListener("message", record);
+        send(message);
+        const count = yield* countEntries(sql).pipe(
+          Effect.ensuring(Effect.sync(() => worker.off("message", record))),
+        );
+        assert.deepEqual(replies, [0, 1]);
+        assert.equal(count, 1);
+      });
+      yield* sql.withTransaction(reads).pipe(SqliteClient.readOnly);
+      yield* sql`INSERT INTO entries VALUES ('second')`;
+      assert.equal(yield* sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly), 2);
+    }),
+  ),
+);
+
 it.effect("runs concurrent read-only transactions in parallel across lazy reader workers", () =>
   withReaderClient((sql) =>
     Effect.gen(function* () {

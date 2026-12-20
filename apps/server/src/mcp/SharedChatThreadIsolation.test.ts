@@ -13,6 +13,7 @@ import {
   ProviderTurnId,
   ScheduledTaskId,
   ThreadId,
+  ThreadModelUpdateResult,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type ScheduledTask,
@@ -25,18 +26,22 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
 import { isChatLinkedForBot } from "../bots/botsRuntime.ts";
+import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { layerFixed as layerRemoteLinksFixed } from "../link/RemoteLinksSwitch.ts";
 import * as MonitorService from "../monitors/MonitorService.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -44,11 +49,14 @@ import * as RemoteLinkService from "../orchestration-v2/RemoteLinkService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
+import { taskReference } from "../orchestration-v2/taskReference.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { makeMemoryRemoteLinkTransport } from "../orchestration-v2/testkit/RemoteLinkTransport.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import { mapCodexModelCapabilities } from "../provider/CodexProvider.ts";
+import { resolveTurnModelSelection } from "../provider/harnessDefaults.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
@@ -112,6 +120,7 @@ const catalog: ReadonlyArray<ServerProvider> = [
 ];
 
 const decodeDelegateResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeModelResult = Schema.decodeUnknownEffect(ThreadModelUpdateResult);
 
 function makeLiveAdapter(): ProviderAdapter.ProviderAdapterV2["Service"] {
   const driver = ProviderDriverKind.make("codex");
@@ -214,7 +223,7 @@ function makeLiveAdapter(): ProviderAdapter.ProviderAdapterV2["Service"] {
   };
 }
 
-const makeHarness = Effect.fnUntraced(function* () {
+const makeHarness = Effect.fnUntraced(function* (providers = catalog) {
   const cwd = yield* checkpointWorkspace("sec14-isolation");
 
   const adapter = makeLiveAdapter();
@@ -384,7 +393,7 @@ const makeHarness = Effect.fnUntraced(function* () {
     Layer.provideMerge(McpServer.McpServer.layer),
     Layer.provideMerge(layerOrchestration),
     Layer.provide(layerRegistry),
-    Layer.provide(ProviderRegistryMock.layer(catalog)),
+    Layer.provide(ProviderRegistryMock.layer(providers)),
     Layer.provide(layerSettings),
     Layer.provide(
       Layer.mock(ScheduledTaskService.ScheduledTaskService)({
@@ -442,7 +451,7 @@ const makeHarness = Effect.fnUntraced(function* () {
           }),
       }),
     ),
-    Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+    Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined })),
     Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
     Layer.provide(
       Layer.mock(ProjectService.ProjectService)({
@@ -453,8 +462,8 @@ const makeHarness = Effect.fnUntraced(function* () {
           ) as never,
       }),
     ),
-    Layer.provide(ServerConfig.layerTest(cwd, { prefix: "t3-sec14-" })),
-    Layer.provide(NodeServices.layer),
+    Layer.provideMerge(ServerConfig.layerTest(cwd, { prefix: "t3-sec14-" })),
+    Layer.provideMerge(NodeServices.layer),
   );
 
   const layerToolkits = Layer.mergeAll(
@@ -486,6 +495,299 @@ function scopeFor(threadId: ThreadId): McpInvocationContext.McpInvocationScope {
 }
 
 describe("SEC-14: linked chats stay inside their own thread tree", () => {
+  it.live(
+    "set_model only lets the actual lead edit without an explicit request and preserves the running selection",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const options = [
+            { id: "reasoningEffort", value: "persistent" },
+            { id: "serviceTier", value: "fast" },
+          ];
+          const capabilities = mapCodexModelCapabilities({
+            additionalSpeedTiers: ["fast"],
+            defaultReasoningEffort: "medium",
+            defaultServiceTier: null,
+            description: "Test model",
+            displayName: "Codex",
+            hidden: false,
+            id: selection.model,
+            isDefault: true,
+            model: selection.model,
+            serviceTiers: [],
+            supportedReasoningEfforts: [
+              { description: "Medium", reasoningEffort: "medium" },
+              { description: "Persistent", reasoningEffort: "persistent" },
+              { description: "Extra High", reasoningEffort: "xhigh" },
+            ],
+          });
+          const providers = [
+            {
+              ...catalog[0]!,
+              models: [
+                { ...catalog[0]!.models[0]!, capabilities },
+                { slug: "astra", name: "Astra", isCustom: false, capabilities },
+                {
+                  slug: "gone",
+                  name: "Gone",
+                  isCustom: false,
+                  capabilities,
+                  unavailableReason: "Removed",
+                },
+                { slug: "fixed", name: "Fixed", isCustom: false, capabilities: null },
+              ],
+            },
+          ];
+          const harness = yield* makeHarness(providers);
+          yield* Effect.gen(function* () {
+            const server = yield* McpServer.McpServer;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            for (const threadId of [ownUnsharedId, privateSameProjectId]) {
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make("create:" + threadId),
+                threadId,
+                title: "Mac Lead",
+                projectId: projectA,
+                modelSelection: { ...selection, options },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                createdBy: "user",
+                creationSource: "web",
+                branch: null,
+                worktreePath: harness.cwd,
+              });
+            }
+            const running = (threadId: ThreadId) =>
+              orchestrator
+                .streamStoredEventsFrom({
+                  threadId,
+                  afterSequence: 0,
+                  eventType: "run.updated",
+                })
+                .pipe(
+                  Stream.filter(
+                    ({ event }) =>
+                      event.type === "run.updated" && event.payload.status === "running",
+                  ),
+                  Stream.take(1),
+                  Stream.runDrain,
+                );
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("active"),
+              messageId: MessageId.make("active"),
+              threadId: ownUnsharedId,
+              text: "Test.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* running(ownUnsharedId);
+            const call = (
+              caller: ThreadId | McpInvocationContext.McpInvocationScope,
+              name: string,
+              args: Record<string, unknown>,
+            ) =>
+              server
+                .callTool({ name, arguments: args })
+                .pipe(
+                  Effect.provideService(McpSchema.McpServerClient, client),
+                  Effect.provideService(
+                    McpInvocationContext.McpInvocationContext,
+                    typeof caller === "string" ? scopeFor(caller) : caller,
+                  ),
+                );
+            const delegate = (key: string) =>
+              Effect.gen(function* () {
+                const response = yield* call(ownUnsharedId, "delegate_task", {
+                  task: "Mac Lead",
+                  clientRequestId: key,
+                  target: { model: selection.model, providerInstanceId: instanceId, options },
+                });
+                return yield* decodeDelegateResult(response.structuredContent);
+              });
+            const child = yield* delegate("model-child");
+            const sibling = yield* delegate("model-sibling");
+            const tasks = (yield* orchestrator.getThreadProjection(ownUnsharedId)).subagents;
+            const childId = tasks.find(
+              (task) => taskReference(task.id) === child.taskId,
+            )!.childThreadId!;
+            const siblingId = tasks.find(
+              (task) => taskReference(task.id) === sibling.taskId,
+            )!.childThreadId!;
+            yield* running(childId);
+            const level = { options: { reasoningEffort: "xhigh" } };
+            const update = (
+              caller: ThreadId,
+              threadId: string,
+              target: object,
+              clientRequestId?: string,
+            ) =>
+              call(caller, "t3_thread_update", {
+                action: "set_model",
+                threadId,
+                target,
+                clientRequestId,
+              });
+            const before = yield* orchestrator.getThreadProjection(childId);
+            const edited = yield* decodeModelResult(
+              (yield* update(ownUnsharedId, child.taskId, level, "change")).structuredContent,
+            );
+            expect(edited).toMatchObject({
+              action: "set_model",
+              threadId: childId,
+              changed: true,
+              applies: "next_turn",
+              notice: "Level changed to Extra High by its lead",
+              modelSelection: {
+                ...selection,
+                options: [options[1], { id: "reasoningEffort", value: "xhigh" }],
+              },
+            });
+            // The stored explicit level overrides the harness default on this chat only.
+            const defaults = {
+              harnesses: { [instanceId]: { options: { reasoningEffort: "persistent" } } },
+            };
+            expect(resolveTurnModelSelection(edited.modelSelection, providers, defaults)).toEqual(
+              edited.modelSelection,
+            );
+            expect(resolveTurnModelSelection(selection, providers, defaults).options).toEqual([
+              options[0],
+            ]);
+            const again = yield* decodeModelResult(
+              (yield* update(ownUnsharedId, childId, level, "change")).structuredContent,
+            );
+            expect(again).toMatchObject({ changed: false, sequence: edited.sequence });
+            expect(
+              (yield* decodeModelResult(
+                (yield* update(ownUnsharedId, childId, level, "no-change")).structuredContent,
+              )).changed,
+            ).toBe(false);
+            const after = yield* orchestrator.getThreadProjection(childId);
+            expect(after.runs.map((run) => run.modelSelection)).toEqual(
+              before.runs.map((run) => run.modelSelection),
+            );
+            expect(after.messages).toEqual(before.messages);
+            expect(after.turnItems.filter((item) => item.type === "system_notice")).toHaveLength(1);
+            for (const [caller, target] of [
+              [childId, siblingId],
+              [childId, ownUnsharedId],
+              [ownUnsharedId, privateSameProjectId],
+              [ownUnsharedId, ownUnsharedId],
+            ] as const) {
+              expect(declaredFailure(yield* update(caller, target, level))).toMatchObject({
+                code: "capability_denied",
+              });
+            }
+            for (const access of ["read-only", "approval-required"] as const) {
+              const result = yield* call(
+                {
+                  ...scopeFor(ownUnsharedId),
+                  thread: undefined,
+                  client: { sessionId: "limited-session", label: "Limited agent", access },
+                },
+                "t3_thread_update",
+                {
+                  action: "set_model",
+                  threadId: privateSameProjectId,
+                  target: { ...level, userNamedModel: true },
+                },
+              );
+              expect(declaredFailure(result)).toBeDefined();
+            }
+            for (const target of [
+              { model: "unknown" },
+              { model: "gone" },
+              { model: "fixed", ...level },
+              { providerInstanceId: "other", model: "astra" },
+              { driverKind: "claudeAgent", ...level },
+              { options: { reasoningEffort: "invented" } },
+              { options: { serviceTier: true } },
+              { options: { wrong: "xhigh" } },
+              { options: [options[0], options[0]] },
+            ]) {
+              expect(
+                declaredFailure(
+                  yield* update(ownUnsharedId, privateSameProjectId, {
+                    ...target,
+                    userNamedModel: true,
+                  }),
+                ),
+              ).toBeDefined();
+            }
+            for (const extra of [
+              { modelPick: { model: "astra", pickedAt: 123 } },
+              {
+                target: {
+                  ...level,
+                  userNamedModel: true,
+                  modelPick: { model: "astra", pickedAt: 123 },
+                },
+              },
+              { switchNow: true },
+            ]) {
+              const refused = yield* call(ownUnsharedId, "t3_thread_update", {
+                action: "set_model",
+                threadId: privateSameProjectId,
+                target: { ...level, userNamedModel: true },
+                ...extra,
+              }).pipe(Effect.flip);
+              expect(refused.message).toContain("Expected no excess property");
+            }
+            const requested = yield* decodeModelResult(
+              (yield* update(ownUnsharedId, privateSameProjectId, {
+                model: "astra",
+                ...level,
+                userNamedModel: true,
+              })).structuredContent,
+            );
+            expect(requested).toMatchObject({
+              changed: true,
+              modelSelection: { instanceId, model: "astra" },
+              notice:
+                "Model changed to Astra · Level changed to Extra High by “Mac Lead” at your request",
+            });
+            const quiet = yield* orchestrator.getThreadProjection(privateSameProjectId);
+            expect(quiet.runs).toHaveLength(0);
+            expect(quiet.messages).toHaveLength(0);
+            expect(quiet.turnItems).toHaveLength(1);
+            expect(quiet.turnItems[0]).toMatchObject({
+              type: "system_notice",
+              message: requested.notice,
+            });
+            const modelOnly = yield* decodeModelResult(
+              (yield* update(ownUnsharedId, privateSameProjectId, {
+                model: "fixed",
+                userNamedModel: true,
+              })).structuredContent,
+            );
+            expect(modelOnly.modelSelection).toEqual({ instanceId, model: "fixed" });
+            expect(modelOnly.notice).toBe("Model changed to Fixed by “Mac Lead” at your request");
+            const idle = yield* orchestrator.getThreadProjection(privateSameProjectId);
+            expect(idle.turnItems).toHaveLength(2);
+            expect(idle.runs).toHaveLength(0);
+            expect(idle.thread.updatedAt).toEqual(quiet.thread.updatedAt);
+            yield* orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make("later-pick"),
+              threadId: childId,
+              modelSelection: selection,
+            });
+            const retry = yield* decodeModelResult(
+              (yield* update(ownUnsharedId, childId, level, "change")).structuredContent,
+            );
+            expect(retry).toMatchObject({ changed: false, modelSelection: selection });
+            expect(
+              (yield* orchestrator.getThreadProjection(childId)).thread.modelSelection,
+            ).toEqual(selection);
+          }).pipe(Effect.provide(harness.layerToolkits));
+        }),
+      ),
+    30000,
+  );
+
   it.live(
     "isolates locally and remotely linked chats from other chats and bots while keeping link peers working",
     () =>
@@ -625,6 +927,21 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
               ),
             ).toBeUndefined();
 
+            for (const [caller, threadId] of [
+              [linkedLeftId, linkedRightId],
+              [linkedLeftId, `[${shortLinkId(linkedRightId)}]`],
+              [remoteLinkedId, `link:${remoteId}`],
+            ] as const) {
+              expect(
+                declaredFailure(
+                  yield* invoke(caller, "t3_thread_update", {
+                    action: "set_model",
+                    threadId,
+                    target: { model: selection.model, userNamedModel: true },
+                  }),
+                ),
+              ).toMatchObject({ code: "capability_denied" });
+            }
             // Remotely linked chat keeps messaging its remote peer via link:<uuid>.
             const remoteSend = yield* invoke(remoteLinkedId, "t3_thread_send", {
               threadId: `link:${remoteId}`,
@@ -1567,6 +1884,220 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
                 ),
               ).toBeUndefined();
             }
+          }).pipe(Effect.provide(harness.layerToolkits));
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "allows an unshared lead's delegate_task to attach loose and subfolder brief files while refusing guest-shared callers and unrelated chat attachments",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness();
+          yield* Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+            const server = yield* McpServer.McpServer;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const links = yield* EventSink.EventSinkV2;
+
+            for (const threadId of [
+              ownUnsharedId,
+              sharedRootId,
+              linkedRightId,
+              privateSameProjectId,
+            ]) {
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make(`create:att:${threadId}`),
+                threadId,
+                title: `Thread ${threadId}`,
+                projectId: projectA,
+                modelSelection: selection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                createdBy: "user",
+                creationSource: "web",
+                branch: null,
+                worktreePath: harness.cwd,
+              });
+            }
+
+            yield* links.commandThreadLink({
+              action: "link",
+              commandId: CommandId.make("sec14-att-link-shared-root"),
+              threadId: sharedRootId,
+              peerThreadId: linkedRightId,
+              workspaceThreadId: sharedRootId,
+            });
+
+            for (const threadId of [ownUnsharedId, sharedRootId, privateSameProjectId]) {
+              const waitRunning = yield* orchestrator
+                .streamStoredEventsFrom({
+                  threadId,
+                  afterSequence: 0,
+                  eventType: "run.updated",
+                })
+                .pipe(
+                  Stream.filter(
+                    ({ event }) =>
+                      event.type === "run.updated" && event.payload.status === "running",
+                  ),
+                  Stream.take(1),
+                  Stream.runDrain,
+                  Effect.forkScoped,
+                );
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`msg:att:${threadId}`),
+                threadId,
+                messageId: MessageId.make(`m:att:${threadId}`),
+                text: "Start turn",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "start_immediately" },
+              });
+              yield* Fiber.join(waitRunning);
+            }
+
+            const subfolderBriefDir = path.join(attachmentsDir, "push-1219");
+            const subfolderBrief = path.join(subfolderBriefDir, "RULES.md");
+            const looseBrief = path.join(attachmentsDir, "push-1206-RULES.md");
+            const uuid = "66666666-6666-4666-8666-666666666666";
+            const unrelatedSegment = toSafeThreadAttachmentSegment(privateSameProjectId)!;
+            const unrelatedPng = path.join(attachmentsDir, `${unrelatedSegment}-${uuid}.png`);
+            const sharedOwnSegment = toSafeThreadAttachmentSegment(sharedRootId)!;
+            const sharedOwnPng = path.join(attachmentsDir, `${sharedOwnSegment}-${uuid}.png`);
+            const workspaceNote = path.join(harness.cwd, "workspace-note.md");
+            const tinyPng = Buffer.from(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+              "base64",
+            );
+
+            yield* fs.makeDirectory(subfolderBriefDir, { recursive: true });
+            yield* fs.writeFileString(subfolderBrief, "# Subfolder brief\n");
+            yield* fs.writeFileString(looseBrief, "# Loose brief\n");
+            yield* fs.writeFile(unrelatedPng, tinyPng);
+            yield* fs.writeFile(sharedOwnPng, tinyPng);
+            yield* fs.writeFileString(workspaceNote, "# Workspace note\n");
+
+            const invoke = (callerId: ThreadId, name: string, args: Record<string, unknown>) =>
+              server
+                .callTool({ name, arguments: args })
+                .pipe(
+                  Effect.provideService(
+                    McpInvocationContext.McpInvocationContext,
+                    scopeFor(callerId),
+                  ),
+                  Effect.provideService(McpSchema.McpServerClient, client),
+                );
+
+            // 1. Unshared lead's delegate_task attaching attachments/push-1219/RULES.md and attachments/push-1206-RULES.md succeeds.
+            const leadDelegated = yield* invoke(ownUnsharedId, "delegate_task", {
+              clientRequestId: "lead-brief-files",
+              task: "Follow the attached rules.",
+              isolation: "shared",
+              mode: "async",
+              attachmentPaths: [subfolderBrief, looseBrief],
+            });
+            expect(declaredFailure(leadDelegated)).toBeUndefined();
+            expect(leadDelegated.isError).toBe(false);
+            const decodedLead = yield* decodeDelegateResult(leadDelegated.structuredContent).pipe(
+              Effect.orDie,
+            );
+            const leadAfter = yield* orchestrator.getThreadProjection(ownUnsharedId);
+            const leadChildId = leadAfter.subagents.find(
+              (sub) => taskReference(sub.id) === decodedLead.taskId,
+            )!.childThreadId!;
+            const childProjection = yield* orchestrator.getThreadProjection(leadChildId);
+            expect(childProjection.messages[0]?.attachments.map((a) => a.name)).toEqual([
+              "RULES.md",
+              "push-1206-RULES.md",
+            ]);
+
+            // 2. Unshared lead attaching another unrelated chat's <threadSegment>-<uuid>.png is refused.
+            const leadUnrelated = yield* invoke(ownUnsharedId, "delegate_task", {
+              clientRequestId: "lead-unrelated-att",
+              task: "Should fail.",
+              isolation: "shared",
+              mode: "async",
+              attachmentPaths: [unrelatedPng],
+            });
+            expect(declaredFailure(leadUnrelated)).toMatchObject({ code: "invalid_request" });
+
+            // 3. Guest-shared caller attaching the same brief files or unrelated chat attachment is refused.
+            for (const [idx, forbidden] of [subfolderBrief, looseBrief, unrelatedPng].entries()) {
+              const sharedDenied = yield* invoke(sharedRootId, "delegate_task", {
+                clientRequestId: `shared-denied-${idx}`,
+                task: "Should fail.",
+                isolation: "shared",
+                mode: "async",
+                attachmentPaths: [forbidden],
+              });
+              expect(declaredFailure(sharedDenied), forbidden).toMatchObject({
+                code: "invalid_request",
+              });
+            }
+
+            // 4. Guest-shared caller can still attach its own workspace file and its own <threadSegment>-<uuid>.png.
+            const sharedOwnAllowed = yield* invoke(sharedRootId, "delegate_task", {
+              clientRequestId: "shared-own-allowed",
+              task: "Read own files.",
+              isolation: "shared",
+              mode: "async",
+              attachmentPaths: [workspaceNote, sharedOwnPng],
+            });
+            expect(declaredFailure(sharedOwnAllowed)).toBeUndefined();
+            expect(sharedOwnAllowed.isError).toBe(false);
+
+            // 5. t3_thread_send matches the same rule for unshared lead vs guest-shared caller.
+            const leadSendOk = yield* invoke(ownUnsharedId, "t3_thread_send", {
+              clientRequestId: "lead-send-briefs",
+              threadId: leadChildId,
+              mode: "queue",
+              message: "Updated rules.",
+              attachmentPaths: [subfolderBrief, looseBrief],
+            });
+            expect(declaredFailure(leadSendOk)).toBeUndefined();
+            expect(leadSendOk.isError).toBe(false);
+
+            const leadSendUnrelated = yield* invoke(ownUnsharedId, "t3_thread_send", {
+              clientRequestId: "lead-send-unrelated",
+              threadId: leadChildId,
+              mode: "queue",
+              message: "Should fail.",
+              attachmentPaths: [unrelatedPng],
+            });
+            expect(declaredFailure(leadSendUnrelated)).toMatchObject({ code: "invalid_request" });
+
+            const decodedShared = yield* decodeDelegateResult(
+              sharedOwnAllowed.structuredContent,
+            ).pipe(Effect.orDie);
+            const sharedAfter = yield* orchestrator.getThreadProjection(sharedRootId);
+            const sharedChildId = sharedAfter.subagents.find(
+              (sub) => taskReference(sub.id) === decodedShared.taskId,
+            )!.childThreadId!;
+            for (const [idx, forbidden] of [subfolderBrief, looseBrief, unrelatedPng].entries()) {
+              const sharedSendDenied = yield* invoke(sharedRootId, "t3_thread_send", {
+                clientRequestId: `shared-send-denied-${idx}`,
+                threadId: sharedChildId,
+                mode: "queue",
+                message: "Should fail.",
+                attachmentPaths: [forbidden],
+              });
+              expect(declaredFailure(sharedSendDenied), forbidden).toMatchObject({
+                code: "invalid_request",
+              });
+            }
+
+            yield* Effect.forEach([looseBrief, unrelatedPng, sharedOwnPng, workspaceNote], (file) =>
+              fs.remove(file, { force: true }),
+            );
+            yield* fs.remove(subfolderBriefDir, { recursive: true, force: true });
           }).pipe(Effect.provide(harness.layerToolkits));
         }),
       ),

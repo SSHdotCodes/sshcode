@@ -8,6 +8,7 @@ import {
   markPostSplashReady,
   settleLaunchSplashHomeRows,
   splashCanHide,
+  useLaunchHomeRoutePainted,
   useLaunchNonHomeRoutePainted,
   useLaunchSplashHomeBootSnapshotRowsRendered,
   useLaunchSplashHomeRowsPending,
@@ -30,6 +31,7 @@ export function NavigationStartup(props: {
   const homeRowsPending = useLaunchSplashHomeRowsPending();
   const bootSnapshotRowsRendered = useLaunchSplashHomeBootSnapshotRowsRendered();
   const nonHomeRoutePainted = useLaunchNonHomeRoutePainted();
+  const homeRoutePainted = useLaunchHomeRoutePainted();
 
   useEffect(() => {
     const timer = setTimeout(() => setWaitEnded(true), SPLASH_WAIT_TIMEOUT_MS);
@@ -48,6 +50,7 @@ export function NavigationStartup(props: {
     const readyToHide = splashCanHide({
       preferencesReady: props.appearanceReady,
       ...(props.navigationReady !== undefined ? { navigationReady: props.navigationReady } : {}),
+      routePainted: homeRoutePainted || nonHomeRoutePainted,
       shellCachesRead,
       homeRowsPending: homeRowsPending || launchSplashHomeRowsPending(),
       waitEnded,
@@ -67,6 +70,7 @@ export function NavigationStartup(props: {
     return () => clearTimeout(idleTimer);
   }, [
     bootSnapshotRowsRendered,
+    homeRoutePainted,
     homeRowsPending,
     nonHomeRoutePainted,
     props.appearanceReady,

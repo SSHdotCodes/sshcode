@@ -112,6 +112,7 @@ import * as WorkingThreadsHttp from "./orchestration-v2/WorkingThreadsHttp.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as MergeTaskMcpService from "./mcp/MergeTaskMcpService.ts";
 import * as AgentTokenCost from "./provider/AgentTokenCost.ts";
+import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as AgentToolPolicy from "./mcp/AgentToolPolicy.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as QaSandbox from "./preview/QaSandbox.ts";
@@ -211,7 +212,6 @@ import * as DesktopAppUpdate from "./desktopUpdate/DesktopAppUpdate.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
-import * as BusyChats from "./process/busyChats.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as DesktopTelemetryReceiver from "./resourceTelemetry/DesktopTelemetryReceiver.ts";
@@ -232,6 +232,8 @@ import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ResourceCleanupService from "./orchestration-v2/ResourceCleanupService.ts";
 import * as ThreadLinkFiles from "./orchestration-v2/ThreadLinkFiles.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
+import { OrchestratorV2 } from "./orchestration-v2/Orchestrator.ts";
+import * as BackgroundCompactionService from "./orchestration-v2/BackgroundCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
 import * as OverviewStatus from "./overview/OverviewStatus.ts";
@@ -243,6 +245,7 @@ import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { disableTailscaleServe, ensureTailscaleServe } from "@t3tools/tailscale";
+import { loadTrustedOwnerKeys } from "./auth/TrustedOwnerKeys.ts";
 import * as ServerActivation from "./serverActivation.ts";
 
 // MCP handoff thread IDs include escaped provenance and can exceed find-my-way's
@@ -333,7 +336,6 @@ const layerUsage = UsageService.layer.pipe(
 
 const layerResourceDiagnostics = Layer.mergeAll(
   HostResources.layer,
-  BusyChats.layer,
   layerResourceTelemetry,
   ProcessDiagnostics.layer.pipe(Layer.provide(layerResourceTelemetry)),
   ProcessResourceMonitor.layer.pipe(Layer.provide(layerResourceTelemetry)),
@@ -354,6 +356,7 @@ const layerHttpServer = Layer.unwrap(
     // A socket-activated server keeps its configured port for everything it advertises,
     // but accepts on the socket systemd already bound.
     const fd = systemdListenFd(env, process.pid);
+    loadTrustedOwnerKeys(`${config.stateDir}/trusted-owner-keys.json`);
     return NodeHttpServer.layer(
       // Clients reconnect the moment the port opens, before the routes attach.
       () =>
@@ -606,6 +609,14 @@ const layerThreadSettlementWorker = Layer.effectDiscard(
   ThreadSettlementService.make.pipe(Effect.flatMap((service) => service.start())),
 ).pipe(Layer.provide(layerPullRequestService), Layer.provide(ProjectionStoreV2.layer));
 
+const layerBackgroundCompactionWorker = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const orchestrator = yield* OrchestratorV2;
+    const service = yield* BackgroundCompactionService.make;
+    yield* service.start(orchestrator.streamDomainEvents);
+  }),
+).pipe(Layer.provide(ProjectionStoreV2.layer));
+
 const layerThreadPullRequestWorker = Layer.effectDiscard(
   ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start())),
 ).pipe(Layer.provide(layerPullRequestService));
@@ -735,7 +746,14 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(layerSourceControlProviderRegistry),
   Layer.provideMerge(layerGit),
   Layer.provideMerge(layerVcs),
-  Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
+  // Git, the setup runner and other layers above build the shared event sink first, and the sink
+  // reads this service when built: under the no-op default it never learns of chats created
+  // after startup, so deleting a moved chat's original removes files its copy still shows.
+  Layer.provideMerge(
+    ResourceCleanupService.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
+    ),
+  ),
   Layer.provideMerge(layerPersistence),
   // File-backed preferences stream changes from the server state directory.
   Layer.provideMerge(
@@ -746,7 +764,11 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       HarnessDefaultsService.layer,
     ),
   ),
-  Layer.provideMerge(ProviderRegistry.layer),
+  Layer.provideMerge(
+    ProviderRegistry.layer.pipe(
+      Layer.provide(ProjectionStoreV2.layer.pipe(Layer.provide(layerPersistence))),
+    ),
+  ),
   // The instance registry is the new routing keystone — text generation,
   // adapter lookup, and runtime ingestion all resolve `ProviderInstanceId`
   // through this layer. Built-in drivers come from `BUILT_IN_DRIVERS`;
@@ -762,7 +784,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.mergeAll(
       BoxFaces.layer,
       ChatTabs.layer,
-      AutoModelFeedback.layer,
+      AutoModelFeedback.layer.pipe(Layer.provide(layerPersistence)),
       ChatControls.layer,
       ScheduledTaskShells.layer.pipe(Layer.provide(layerPersistence)),
     ),
@@ -887,8 +909,10 @@ export const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     LinkHostHttp.layerRoutes,
     ServerHttp.layerStaticAndDevRoute,
-    // The encrypted socket's RPC sessions share the plaintext socket's usage service.
+    // Both transports and the automatic checker must share one installation
+    // queue, including when Settings connects over an encrypted socket.
     Layer.merge(Ws.layer, E2eSocketRoute.layer).pipe(
+      Layer.provide(ProviderMaintenanceRunner.layer),
       Layer.provide(E2eRequireSwitch.layerSocketHook),
       Layer.provide(ThreadUsageService.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
       Layer.provide(AgentTokenCost.layer),
@@ -1297,6 +1321,8 @@ const layerMakeServer = Layer.unwrap(
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
     );
     const layerServerApplication = Layer.mergeAll(
+      // Discard unused forks before runtime shutdown closes the provider connections.
+      layerBackgroundCompactionWorker,
       layerRoutes,
       layerHttpListening,
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),

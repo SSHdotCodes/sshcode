@@ -2,13 +2,10 @@
  * AutoModelDecision — asks an outside decision model whether a new chat's first
  * message is a simple task, for the Auto model suggestion.
  *
- * The message goes to OpenRouter with zero data retention demanded on every request,
- * only for an owner session, only while the setting is on and an OpenRouter key is
- * saved for all sessions. Nothing is written to disk or logged; answers are kept in
- * memory so the same draft is asked once. Null means "no answer": the caller then
- * uses the model on the user's machine alone.
- *
- * @module autoModel/AutoModelDecision
+ * Owner-only and controlled by Auto settings. Perplexity through OpenRouter
+ * requires ZDR. The approved backup is Gemini Decision 2 on AI Studio with
+ * its own all-chat key. Failed routes rest independently. Drafts and replies
+ * never leave this in-memory cache for disk or logs.
  */
 import {
   AuthSettingsWriteScope,
@@ -28,8 +25,9 @@ import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import {
   AUTO_MODEL_DECISION_MODELS,
   AUTO_MODEL_DECISION_TEXT_LIMIT,
-  AUTO_MODEL_DECISION_URL,
-  autoModelDecisionBody,
+  GEMINI_DECISION_KEY,
+  isGoogleDecision,
+  postAutoModelDecision,
   autoModelDecisionQuick,
 } from "./decision.logic.ts";
 import { canRecordAutoModelFeedback } from "./feedback.logic.ts";
@@ -70,28 +68,29 @@ export function makeAutoModelDecider() {
       if (known !== undefined) return known;
 
       const keys = yield* ApiKeyStore.ApiKeyStore;
-      let key: Redacted.Redacted<string> | undefined;
-      for (const name of AUTO_MODEL_DECISION_KEY_NAMES) {
-        key = yield* keys.shared(name).pipe(Effect.orElseSucceed(() => undefined));
-        if (key !== undefined) break;
-      }
-      if (key === undefined) return null;
-      const token = Redacted.value(key).trim();
       const fetch = yield* FetchHttpClient.Fetch;
-
       for (const model of AUTO_MODEL_DECISION_MODELS) {
         const now = yield* Clock.currentTimeMillis;
         if ((restingUntil.get(model) ?? 0) > now) continue;
+        const names = isGoogleDecision(model)
+          ? [GEMINI_DECISION_KEY]
+          : AUTO_MODEL_DECISION_KEY_NAMES;
+        let key: Redacted.Redacted<string> | undefined;
+        for (const name of names) {
+          key = yield* keys.shared(name).pipe(Effect.orElseSucceed(() => undefined));
+          if (key !== undefined && Redacted.value(key).trim()) break;
+        }
+        if (key === undefined || !Redacted.value(key).trim()) continue;
+        const token = Redacted.value(key).trim();
         const quick = yield* Effect.tryPromise(async (signal) => {
-          const response = await fetch(AUTO_MODEL_DECISION_URL, {
-            method: "POST",
+          const response = await postAutoModelDecision(
+            fetch,
+            model,
+            token,
+            text,
+            input.attachmentCount,
             signal,
-            redirect: "error",
-            credentials: "omit",
-            referrerPolicy: "no-referrer",
-            headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-            body: autoModelDecisionBody(model, text, input.attachmentCount),
-          });
+          );
           return response.status === 200
             ? autoModelDecisionQuick(await response.text())
             : undefined;

@@ -1,3 +1,5 @@
+import { modelDisplayLabel } from "@t3tools/client-runtime/composer-model-display";
+
 export type ModelEsque = {
   slug: string;
   name: string;
@@ -55,7 +57,7 @@ export function getProviderRowLabel(
 }
 
 export function getTriggerDisplayModelName(model: ModelEsque): string {
-  return getDisplayModelName(model, { preferShortName: true });
+  return modelDisplayLabel(getDisplayModelName(model, { preferShortName: true }));
 }
 
 export function getTriggerDisplayModelLabel(model: ModelEsque): string {

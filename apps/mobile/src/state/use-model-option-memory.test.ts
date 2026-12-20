@@ -53,6 +53,27 @@ describe("withRememberedModelOptions", () => {
       });
     },
   );
+  it("defers stale effort to the server without dropping speed or a fresh explicit pick", () => {
+    const speed = { id: "fastMode", value: true };
+    rememberModelOptions("pi", "model", [...XHIGH, speed]);
+    const descriptors = [
+      {
+        type: "select",
+        id: "thinking",
+        role: "reasoning",
+        label: "Thinking",
+        effortSource: "personal",
+        currentValue: "high",
+        options: [
+          { id: "high", label: "High" },
+          { id: "xhigh", label: "Extra" },
+        ],
+      },
+    ] as const;
+    const selection = { instanceId: "pi", model: "model", options: undefined };
+    expect(withRememberedModelOptions(selection, undefined, descriptors).options).toEqual([speed]);
+    expect(withRememberedModelOptions(selection, XHIGH, descriptors).options).toEqual(XHIGH);
+  });
   it("restores Fast per model across switches and remembers an explicit Off", () => {
     rememberModelOptions("codex", "gpt", [{ id: "serviceTier", value: "priority" }]);
     rememberModelOptions("claude", "opus", [{ id: "fastMode", value: true }]);

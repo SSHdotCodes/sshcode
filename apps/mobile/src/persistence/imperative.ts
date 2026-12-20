@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { runtime } from "../lib/runtime";
@@ -51,3 +52,5 @@ export const loadRecentThreadShortcuts = () =>
 export const saveRecentThreadShortcuts = (
   threads: ReadonlyArray<MobileStorage.RecentThreadShortcut>,
 ) => runStorage((storage) => storage.saveRecentThreadShortcuts(threads));
+export const removeRecentThreadShortcutsForEnvironment = (environmentId: EnvironmentId) =>
+  runStorage((storage) => storage.removeRecentThreadShortcutsForEnvironment(environmentId));

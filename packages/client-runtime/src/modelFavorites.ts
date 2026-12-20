@@ -79,6 +79,37 @@ export function favoriteModelOptions<T extends FavoriteOption>(
     .map(({ option }) => option);
 }
 
+/** A displayed model may combine several plans. Move its original saved
+ * account, even when the picker currently proposes a different one. */
+export function favoriteToFirst(
+  options: readonly FavoriteOption[],
+  config: FavoriteConfig | undefined,
+  legacyFavorites: readonly ModelFavorite[],
+): ServerSettingsPatch | undefined {
+  if (!config || !options.length) return;
+  const { settings, providers } = config;
+  const favorites = settings.favorites ?? legacyFavorites;
+  const to = favorites[0];
+  if (!to) return;
+  const selected = new Set(
+    options.map(({ providerDriver, selection }) =>
+      favoriteIdentity(providerDriver, selection.model, selection.instanceId),
+    ),
+  );
+  const from = favorites.find(({ provider, model }) => {
+    const driver =
+      providers.find((p) => p.instanceId === provider)?.driver ??
+      settings.providerInstances[provider]?.driver ??
+      provider;
+    return selected.has(favoriteIdentity(driver, model, provider));
+  });
+  if (!from || from === to) return;
+  return {
+    moveModelFavorite: { from, to, shown: favorites },
+    ...(settings.favorites === null ? { migrateModelPreferences: { favorites } } : {}),
+  };
+}
+
 export function planModelFavoriteToggle(input: {
   readonly option: FavoriteOption;
   readonly configs: ReadonlyMap<EnvironmentId, FavoriteConfig>;

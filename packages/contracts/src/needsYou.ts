@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { RunId, RuntimeRequestId, ThreadId, TurnItemId } from "./baseSchemas.ts";
+import { UserInputImage } from "./chatAttachment.ts";
 
 /**
  * Overview's "Needs you" list: what one environment knows that waits on the
@@ -15,11 +16,14 @@ export const NeedsYouQuestion = Schema.Struct({
   id: Schema.String,
   header: Schema.optionalKey(Schema.String),
   question: Schema.String,
+  /** The card's pictures, so Overview shows them small instead of offering blind answers. */
+  image: Schema.optionalKey(UserInputImage),
   options: Schema.Array(
     Schema.Struct({
       label: Schema.String,
       description: Schema.optionalKey(Schema.String),
       value: Schema.optionalKey(Schema.String),
+      image: Schema.optionalKey(UserInputImage),
     }),
   ),
   multiSelect: Schema.optionalKey(Schema.Boolean),

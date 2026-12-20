@@ -1,10 +1,12 @@
 import { assert, it, describe } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { ChildProcessSpawner } from "effect/process";
+import { TestClock } from "effect/testing";
 
 import * as VcsProcess from "./VcsProcess.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
@@ -126,7 +128,8 @@ describe("VcsDriverRegistry", () => {
         yield* fs.remove(path.join(repoDir, ".git"), { recursive: true });
 
         assert.equal(yield* registry.detect({ cwd: repoDir }), null);
-        assert.equal(calls.filter((call) => call === "rev-parse --is-inside-work-tree").length, 2);
+        // With no `.git` left on disk, the second detection needs no git.
+        assert.equal(calls.filter((call) => call === "rev-parse --is-inside-work-tree").length, 1);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -195,8 +198,32 @@ describe("VcsDriverRegistry", () => {
         yield* fs.makeDirectory(path.join(repoDir, ".git"));
 
         assert.equal((yield* registry.detect({ cwd: repoDir }))?.repository.rootPath, repoDir);
-        assert.equal(calls.filter((call) => call === "rev-parse --is-inside-work-tree").length, 2);
+        // Only the detection after `git init` runs git.
+        assert.equal(calls.filter((call) => call === "rev-parse --is-inside-work-tree").length, 1);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keeps periodic detection of a plain folder off git", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const folder = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vcs-registry-" });
+      const calls: string[] = [];
+
+      yield* Effect.gen(function* () {
+        const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+        // A negative detection is never cached: each status tick used to run git again.
+        for (let tick = 0; tick < 20; tick += 1) {
+          assert.equal(yield* registry.detect({ cwd: path.join(folder) }), null);
+          yield* TestClock.adjust(Duration.seconds(30));
+        }
+        assert.deepStrictEqual(calls, []);
+
+        yield* fs.makeDirectory(path.join(folder, ".git"));
+        assert.equal((yield* registry.detect({ cwd: folder }))?.repository.rootPath, folder);
+        assert.equal(calls.length, 3);
+      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), makeDiskBackedLayer(folder, calls))));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

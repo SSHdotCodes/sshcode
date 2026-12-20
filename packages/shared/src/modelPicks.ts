@@ -1294,6 +1294,8 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
       costPerMOutput = (observed.usd / observed.output) * 1_000_000;
       costBasis = "yours";
     } else if (
+      // A previous run on the user's GPU cannot price a cloud fallback.
+      !costed.local &&
       costed.costKnown &&
       outputTokens(costed) >= MIN_COSTED_OUTPUT_TOKENS &&
       (!paidFor || costed.costUsd > 0)

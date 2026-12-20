@@ -39,6 +39,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "../lib/threadActivity";
 import { appAtomRegistry } from "./atom-registry";
+import { pendingThreadKey, PendingAnswerConflict } from "./pending-send-model";
 import { acknowledgedUserInputKeysAtom, pendingSends, pendingSendMetadata } from "./pending-sends";
 import { useSelectedThreadPendingRequests } from "./use-thread-detail";
 import { useThreadSelection } from "./use-thread-selection";
@@ -163,7 +164,7 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
     activePendingUserInput !== null &&
     selectedThreadShell !== null &&
     acknowledgedInputs.has(
-      `${selectedThreadShell.environmentId}:${selectedThreadShell.id}:user-input:${activePendingUserInput.requestId}`,
+      `${pendingThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id)}:user-input:${activePendingUserInput.requestId}`,
     );
   const userInputDeliveryStatus = answerAcknowledged
     ? "Answer sent"
@@ -172,7 +173,7 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
       : null;
   useEffect(() => {
     if (!selectedThreadShell || pendingRequests === null) return;
-    const prefix = `${selectedThreadShell.environmentId}:${selectedThreadShell.id}:user-input:`;
+    const prefix = `${pendingThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id)}:user-input:`;
     const retained = new Set(
       activePendingUserInputs.map((request) => `${prefix}${request.requestId}`),
     );
@@ -510,10 +511,12 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
       ) {
         setComposerDraftText(composerKey, "");
       }
-    } catch {
+    } catch (error) {
       Alert.alert(
         "Could not save your answer",
-        "Your answer is still in the question card. Try sending again.",
+        error instanceof PendingAnswerConflict
+          ? error.message
+          : "Your answer is still in the question card. Try sending again.",
       );
     } finally {
       userInputResponsesInFlight.current.delete(responseKey);

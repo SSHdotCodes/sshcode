@@ -22,6 +22,38 @@ export interface HydratedHomeBootFirstScreen {
   readonly pinningEnvironmentIds: ReadonlySet<EnvironmentId>;
 }
 
+/**
+ * When the first computer hydrates, retire its saved rows only. An up-to-date
+ * row always wins, including an archive or a deletion from a complete list.
+ */
+export function restorePendingHomeRows<
+  T extends { readonly id: string; readonly environmentId: EnvironmentId },
+>(
+  current: readonly T[],
+  saved: readonly T[] | undefined,
+  pending: ReadonlySet<EnvironmentId> | undefined,
+): readonly T[] {
+  if (!saved?.length || pending?.size === 0) return current;
+  const seen = new Set(current.map((row) => `${row.environmentId}:${row.id}`));
+  const extras = saved.filter((row) => {
+    if (pending && !pending.has(row.environmentId)) return false;
+    const key = `${row.environmentId}:${row.id}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return extras.length ? [...current, ...extras] : current;
+}
+
+export function restorePendingHomeCapabilities(
+  current: ReadonlySet<EnvironmentId>,
+  saved: ReadonlySet<EnvironmentId> | undefined,
+  pending: ReadonlySet<EnvironmentId> | undefined,
+): ReadonlySet<EnvironmentId> {
+  if (!saved?.size) return current;
+  return new Set([...current, ...[...saved].filter((id) => !pending || pending.has(id))]);
+}
+
 /** Canonical filter key matching the active machine and chat tab filter on Home. */
 export function homeFirstScreenFilterKey(machineId: string | null, chatTab: string): string {
   return `${machineId ?? "all"}:${chatTab || "all"}`;

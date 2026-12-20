@@ -22,6 +22,7 @@ import {
   needsYouKindLabel,
   needsYouLinkCommand,
   needsYouOpensFromRow,
+  needsYouPictures,
   needsYouPlanThreadIds,
   needsYouRefreshKey,
   needsYouContinuation,
@@ -260,6 +261,67 @@ describe("needs you rows", () => {
       recommended: true,
       answer: "Option 1 (Recommended)",
     });
+  });
+
+  it("shows a question card's pictures small instead of answering blind", () => {
+    const picture = (name: string) => ({
+      attachmentId: `a-${name}`,
+      name: `${name}.png`,
+      mimeType: "image/png",
+    });
+    const card = (options: number, withReference: boolean) => {
+      const base = question(options);
+      const [only] = base.questions!;
+      return {
+        ...base,
+        questions: [
+          {
+            ...only!,
+            ...(withReference ? { image: picture("context") } : {}),
+            options: only!.options.map((option, index) => ({
+              ...option,
+              image: picture(`option-${index}`),
+            })),
+          },
+        ],
+      };
+    };
+    const row = (value: NeedsYouItem) =>
+      needsYouEnvironmentRows(env({ shells: [shell("a")], items: [value] }), now)[0]!;
+
+    // Two options answer in place, each with its picture on its button.
+    const inPlace = row(card(2, true));
+    expect(
+      needsYouButtons(inPlace).map((action) =>
+        action.type === "answer" ? [action.label, action.image?.name] : [],
+      ),
+    ).toEqual([
+      ["Option 1", "option-1.png"],
+      ["Option 0", "option-0.png"],
+    ]);
+    expect(needsYouPictures(inPlace)).toMatchObject({
+      reference: { name: "context.png" },
+      options: [],
+      more: 0,
+    });
+    expect(needsYouPictures(inPlace)?.gallery.map((image) => image.name)).toEqual([
+      "context.png",
+      "option-0.png",
+      "option-1.png",
+    ]);
+
+    // Six options cannot answer in place: the first four pictures, then "+2" opens the chat.
+    const many = needsYouPictures(row(card(6, false)));
+    expect(many?.reference).toBeNull();
+    expect(many?.options.map((image) => image.name)).toEqual([
+      "option-0.png",
+      "option-1.png",
+      "option-2.png",
+      "option-3.png",
+    ]);
+    expect(many?.more).toBe(2);
+
+    expect(needsYouPictures(row(question(2)))).toBeNull();
   });
 
   it("sends a delegated subagent's question to its lead chat and names the lead", () => {

@@ -5,9 +5,9 @@ import {
   type SharedSkillsCommand,
   type SharedSkillsList,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 export { providerUsesSharedSkills };
@@ -17,8 +17,35 @@ const CLAUDE_SHARED_DIR = "shared-skills-claude";
 const HOLDING_REPOS_DIR = "shared-skill-repos";
 const MAX_FRONTMATTER_BYTES = 8_192;
 const MAX_FILES = 2_000;
+const MAX_DIRS = 500;
+const MAX_DEPTH = 32;
 const MAX_BYTES = 32 * 1024 * 1024;
+const MAX_GIT_STDOUT_BYTES = 8 * 1024 * 1024;
+const COPY_CHUNK_BYTES = 64 * 1024;
+const STAGING_PREFIX = ".staging-";
+const STALE_STAGING_MS = 10 * 60 * 1000;
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const EXCLUDED_NAMES = new Set([".DS_Store", "node_modules", "__pycache__", ".git"]);
+const NOFOLLOW_FLAG = NodeFS.constants.O_NOFOLLOW ?? 0;
+const NULL_DEVICE = NodePath.sep === "\\" ? "NUL" : "/dev/null";
+const BLOCKED_GIT_ENV_KEYS = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_TEMPLATE_DIR",
+  "GIT_ALLOW_PROTOCOL",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_CONFIG",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+]);
 
 /**
  * Harnesses that already read ~/.agents/skills, plus Claude and Antigravity,
@@ -127,9 +154,14 @@ function readState(stateDir: string): LibraryState {
 function writeState(stateDir: string, state: LibraryState): void {
   NodeFS.mkdirSync(stateDir, { recursive: true });
   const file = statePath(stateDir);
-  const temporary = `${file}.tmp`;
-  NodeFS.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-  NodeFS.renameSync(temporary, file);
+  const temporary = `${file}.${process.pid}.${DateTime.toEpochMillis(DateTime.nowUnsafe())}.tmp`;
+  try {
+    NodeFS.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    NodeFS.renameSync(temporary, file);
+  } catch (error) {
+    NodeFS.rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 function unquote(value: string): string {
@@ -144,11 +176,21 @@ function unquote(value: string): string {
 }
 
 /** Name and description only. The body stays on disk until a harness opens the skill. */
-export function readSkillFrontmatter(file: string): { name?: string; description?: string } {
+export function readSkillFrontmatter(
+  file: string,
+  options?: { readonly followSymlinks?: boolean },
+): { name?: string; description?: string } {
+  const followSymlinks = options?.followSymlinks ?? true;
   let text: string;
   try {
-    const fd = NodeFS.openSync(file, "r");
+    const preStat = followSymlinks ? NodeFS.statSync(file) : NodeFS.lstatSync(file);
+    if (!preStat.isFile()) return {};
+    const flags = followSymlinks
+      ? NodeFS.constants.O_RDONLY
+      : NodeFS.constants.O_RDONLY | NOFOLLOW_FLAG;
+    const fd = NodeFS.openSync(file, flags);
     try {
+      if (!NodeFS.fstatSync(fd).isFile()) return {};
       const buffer = Buffer.alloc(MAX_FRONTMATTER_BYTES);
       const read = NodeFS.readSync(fd, buffer, 0, buffer.length, 0);
       text = buffer.subarray(0, read).toString("utf8");
@@ -366,7 +408,10 @@ function removeHoldingRepo(stateDir: string, repo: string | undefined): void {
   if (repo === undefined) return;
   const root = NodePath.resolve(stateDir, HOLDING_REPOS_DIR);
   const target = NodePath.resolve(repo);
-  if (!isInside(root, target) || NodePath.dirname(target) !== root) return;
+  if (!isDirectChild(root, target)) return;
+  const rootReal = realpathSafe(root);
+  const parentReal = realpathSafe(NodePath.dirname(target));
+  if (rootReal === null || parentReal === null || rootReal !== parentReal) return;
   NodeFS.rmSync(target, { recursive: true, force: true });
 }
 
@@ -413,104 +458,731 @@ function fail(message: string): never {
   throw new Error(message);
 }
 
+function lstatSafe(path: string): NodeFS.Stats | null {
+  try {
+    return NodeFS.lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function realpathSafe(path: string): string | null {
+  try {
+    return NodeFS.realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function pathExistsOrSymlink(path: string): boolean {
+  return lstatSafe(path) !== null;
+}
+
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isRegularDirectory(path: string): boolean {
+  const stat = lstatSafe(path);
+  return stat !== null && stat.isDirectory();
+}
+
+function isDirectChild(parent: string, child: string): boolean {
+  const resolvedParent = NodePath.resolve(parent);
+  const resolvedChild = NodePath.resolve(child);
+  return (
+    resolvedChild !== resolvedParent &&
+    isInside(resolvedParent, resolvedChild) &&
+    NodePath.dirname(resolvedChild) === resolvedParent
+  );
+}
+
+function isContainedHoldingRepo(stateDir: string, repo: string): boolean {
+  const root = NodePath.resolve(stateDir, HOLDING_REPOS_DIR);
+  const target = NodePath.resolve(repo);
+  if (!isDirectChild(root, target)) return false;
+  const rootReal = realpathSafe(root);
+  const targetStat = lstatSafe(target);
+  if (rootReal === null || targetStat === null) return false;
+  if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return false;
+  const targetReal = realpathSafe(target);
+  return targetReal !== null && isDirectChild(rootReal, targetReal);
+}
+
+function expandHomePath(rawPath: string, homeDir: string): string {
+  if (rawPath === "~") return homeDir;
+  if (rawPath.startsWith("~/")) return NodePath.join(homeDir, rawPath.slice(2));
+  return rawPath;
+}
+
 function lastUrlSegment(url: string): string | undefined {
   let last = "";
-  for (const part of url.replace(/\.git$/, "").split(/[/:]/)) {
+  const trimmed = url.replace(/\/+$/, "").replace(/\.git$/i, "");
+  for (const part of trimmed.split(/[/:]/)) {
     if (part.length > 0) last = part;
   }
   return last.length > 0 ? last : undefined;
 }
 
-function assertGitRemote(url: string): void {
-  if (/[\0\r\n]/.test(url)) fail("That Git URL is not usable.");
-  if (/^(https?:\/\/|ssh:\/\/|git:\/\/)/i.test(url)) return;
-  if (/^git@[^:\s]+:\S+$/.test(url)) return;
-  if (url.startsWith("/") || url.startsWith("~/")) return;
-  fail("Enter an https, ssh, or git URL.");
+function safeHoldingSlug(raw: string | undefined): string {
+  const cleaned = (raw ?? "repo")
+    .replace(/[^A-Za-z0-9._-]/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .slice(0, 48);
+  return cleaned.length > 0 && SAFE_NAME.test(cleaned) ? cleaned : "repo";
 }
 
-function runGit(args: readonly string[], cwd?: string): Promise<void> {
+function allocateHoldingRepoDir(holdingRoot: string, rawSlug: string | undefined): string {
+  const base = safeHoldingSlug(rawSlug);
+  const resolvedRoot = NodePath.resolve(holdingRoot);
+  for (let suffix = 1; suffix <= 1_000; suffix += 1) {
+    const candidateName = suffix === 1 ? base : `${base}-${suffix}`;
+    if (!SAFE_NAME.test(candidateName)) continue;
+    const candidate = NodePath.join(resolvedRoot, candidateName);
+    if (!isDirectChild(resolvedRoot, candidate)) continue;
+    if (!pathExistsOrSymlink(candidate)) return candidate;
+  }
+  fail("Could not allocate a holding directory for that repository.");
+}
+
+export type GitProtocol = "https" | "ssh" | "file";
+
+export interface ParsedGitRemote {
+  readonly kind: "https" | "ssh" | "local";
+  readonly protocol: GitProtocol;
+  readonly cloneTarget: string;
+  readonly displayUrl: string;
+  readonly repoName: string | undefined;
+}
+
+function isSafeHostname(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.startsWith("-") || hostname.startsWith(".")) return false;
+  if (hostname.includes("..")) return false;
+  // Bracketed IPv6 literal (e.g. [::1]) or standard DNS/IPv4 hostname.
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    return /^\[[0-9A-Fa-f:.]+\]$/.test(hostname);
+  }
+  return /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(hostname);
+}
+
+function isLegacyInsecureGitUrl(url: string): boolean {
+  return /^(?:http|git):\/\//i.test(url);
+}
+
+/**
+ * Validates and classifies a Git remote. Only https, ssh (`ssh://` or `git@host:path`),
+ * and explicit local paths (`/` or `~/`) are permitted; cleartext `http://`, `git://`,
+ * `file://`, remote helpers (`ext::`, `fd::`), and option-like inputs are denied.
+ */
+export function parseGitRemote(rawUrl: string, homeDir: string): ParsedGitRemote {
+  if (
+    rawUrl.length === 0 ||
+    rawUrl.trim() !== rawUrl ||
+    hasControlChars(rawUrl) ||
+    rawUrl.startsWith("-")
+  ) {
+    fail("That Git URL is not usable.");
+  }
+
+  if (rawUrl.startsWith("/") || rawUrl.startsWith("~/")) {
+    const resolved = NodePath.resolve(expandHomePath(rawUrl, homeDir));
+    return {
+      kind: "local",
+      protocol: "file",
+      cloneTarget: resolved,
+      displayUrl: rawUrl,
+      repoName: lastUrlSegment(resolved),
+    };
+  }
+
+  if (/\s/.test(rawUrl) || rawUrl.includes("::")) {
+    fail("That Git URL is not usable.");
+  }
+
+  if (isLegacyInsecureGitUrl(rawUrl)) {
+    fail(
+      "Insecure http:// and git:// URLs are not supported. Use an https://, ssh://, git@ URL, or an explicit local path.",
+    );
+  }
+
+  if (/^https:\/\//i.test(rawUrl)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      fail("That Git URL is not usable.");
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      !isSafeHostname(parsed.hostname) ||
+      lastUrlSegment(parsed.pathname) === undefined ||
+      parsed.username.startsWith("-") ||
+      parsed.hash.length > 0
+    ) {
+      fail("That Git URL is not usable.");
+    }
+    return {
+      kind: "https",
+      protocol: "https",
+      cloneTarget: rawUrl,
+      displayUrl: rawUrl,
+      repoName: lastUrlSegment(parsed.pathname),
+    };
+  }
+
+  if (/^ssh:\/\//i.test(rawUrl)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      fail("That Git URL is not usable.");
+    }
+    if (
+      parsed.protocol !== "ssh:" ||
+      !isSafeHostname(parsed.hostname) ||
+      lastUrlSegment(parsed.pathname) === undefined ||
+      parsed.pathname.startsWith("/-") ||
+      parsed.password.length > 0 ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0 ||
+      (parsed.username.length > 0 &&
+        (parsed.username.startsWith("-") || !/^[A-Za-z0-9._-]+$/.test(parsed.username)))
+    ) {
+      fail("That Git URL is not usable.");
+    }
+    return {
+      kind: "ssh",
+      protocol: "ssh",
+      cloneTarget: rawUrl,
+      displayUrl: rawUrl,
+      repoName: lastUrlSegment(parsed.pathname),
+    };
+  }
+
+  const scpMatch = /^git@([^:\s@]+):([^\s]+)$/.exec(rawUrl);
+  if (scpMatch) {
+    const host = scpMatch[1] ?? "";
+    const repoPath = scpMatch[2] ?? "";
+    if (
+      !isSafeHostname(host) ||
+      repoPath.length === 0 ||
+      repoPath.startsWith("-") ||
+      repoPath.includes("::")
+    ) {
+      fail("That Git URL is not usable.");
+    }
+    return {
+      kind: "ssh",
+      protocol: "ssh",
+      cloneTarget: rawUrl,
+      displayUrl: rawUrl,
+      repoName: lastUrlSegment(repoPath),
+    };
+  }
+
+  fail("Enter an https, ssh, or git@ URL, or an explicit local path.");
+}
+
+function buildGitSafeConfigArgs(protocol: GitProtocol): string[] {
+  return [
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    `protocol.${protocol}.allow=always`,
+    "-c",
+    `core.hooksPath=${NULL_DEVICE}`,
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.symlinks=false",
+    "-c",
+    `core.attributesFile=${NULL_DEVICE}`,
+    "-c",
+    "init.templateDir=",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "-c",
+    "transfer.fsckObjects=true",
+    "-c",
+    "fetch.fsckObjects=true",
+    "-c",
+    "credential.interactive=never",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.required=false",
+  ];
+}
+
+export function buildGitCloneArgs(remote: ParsedGitRemote, destination: string): string[] {
+  return [
+    ...buildGitSafeConfigArgs(remote.protocol),
+    "clone",
+    "--depth",
+    "1",
+    ...(remote.kind === "local" ? ["--no-local"] : []),
+    "--no-recurse-submodules",
+    "--upload-pack=git-upload-pack",
+    "--config",
+    `core.hooksPath=${NULL_DEVICE}`,
+    "--config",
+    "core.fsmonitor=false",
+    "--config",
+    "core.symlinks=false",
+    "--config",
+    "submodule.recurse=false",
+    "--config",
+    "fetch.recurseSubmodules=false",
+    "--",
+    remote.cloneTarget,
+    destination,
+  ];
+}
+
+function buildPinnedRepoArgs(repoDir: string, protocol: GitProtocol): string[] {
+  const gitDir = NodePath.join(repoDir, ".git");
+  if (!isRegularDirectory(gitDir)) {
+    fail("That skill's repository is missing its .git directory.");
+  }
+  return ["--git-dir", gitDir, "--work-tree", repoDir, ...buildGitSafeConfigArgs(protocol)];
+}
+
+export function buildGitPullArgs(protocol: GitProtocol, repoDir?: string): string[] {
+  return [
+    ...(repoDir !== undefined
+      ? buildPinnedRepoArgs(repoDir, protocol)
+      : buildGitSafeConfigArgs(protocol)),
+    "pull",
+    "--ff-only",
+    "--no-recurse-submodules",
+    "--upload-pack=git-upload-pack",
+  ];
+}
+
+export function sanitizedGitEnv(options?: {
+  readonly sourceEnv?: NodeJS.ProcessEnv;
+  readonly cwd?: string;
+  readonly ceilingDir?: string;
+  readonly isolateConfig?: boolean;
+}): NodeJS.ProcessEnv {
+  const source = options?.sourceEnv ?? process.env;
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (BLOCKED_GIT_ENV_KEYS.has(key)) continue;
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(key)) continue;
+    env[key] = value;
+  }
+  env.GIT_TERMINAL_PROMPT = "0";
+  const ceiling =
+    options?.ceilingDir ??
+    (options?.cwd !== undefined ? NodePath.dirname(NodePath.resolve(options.cwd)) : undefined);
+  if (ceiling !== undefined) {
+    env.GIT_CEILING_DIRECTORIES = ceiling;
+  }
+  if (options?.isolateConfig) {
+    env.GIT_CONFIG_NOSYSTEM = "1";
+    env.GIT_CONFIG_GLOBAL = NULL_DEVICE;
+  }
+  return env;
+}
+
+function runGitCapture(
+  args: readonly string[],
+  options?: {
+    readonly cwd?: string;
+    readonly ceilingDir?: string;
+    readonly isolateConfig?: boolean;
+    readonly captureStdout?: boolean;
+  },
+): Promise<string> {
+  const captureStdout = options?.captureStdout ?? false;
   return new Promise((resolve, reject) => {
     const child = NodeChildProcess.spawn("git", [...args], {
-      cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      stdio: ["ignore", "ignore", "pipe"],
+      cwd: options?.cwd,
+      env: sanitizedGitEnv({
+        ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options?.ceilingDir !== undefined ? { ceilingDir: options.ceilingDir } : {}),
+        ...(options?.isolateConfig !== undefined ? { isolateConfig: options.isolateConfig } : {}),
+      }),
+      stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"],
     });
     let stderr = "";
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < 500) stderr += chunk.toString("utf8");
-    });
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      reject(new Error("Git timed out."));
-    }, 60_000);
-    child.on("error", (error) => {
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let settled = false;
+    const finishError = (error: Error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       reject(error);
+    };
+    if (captureStdout && child.stdout) {
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > MAX_GIT_STDOUT_BYTES) {
+          child.kill("SIGTERM");
+          finishError(new Error("That skill is too large to add."));
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk: Buffer) => {
+        if (stderr.length < 500) stderr += chunk.toString("utf8");
+      });
+    }
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      finishError(new Error("Git timed out."));
+    }, 60_000);
+    child.on("error", (error) => {
+      finishError(error);
     });
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(stderr.trim() || `Git exited ${code ?? "unknown"}.`));
+      if (code === 0) {
+        resolve(captureStdout ? Buffer.concat(stdoutChunks).toString("utf8") : "");
+      } else {
+        reject(new Error(stderr.trim() || `Git exited ${code ?? "unknown"}.`));
+      }
     });
   });
 }
 
-function copyTree(source: string, destination: string): void {
-  let files = 0;
-  let bytes = 0;
-  const walk = (from: string, to: string) => {
-    NodeFS.mkdirSync(to, { recursive: true });
+function runGit(
+  args: readonly string[],
+  options?: {
+    readonly cwd?: string;
+    readonly ceilingDir?: string;
+    readonly isolateConfig?: boolean;
+  },
+): Promise<void> {
+  return runGitCapture(args, { ...options, captureStdout: false }).then(() => undefined);
+}
+
+interface GitTreeEntry {
+  readonly mode: string;
+  readonly type: string;
+  readonly path: string;
+}
+
+function parseGitLsTree(output: string): GitTreeEntry[] {
+  const entries: GitTreeEntry[] = [];
+  for (const record of output.split("\0")) {
+    if (record.length === 0) continue;
+    const tabIndex = record.indexOf("\t");
+    if (tabIndex < 0) continue;
+    const header = record.slice(0, tabIndex);
+    const path = record.slice(tabIndex + 1);
+    const parts = header.split(" ");
+    const mode = parts[0] ?? "";
+    const type = parts[1] ?? "";
+    if (mode.length > 0 && path.length > 0) {
+      entries.push({ mode, type, path });
+    }
+  }
+  return entries;
+}
+
+function isRegularGitBlob(entry: GitTreeEntry): boolean {
+  return entry.type === "blob" && (entry.mode === "100644" || entry.mode === "100755");
+}
+
+async function listGitTreeEntries(
+  repoDir: string,
+  protocol: GitProtocol,
+  options: { readonly recursive: boolean; readonly paths?: readonly string[] },
+): Promise<GitTreeEntry[]> {
+  const args = [
+    ...buildPinnedRepoArgs(repoDir, protocol),
+    "ls-tree",
+    ...(options.recursive ? ["-r"] : []),
+    "-z",
+    "HEAD",
+    ...(options.paths && options.paths.length > 0 ? ["--", ...options.paths] : []),
+  ];
+  const output = await runGitCapture(args, {
+    cwd: repoDir,
+    isolateConfig: true,
+    captureStdout: true,
+  });
+  return parseGitLsTree(output);
+}
+
+async function gitNonRegularPaths(
+  repoDir: string,
+  protocol: GitProtocol,
+  paths?: readonly string[],
+): Promise<Set<string>> {
+  const entries = await listGitTreeEntries(repoDir, protocol, {
+    recursive: true,
+    ...(paths !== undefined ? { paths } : {}),
+  });
+  const excluded = new Set<string>();
+  for (const entry of entries) {
+    if (!isRegularGitBlob(entry)) excluded.add(entry.path);
+  }
+  return excluded;
+}
+
+function scopedExcludedPaths(
+  repoNonRegularPaths: ReadonlySet<string>,
+  child: string,
+): ReadonlySet<string> {
+  if (child === ".") return repoNonRegularPaths;
+  const prefix = `${child}/`;
+  const scoped = new Set<string>();
+  for (const entry of repoNonRegularPaths) {
+    if (entry.startsWith(prefix)) scoped.add(entry.slice(prefix.length));
+  }
+  return scoped;
+}
+
+interface CopyBudget {
+  files: number;
+  dirs: number;
+  bytes: number;
+}
+
+interface CopyTreeOptions {
+  readonly budget?: CopyBudget;
+  /** POSIX-style relative paths inside `source` that are non-regular in Git (e.g. symlinks, submodules). */
+  readonly excludedRelPaths?: ReadonlySet<string>;
+  /** Canonical directory that `source` and every traversed subdirectory must stay within. */
+  readonly containmentRootReal?: string;
+}
+
+function copyRegularFile(src: string, dst: string, budget: CopyBudget, chunkBuffer: Buffer): void {
+  let srcFd: number;
+  try {
+    srcFd = NodeFS.openSync(src, NodeFS.constants.O_RDONLY | NOFOLLOW_FLAG);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") return;
+    throw error;
+  }
+  try {
+    const stat = NodeFS.fstatSync(srcFd);
+    if (!stat.isFile()) return;
+    if (budget.files + 1 > MAX_FILES || budget.bytes + stat.size > MAX_BYTES) {
+      fail("That skill is too large to add.");
+    }
+    const dstFlags =
+      NodeFS.constants.O_WRONLY |
+      NodeFS.constants.O_CREAT |
+      NodeFS.constants.O_EXCL |
+      NOFOLLOW_FLAG;
+    const dstMode = ((stat.mode & 0o111) !== 0 ? stat.mode & 0o777 : stat.mode & 0o666) | 0o600;
+    const dstFd = NodeFS.openSync(dst, dstFlags, dstMode);
+    let copied = 0;
+    try {
+      while (true) {
+        const bytesRead = NodeFS.readSync(srcFd, chunkBuffer, 0, chunkBuffer.length, null);
+        if (bytesRead === 0) break;
+        copied += bytesRead;
+        if (budget.bytes + copied > MAX_BYTES) {
+          fail("That skill is too large to add.");
+        }
+        let offset = 0;
+        while (offset < bytesRead) {
+          offset += NodeFS.writeSync(dstFd, chunkBuffer, offset, bytesRead - offset);
+        }
+      }
+      if ((stat.mode & 0o111) !== 0) {
+        NodeFS.fchmodSync(dstFd, dstMode);
+      }
+    } finally {
+      NodeFS.closeSync(dstFd);
+    }
+    budget.files += 1;
+    budget.bytes += copied;
+  } finally {
+    NodeFS.closeSync(srcFd);
+  }
+}
+
+function copyTree(source: string, destination: string, options: CopyTreeOptions = {}): void {
+  const sourceStat = lstatSafe(source);
+  if (!sourceStat || !sourceStat.isDirectory()) {
+    fail("That skill folder is not a regular directory.");
+  }
+  const sourceReal = NodeFS.realpathSync(source);
+  const containmentReal = options.containmentRootReal ?? sourceReal;
+  if (!isInside(containmentReal, sourceReal)) {
+    fail("That skill folder is outside the allowed directory.");
+  }
+  const destRoot = NodePath.resolve(destination);
+  const budget = options.budget ?? { files: 0, dirs: 0, bytes: 0 };
+  const excludedRelPaths = options.excludedRelPaths;
+  const chunkBuffer = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+
+  const walk = (from: string, to: string, relPrefix: string, depth: number) => {
+    if (depth > MAX_DEPTH) fail("That skill is nested too deeply to add.");
+    const fromReal = NodeFS.realpathSync(from);
+    if (!isInside(sourceReal, fromReal)) {
+      fail("That skill escapes its source folder.");
+    }
+    const resolvedTo = NodePath.resolve(to);
+    if (!isInside(destRoot, resolvedTo)) {
+      fail("That skill escapes its destination folder.");
+    }
+    budget.dirs += 1;
+    if (budget.dirs > MAX_DIRS) fail("That skill is too large to add.");
+    NodeFS.mkdirSync(resolvedTo, { recursive: true });
+
     for (const entry of NodeFS.readdirSync(from, { withFileTypes: true })) {
+      const name = entry.name;
       if (
-        entry.name === ".DS_Store" ||
-        entry.name === "node_modules" ||
-        entry.name === "__pycache__" ||
-        entry.name === ".git"
+        name === "." ||
+        name === ".." ||
+        name.includes("/") ||
+        name.includes("\\") ||
+        name.includes("\0")
       ) {
+        fail("That skill contains an invalid file name.");
+      }
+      if (EXCLUDED_NAMES.has(name)) continue;
+
+      const relPath = relPrefix.length === 0 ? name : `${relPrefix}/${name}`;
+      if (excludedRelPaths?.has(relPath)) continue;
+
+      const src = NodePath.join(from, name);
+      const dst = NodePath.join(resolvedTo, name);
+      if (!isInside(destRoot, NodePath.resolve(dst))) {
+        fail("That skill escapes its destination folder.");
+      }
+
+      const stat = lstatSafe(src);
+      if (stat === null || stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        walk(src, dst, relPath, depth + 1);
         continue;
       }
-      const src = NodePath.join(from, entry.name);
-      const dst = NodePath.join(to, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        walk(src, dst);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      const size = NodeFS.statSync(src).size;
-      files += 1;
-      bytes += size;
-      if (files > MAX_FILES || bytes > MAX_BYTES) fail("That skill is too large to add.");
-      NodeFS.copyFileSync(src, dst);
-      const mode = NodeFS.statSync(src).mode & 0o111;
-      if (mode !== 0) NodeFS.chmodSync(dst, NodeFS.statSync(src).mode & 0o777);
+      if (!stat.isFile()) continue;
+      copyRegularFile(src, dst, budget, chunkBuffer);
     }
   };
-  walk(source, destination);
+
+  walk(source, destRoot, "", 0);
+}
+
+function assertRegularSkillFile(directory: string, excludedRelPaths?: ReadonlySet<string>): void {
+  if (excludedRelPaths?.has("SKILL.md")) fail("SKILL.md must be a regular file.");
+  const skillFile = NodePath.join(directory, "SKILL.md");
+  const stat = lstatSafe(skillFile);
+  if (stat === null) fail("The repository no longer has that skill.");
+  if (!stat.isFile()) fail("SKILL.md must be a regular file.");
 }
 
 function skillDirsIn(source: string): string[] {
-  if (NodeFS.existsSync(NodePath.join(source, "SKILL.md"))) return [source];
+  const sourceReal = realpathSafe(source);
+  if (sourceReal === null) return [];
+  const rootSkillStat = lstatSafe(NodePath.join(source, "SKILL.md"));
+  if (rootSkillStat !== null) {
+    if (!rootSkillStat.isFile()) fail("SKILL.md must be a regular file.");
+    return [source];
+  }
   let entries: NodeFS.Dirent[] = [];
   try {
     entries = NodeFS.readdirSync(source, { withFileTypes: true });
   } catch {
     return [];
   }
-  return entries
-    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-    .map((entry) => NodePath.join(source, entry.name))
-    .filter((dir) => NodeFS.existsSync(NodePath.join(dir, "SKILL.md")))
-    .sort();
+  const found: string[] = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    const dir = NodePath.join(source, entry.name);
+    if (!isRegularDirectory(dir)) continue;
+    const dirReal = realpathSafe(dir);
+    if (dirReal === null || !isInside(sourceReal, dirReal)) continue;
+    const skillStat = lstatSafe(NodePath.join(dir, "SKILL.md"));
+    if (skillStat === null) continue;
+    if (!skillStat.isFile()) fail("SKILL.md must be a regular file.");
+    found.push(dir);
+  }
+  return found.sort();
 }
 
 function removeDir(library: string, directoryName: string): void {
-  const target = NodePath.join(library, directoryName);
-  if (!isInside(library, target) || NodePath.dirname(target) !== library) {
+  if (!SAFE_NAME.test(directoryName)) fail("That skill is outside the library.");
+  const resolvedLibrary = NodePath.resolve(library);
+  const target = NodePath.resolve(resolvedLibrary, directoryName);
+  if (!isDirectChild(resolvedLibrary, target)) {
     fail("That skill is outside the library.");
   }
   NodeFS.rmSync(target, { recursive: true, force: true });
+}
+
+function sweepStaleStagingDirs(parentDir: string, maxAgeMs = STALE_STAGING_MS): void {
+  const resolvedParent = NodePath.resolve(parentDir);
+  let entries: NodeFS.Dirent[];
+  try {
+    entries = NodeFS.readdirSync(resolvedParent, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const cutoff = DateTime.toEpochMillis(DateTime.nowUnsafe()) - maxAgeMs;
+  for (const entry of entries) {
+    if (!entry.name.startsWith(STAGING_PREFIX)) continue;
+    const candidate = NodePath.join(resolvedParent, entry.name);
+    if (!isDirectChild(resolvedParent, candidate)) continue;
+    const stat = lstatSafe(candidate);
+    if (stat === null || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+    if (stat.mtimeMs > cutoff) continue;
+    try {
+      NodeFS.rmSync(candidate, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of abandoned staging directories.
+    }
+  }
+}
+
+function assertLocalRepoAllowed(localPath: string, library: string, holdingRoot: string): string {
+  const localReal = realpathSafe(localPath);
+  if (localReal === null) fail("Git could not clone that repository.");
+  if (!isRegularDirectory(localReal)) {
+    fail("That Git repository folder is not a regular directory.");
+  }
+  const libraryReal = realpathSafe(library);
+  const holdingReal = realpathSafe(holdingRoot);
+  if (
+    libraryReal !== null &&
+    (isInside(libraryReal, localReal) || isInside(localReal, libraryReal))
+  ) {
+    fail("That folder overlaps with the skill library.");
+  }
+  if (
+    holdingReal !== null &&
+    (isInside(holdingReal, localReal) || isInside(localReal, holdingReal))
+  ) {
+    fail("That folder overlaps with managed repositories.");
+  }
+  return localReal;
+}
+
+function swapStagedDirectory(stagedDir: string, destination: string, backupDir: string): void {
+  NodeFS.renameSync(destination, backupDir);
+  try {
+    NodeFS.renameSync(stagedDir, destination);
+  } catch (error) {
+    try {
+      NodeFS.renameSync(backupDir, destination);
+    } catch {
+      // Best-effort restore of the previous skill directory.
+    }
+    throw error;
+  }
 }
 
 function findByName(list: SharedSkillsList, name: string): SharedSkill | undefined {
@@ -523,8 +1195,9 @@ export async function applySharedSkillsCommand(input: {
   readonly stateDir: string;
   readonly command: SharedSkillsCommand;
 }): Promise<SharedSkillsList> {
-  const library = agentsSkillsDir(input.homeDir);
+  const library = NodePath.resolve(agentsSkillsDir(input.homeDir));
   NodeFS.mkdirSync(library, { recursive: true });
+  const holdingRoot = NodePath.resolve(input.stateDir, HOLDING_REPOS_DIR);
   const state = readState(input.stateDir);
   const command = input.command;
 
@@ -561,95 +1234,367 @@ export async function applySharedSkillsCommand(input: {
     if (!skill) fail("That skill is not in the library.");
     if (!skill.canUpdate) fail("Only a skill added from Git can be updated here.");
     const managed = state.managed[skill.directoryName];
-    if (!managed) fail("Only a skill added from Git can be updated here.");
-    try {
-      if (managed.repo) {
-        await runGit(["pull", "--ff-only"], managed.repo);
-        const source = NodePath.join(managed.repo, managed.child ?? skill.directoryName);
-        if (!NodeFS.existsSync(NodePath.join(source, "SKILL.md"))) {
+    if (!managed || managed.source !== "git") {
+      fail("Only a skill added from Git can be updated here.");
+    }
+    if (!SAFE_NAME.test(skill.directoryName)) fail("That skill is outside the library.");
+    const destination = NodePath.join(library, skill.directoryName);
+    if (!isDirectChild(library, destination)) fail("That skill is outside the library.");
+    if (!managed.url) fail("That Git URL is not usable.");
+    if (isLegacyInsecureGitUrl(managed.url)) {
+      fail(
+        "This skill uses an insecure http:// or git:// URL and can no longer be updated automatically. Remove it and re-add it with an https:// or ssh:// URL.",
+      );
+    }
+    const remote = parseGitRemote(managed.url, input.homeDir);
+    sweepStaleStagingDirs(library);
+    sweepStaleStagingDirs(holdingRoot);
+
+    if (managed.repo !== undefined) {
+      if (!isContainedHoldingRepo(input.stateDir, managed.repo)) {
+        fail("That skill's repository is outside the managed directory.");
+      }
+      const child = managed.child ?? skill.directoryName;
+      if (child !== "." && !SAFE_NAME.test(child)) {
+        fail("That skill's repository path is not usable.");
+      }
+      const pinnedArgs = buildPinnedRepoArgs(managed.repo, remote.protocol);
+      let originUrl: string;
+      try {
+        originUrl = (
+          await runGitCapture([...pinnedArgs, "config", "--get", "remote.origin.url"], {
+            cwd: managed.repo,
+            isolateConfig: true,
+            captureStdout: true,
+          })
+        ).trim();
+      } catch {
+        fail("Git could not update that skill.");
+      }
+      const originRemote = parseGitRemote(originUrl, input.homeDir);
+      if (originRemote.protocol !== remote.protocol) {
+        fail("That Git URL is not usable.");
+      }
+      if (originRemote.kind === "local") {
+        const expectedLocalReal = assertLocalRepoAllowed(remote.cloneTarget, library, holdingRoot);
+        const originLocalReal = assertLocalRepoAllowed(
+          originRemote.cloneTarget,
+          library,
+          holdingRoot,
+        );
+        if (originLocalReal !== expectedLocalReal) {
+          fail("That Git URL is not usable.");
+        }
+      } else if (originRemote.cloneTarget !== remote.cloneTarget) {
+        fail("That Git URL is not usable.");
+      }
+
+      let prevHead = "";
+      try {
+        prevHead = (
+          await runGitCapture([...pinnedArgs, "rev-parse", "HEAD"], {
+            cwd: managed.repo,
+            isolateConfig: true,
+            captureStdout: true,
+          })
+        ).trim();
+        await runGit(buildGitPullArgs(remote.protocol, managed.repo), {
+          cwd: managed.repo,
+          isolateConfig: remote.protocol === "file",
+        });
+      } catch {
+        fail("Git could not update that skill.");
+      }
+
+      const stagingRoot = NodeFS.mkdtempSync(NodePath.join(library, STAGING_PREFIX));
+      try {
+        const repoReal = NodeFS.realpathSync(managed.repo);
+        const source = child === "." ? managed.repo : NodePath.join(managed.repo, child);
+        if (!isRegularDirectory(source)) {
           fail("The repository no longer has that skill.");
         }
-        removeDir(library, skill.directoryName);
-        copyTree(source, NodePath.join(library, skill.directoryName));
-      } else {
-        await runGit(["pull", "--ff-only"], NodePath.join(library, skill.directoryName));
+        const sourceReal = NodeFS.realpathSync(source);
+        if (!isInside(repoReal, sourceReal)) {
+          fail("That skill escapes its repository.");
+        }
+        const repoExcluded = await gitNonRegularPaths(
+          managed.repo,
+          remote.protocol,
+          child === "." ? undefined : [child],
+        );
+        const excludedRelPaths = scopedExcludedPaths(repoExcluded, child);
+        assertRegularSkillFile(source, excludedRelPaths);
+        const stagedSkillDir = NodePath.join(stagingRoot, "next");
+        copyTree(source, stagedSkillDir, {
+          excludedRelPaths,
+          containmentRootReal: repoReal,
+        });
+        assertRegularSkillFile(stagedSkillDir);
+        swapStagedDirectory(stagedSkillDir, destination, NodePath.join(stagingRoot, "backup"));
+      } catch (error) {
+        if (/^[0-9a-f]{40,64}$/i.test(prevHead)) {
+          try {
+            await runGit([...pinnedArgs, "reset", "--hard", prevHead], {
+              cwd: managed.repo,
+              isolateConfig: true,
+            });
+          } catch {
+            // Best-effort rollback of the holding repo.
+          }
+        }
+        throw error;
+      } finally {
+        NodeFS.rmSync(stagingRoot, { recursive: true, force: true });
       }
-    } catch {
-      fail("Git could not update that skill.");
+      return readLibrary(input.homeDir, input.stateDir);
     }
-    return readLibrary(input.homeDir, input.stateDir);
+
+    // Legacy root Git skill without a holding repo: re-clone into a holding repo and stage via copyTree.
+    NodeFS.mkdirSync(holdingRoot, { recursive: true });
+    if (remote.kind === "local") {
+      assertLocalRepoAllowed(remote.cloneTarget, library, holdingRoot);
+    }
+    const stagedRepo = NodeFS.mkdtempSync(NodePath.join(holdingRoot, STAGING_PREFIX));
+    const stagingRoot = NodeFS.mkdtempSync(NodePath.join(library, STAGING_PREFIX));
+    let movedRepoDir: string | undefined;
+    try {
+      try {
+        await runGit(buildGitCloneArgs(remote, stagedRepo), {
+          ceilingDir: holdingRoot,
+          isolateConfig: remote.protocol === "file",
+        });
+      } catch {
+        fail("Git could not update that skill.");
+      }
+      const repoReal = NodeFS.realpathSync(stagedRepo);
+      const repoExcluded = await gitNonRegularPaths(stagedRepo, remote.protocol);
+      assertRegularSkillFile(stagedRepo, repoExcluded);
+      const stagedSkillDir = NodePath.join(stagingRoot, "next");
+      copyTree(stagedRepo, stagedSkillDir, {
+        excludedRelPaths: repoExcluded,
+        containmentRootReal: repoReal,
+      });
+      assertRegularSkillFile(stagedSkillDir);
+      const repoDir = allocateHoldingRepoDir(holdingRoot, remote.repoName ?? skill.directoryName);
+      const backupDir = NodePath.join(stagingRoot, "backup");
+      NodeFS.renameSync(stagedRepo, repoDir);
+      movedRepoDir = repoDir;
+      swapStagedDirectory(stagedSkillDir, destination, backupDir);
+      try {
+        const nextManaged = {
+          ...state.managed,
+          [skill.directoryName]: {
+            ...managed,
+            repo: repoDir,
+            child: ".",
+          },
+        };
+        writeState(input.stateDir, { ...state, managed: nextManaged });
+      } catch (error) {
+        try {
+          NodeFS.rmSync(destination, { recursive: true, force: true });
+          NodeFS.renameSync(backupDir, destination);
+        } catch {
+          // Best-effort rollback of the previous skill directory.
+        }
+        throw error;
+      }
+      movedRepoDir = undefined;
+      return readLibrary(input.homeDir, input.stateDir);
+    } catch (error) {
+      if (movedRepoDir !== undefined) {
+        NodeFS.rmSync(movedRepoDir, { recursive: true, force: true });
+      }
+      throw error;
+    } finally {
+      NodeFS.rmSync(stagedRepo, { recursive: true, force: true });
+      NodeFS.rmSync(stagingRoot, { recursive: true, force: true });
+    }
   }
 
   if (command.type === "addFolder") {
-    const expanded = command.path.startsWith("~/")
-      ? NodePath.join(NodeOS.homedir(), command.path.slice(2))
-      : command.path;
-    const source = NodePath.resolve(expanded);
-    if (isInside(library, source)) fail("That folder is already in the library.");
-    const dirs = skillDirsIn(source);
+    if (hasControlChars(command.path)) fail("That folder path is not usable.");
+    sweepStaleStagingDirs(library);
+    const source = NodePath.resolve(expandHomePath(command.path, input.homeDir));
+    const sourceReal = realpathSafe(source);
+    if (sourceReal === null) fail("That folder has no SKILL.md.");
+    if (!isRegularDirectory(sourceReal)) {
+      fail("That folder is not a regular directory.");
+    }
+    const libraryReal = NodeFS.realpathSync(library);
+    if (isInside(libraryReal, sourceReal)) fail("That folder is already in the library.");
+    if (isInside(sourceReal, libraryReal)) fail("That folder contains the skill library.");
+
+    const dirs = skillDirsIn(sourceReal);
     if (dirs.length === 0) fail("That folder has no SKILL.md.");
-    const planned = dirs.map((dir) => ({ dir, name: NodePath.basename(dir) }));
-    for (const item of planned) {
-      if (!SAFE_NAME.test(item.name)) fail("That skill's folder name is not usable.");
-      if (NodeFS.existsSync(NodePath.join(library, item.name))) {
-        fail("That skill is already in the library.");
+    const singleRootSkill = dirs.length === 1 && dirs[0] === sourceReal;
+
+    const seenNames = new Set<string>();
+    const planned = dirs.map((dir) => {
+      const name = singleRootSkill ? NodePath.basename(source) : NodePath.basename(dir);
+      if (!SAFE_NAME.test(name)) fail("That skill's folder name is not usable.");
+      if (seenNames.has(name)) fail("That folder contains duplicate skill names.");
+      seenNames.add(name);
+      const destination = NodePath.join(library, name);
+      if (!isDirectChild(library, destination)) fail("That skill is outside the library.");
+      if (pathExistsOrSymlink(destination)) fail("That skill is already in the library.");
+      return { dir, from: singleRootSkill ? source : dir, name, destination };
+    });
+
+    const stagingRoot = NodeFS.mkdtempSync(NodePath.join(library, STAGING_PREFIX));
+    const committed: string[] = [];
+    try {
+      const staged = planned.map((item) => {
+        const stagedDir = NodePath.join(stagingRoot, item.name);
+        copyTree(item.dir, stagedDir, { containmentRootReal: sourceReal });
+        assertRegularSkillFile(stagedDir);
+        return { ...item, stagedDir };
+      });
+      const managed = { ...state.managed };
+      for (const item of staged) {
+        if (pathExistsOrSymlink(item.destination)) fail("That skill is already in the library.");
+        NodeFS.renameSync(item.stagedDir, item.destination);
+        committed.push(item.destination);
+        managed[item.name] = { source: "folder", from: item.from };
       }
+      writeState(input.stateDir, { ...state, managed });
+      return readLibrary(input.homeDir, input.stateDir);
+    } catch (error) {
+      for (const destination of committed) {
+        NodeFS.rmSync(destination, { recursive: true, force: true });
+      }
+      throw error;
+    } finally {
+      NodeFS.rmSync(stagingRoot, { recursive: true, force: true });
     }
-    const managed = { ...state.managed };
-    for (const item of planned) {
-      copyTree(item.dir, NodePath.join(library, item.name));
-      managed[item.name] = { source: "folder", from: item.dir };
-    }
-    writeState(input.stateDir, { ...state, managed });
-    return readLibrary(input.homeDir, input.stateDir);
   }
 
-  assertGitRemote(command.url);
-  const tempRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sshcode-skill-"));
+  const remote = parseGitRemote(command.url, input.homeDir);
+  NodeFS.mkdirSync(holdingRoot, { recursive: true });
+  sweepStaleStagingDirs(library);
+  sweepStaleStagingDirs(holdingRoot);
+  if (remote.kind === "local") {
+    assertLocalRepoAllowed(remote.cloneTarget, library, holdingRoot);
+  }
+  const stagedRepo = NodeFS.mkdtempSync(NodePath.join(holdingRoot, STAGING_PREFIX));
+  const stagingRoot = NodeFS.mkdtempSync(NodePath.join(library, STAGING_PREFIX));
+  const committedSkills: string[] = [];
+  let movedRepoDir: string | undefined;
   try {
     try {
-      await runGit(["clone", "--depth", "1", command.url, tempRoot]);
+      await runGit(buildGitCloneArgs(remote, stagedRepo), {
+        ceilingDir: holdingRoot,
+        isolateConfig: remote.protocol === "file",
+      });
     } catch {
       fail("Git could not clone that repository.");
     }
-    const dirs = skillDirsIn(tempRoot);
+    const stagedRepoReal = NodeFS.realpathSync(stagedRepo);
+    let topEntries: GitTreeEntry[];
+    try {
+      topEntries = await listGitTreeEntries(stagedRepo, remote.protocol, { recursive: false });
+    } catch (error) {
+      if (error instanceof Error && error.message === "That skill is too large to add.") {
+        throw error;
+      }
+      fail("That repository has no SKILL.md.");
+    }
+    const topByPath = new Map(topEntries.map((entry) => [entry.path, entry]));
+    const rootGitSkill = topByPath.get("SKILL.md");
+    if (rootGitSkill !== undefined && !isRegularGitBlob(rootGitSkill)) {
+      fail("SKILL.md must be a regular file.");
+    }
+
+    const dirs = skillDirsIn(stagedRepo);
     if (dirs.length === 0) fail("That repository has no SKILL.md.");
-    const rootSkill = dirs.length === 1 && dirs[0] === tempRoot;
-    const managed = { ...state.managed };
+    const rootSkill = dirs.length === 1 && dirs[0] === stagedRepo;
+
+    const planned: Array<{
+      readonly sourceDir: string;
+      readonly child: string;
+      readonly name: string;
+      readonly destination: string;
+    }> = [];
+
     if (rootSkill) {
-      const frontmatter = readSkillFrontmatter(NodePath.join(tempRoot, "SKILL.md"));
-      const repoName = lastUrlSegment(command.url);
+      const frontmatter = readSkillFrontmatter(NodePath.join(stagedRepo, "SKILL.md"), {
+        followSymlinks: false,
+      });
       const name = invocationName(
-        repoName !== undefined && SAFE_NAME.test(repoName) ? repoName : "skill",
+        remote.repoName !== undefined && SAFE_NAME.test(remote.repoName)
+          ? remote.repoName
+          : "skill",
         frontmatter.name,
       );
-      if (name === null) fail("That skill's name is not usable.");
+      if (name === null || !SAFE_NAME.test(name)) fail("That skill's name is not usable.");
       const destination = NodePath.join(library, name);
-      if (NodeFS.existsSync(destination)) fail("That skill is already in the library.");
-      NodeFS.renameSync(tempRoot, destination);
-      managed[name] = { source: "git", url: command.url };
-      writeState(input.stateDir, { ...state, managed });
-      return readLibrary(input.homeDir, input.stateDir);
+      if (!isDirectChild(library, destination)) fail("That skill is outside the library.");
+      if (pathExistsOrSymlink(destination)) fail("That skill is already in the library.");
+      planned.push({ sourceDir: stagedRepo, child: ".", name, destination });
+    } else {
+      const seenNames = new Set<string>();
+      for (const dir of dirs) {
+        const name = NodePath.basename(dir);
+        if (!SAFE_NAME.test(name)) fail("That skill's folder name is not usable.");
+        const topEntry = topByPath.get(name);
+        if (topEntry === undefined || topEntry.type !== "tree") continue;
+        if (seenNames.has(name)) fail("That repository contains duplicate skill names.");
+        seenNames.add(name);
+        const destination = NodePath.join(library, name);
+        if (!isDirectChild(library, destination)) fail("That skill is outside the library.");
+        if (pathExistsOrSymlink(destination)) fail("That skill is already in the library.");
+        planned.push({ sourceDir: dir, child: name, name, destination });
+      }
+      if (planned.length === 0) fail("That repository has no SKILL.md.");
     }
-    const slug = (lastUrlSegment(command.url) ?? "repo").replace(/[^A-Za-z0-9._-]/g, "-");
-    const repoDir = NodePath.join(input.stateDir, HOLDING_REPOS_DIR, slug || "repo");
-    if (NodeFS.existsSync(repoDir)) fail("That repository is already installed.");
-    NodeFS.mkdirSync(NodePath.dirname(repoDir), { recursive: true });
-    NodeFS.renameSync(tempRoot, repoDir);
-    for (const dir of dirs) {
-      const name = NodePath.basename(dir);
-      if (!SAFE_NAME.test(name)) fail("That skill's folder name is not usable.");
-      if (NodeFS.existsSync(NodePath.join(library, name)))
-        fail("That skill is already in the library.");
-    }
-    for (const dir of dirs) {
-      const name = NodePath.basename(dir);
-      copyTree(dir, NodePath.join(library, name));
-      managed[name] = { source: "git", url: command.url, repo: repoDir, child: name };
+
+    const repoNonRegular = await gitNonRegularPaths(
+      stagedRepo,
+      remote.protocol,
+      rootSkill ? undefined : planned.map((item) => item.child),
+    );
+
+    const staged = planned.map((item) => {
+      const excludedRelPaths = scopedExcludedPaths(repoNonRegular, item.child);
+      assertRegularSkillFile(item.sourceDir, excludedRelPaths);
+      const stagedDir = NodePath.join(stagingRoot, item.name);
+      copyTree(item.sourceDir, stagedDir, {
+        excludedRelPaths,
+        containmentRootReal: stagedRepoReal,
+      });
+      assertRegularSkillFile(stagedDir);
+      return { ...item, stagedDir };
+    });
+
+    const repoDir = allocateHoldingRepoDir(holdingRoot, remote.repoName ?? "repo");
+    NodeFS.renameSync(stagedRepo, repoDir);
+    movedRepoDir = repoDir;
+
+    const managed = { ...state.managed };
+    for (const item of staged) {
+      if (pathExistsOrSymlink(item.destination)) fail("That skill is already in the library.");
+      NodeFS.renameSync(item.stagedDir, item.destination);
+      committedSkills.push(item.destination);
+      managed[item.name] = {
+        source: "git",
+        url: remote.displayUrl,
+        repo: repoDir,
+        child: item.child,
+      };
     }
     writeState(input.stateDir, { ...state, managed });
+    movedRepoDir = undefined;
     return readLibrary(input.homeDir, input.stateDir);
+  } catch (error) {
+    for (const destination of committedSkills) {
+      NodeFS.rmSync(destination, { recursive: true, force: true });
+    }
+    if (movedRepoDir !== undefined) {
+      NodeFS.rmSync(movedRepoDir, { recursive: true, force: true });
+    }
+    throw error;
   } finally {
-    NodeFS.rmSync(tempRoot, { recursive: true, force: true });
+    NodeFS.rmSync(stagedRepo, { recursive: true, force: true });
+    NodeFS.rmSync(stagingRoot, { recursive: true, force: true });
   }
 }

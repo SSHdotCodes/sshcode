@@ -141,13 +141,68 @@ export function collectExternalUsageLinks(presentations: LimitPresentations) {
   return [...links.values()];
 }
 
+const normalized = (value: string | undefined): string | undefined => {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+};
+
+const normalizedLower = (value: string | undefined): string | undefined =>
+  normalized(value)?.toLowerCase();
+
+const knownValuesDiffer = (left: string | undefined, right: string | undefined): boolean =>
+  left !== undefined && right !== undefined && left !== right;
+
+interface ProviderIdentity {
+  readonly email: string | undefined;
+  readonly workspaceId: string | undefined;
+  readonly profileId: string | undefined;
+  readonly externalUsageUrl: string | undefined;
+  readonly authType: string | undefined;
+  readonly plan: string | undefined;
+}
+
+function providerIdentity(provider: ServerProvider): ProviderIdentity {
+  return {
+    email: normalizedLower(provider.auth.email),
+    workspaceId: normalized(provider.auth.workspaceId),
+    profileId: normalized(provider.auth.profileId),
+    externalUsageUrl: normalized(provider.usageLimits?.externalUsage?.url),
+    authType: normalizedLower(provider.auth.type),
+    plan: normalizedLower(provider.auth.label),
+  };
+}
+
+function hasExplicitAccountIdentity(identity: ProviderIdentity): boolean {
+  return (
+    identity.email !== undefined ||
+    identity.workspaceId !== undefined ||
+    identity.profileId !== undefined
+  );
+}
+
+function identitiesCompatible(left: ProviderIdentity, right: ProviderIdentity): boolean {
+  return (
+    !knownValuesDiffer(left.email, right.email) &&
+    !knownValuesDiffer(left.workspaceId, right.workspaceId) &&
+    !knownValuesDiffer(left.profileId, right.profileId) &&
+    !knownValuesDiffer(left.externalUsageUrl, right.externalUsageUrl) &&
+    !knownValuesDiffer(left.authType, right.authType) &&
+    !knownValuesDiffer(left.plan, right.plan)
+  );
+}
+
+function liveReadingWindows(provider: ServerProvider): readonly ServerProviderUsageWindow[] {
+  if (rememberedAccountFailure(provider)?.kind === "authentication_error") return [];
+  return provider.usageLimits?.windows ?? [];
+}
+
 /** Prefer the reported email; use an identical credential when no email is available. */
 function accountKey(
   driver: ServerProvider["driver"],
   email: string | undefined,
   limits?: ServerProviderUsageLimits,
 ): string | null {
-  const normalizedEmail = email?.trim().toLowerCase();
+  const normalizedEmail = normalizedLower(email);
   if (normalizedEmail) return `${driver}:${normalizedEmail}`;
   return limits?.credentialFingerprint
     ? `${driver}:credential:${limits.credentialFingerprint}`
@@ -161,25 +216,44 @@ function accountKey(
  * computer with the same numbers. Without a plan name it stays local to its computer.
  */
 function unnamedAccountKey(provider: ServerProvider): string | null {
-  const plan = provider.auth.label?.trim().toLowerCase();
-  return plan ? `${provider.driver}:unnamed:${provider.instanceId}:${plan}` : null;
+  const identity = providerIdentity(provider);
+  if (
+    hasExplicitAccountIdentity(identity) ||
+    provider.usageLimits?.credentialFingerprint !== undefined ||
+    // Compare external destinations in memory. Keep them out of identity keys.
+    identity.externalUsageUrl !== undefined
+  ) {
+    return null;
+  }
+  if (!identity.plan) return null;
+  return `${provider.driver}:unnamed:${provider.instanceId}:${identity.plan}`;
 }
 
 /** Two readings of one plan taken minutes apart: the same windows, close percents and resets. */
 function readingsAgree(
   first: readonly ServerProviderUsageWindow[],
   second: readonly ServerProviderUsageWindow[],
+  options?: { readonly requireOverlap?: boolean },
 ): boolean {
-  return first.every((window) => {
+  let shared = 0;
+  for (const window of first) {
     const other = second.find((candidate) => candidate.id === window.id);
-    if (other === undefined) return true;
+    if (other === undefined) continue;
+    shared++;
+    if (window.kind !== other.kind) return false;
     if (Math.abs(window.usedPercent - other.usedPercent) > 10) return false;
-    const resets = [window.resetsAt, other.resetsAt].map((at) => (at ? Date.parse(at) : NaN));
-    const [firstReset = NaN, secondReset = NaN] = resets;
-    return !Number.isFinite(firstReset) || !Number.isFinite(secondReset)
-      ? true
-      : Math.abs(firstReset - secondReset) <= 60 * 60_000;
-  });
+    const firstReset = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
+    const secondReset = other.resetsAt ? Date.parse(other.resetsAt) : NaN;
+    if (
+      Number.isFinite(firstReset) &&
+      Number.isFinite(secondReset) &&
+      Math.abs(firstReset - secondReset) > 60 * 60_000
+    ) {
+      return false;
+    }
+  }
+  if (options?.requireOverlap) return shared > 0;
+  return first.length === 0 || second.length === 0 || shared > 0;
 }
 
 /**
@@ -187,7 +261,8 @@ function readingsAgree(
  * `${environmentId}:${instanceId}`. A person's computers carry the same instances, so the same
  * instance elsewhere is the same plan: it joins that instance's account on another computer,
  * named or not, when the two readings agree. A computer that reads nothing joins too. Readings
- * far apart stay separate cards, since they cannot be one bucket.
+ * far apart, explicit user/workspace identities, a workstation's copied or chosen login, and
+ * different external usage destinations stay separate cards.
  */
 function sameInstanceKeys(
   presentations: LimitPresentations,
@@ -198,6 +273,8 @@ function sameInstanceKeys(
     Array<{
       readonly source: string;
       readonly key: string | null;
+      readonly identity: ProviderIdentity;
+      readonly credentialFingerprint: string | undefined;
       readonly windows: readonly ServerProviderUsageWindow[];
     }>
   >();
@@ -208,7 +285,9 @@ function sameInstanceKeys(
       entries.push({
         source: `${environmentId}:${provider.instanceId}`,
         key: keyOf(provider),
-        windows: provider.usageLimits?.windows ?? [],
+        identity: providerIdentity(provider),
+        credentialFingerprint: provider.usageLimits?.credentialFingerprint,
+        windows: liveReadingWindows(provider),
       });
       byInstance.set(instance, entries);
     }
@@ -216,19 +295,34 @@ function sameInstanceKeys(
   const keys = new Map<string, string>();
   for (const [instance, entries] of byInstance) {
     const groups = entries.flatMap((entry) =>
-      entry.key === null ? [] : [{ key: entry.key, windows: entry.windows }],
+      entry.key === null || hasExplicitAccountIdentity(entry.identity)
+        ? []
+        : [{ key: entry.key, identity: entry.identity, windows: entry.windows }],
     );
     for (const entry of entries) {
-      if (entry.key !== null) continue;
-      const group = groups.find((candidate) => readingsAgree(candidate.windows, entry.windows));
-      if (group !== undefined) {
+      if (
+        entry.key !== null ||
+        hasExplicitAccountIdentity(entry.identity) ||
+        entry.credentialFingerprint !== undefined
+      ) {
+        continue;
+      }
+      const matches = groups.filter(
+        (candidate) =>
+          identitiesCompatible(candidate.identity, entry.identity) &&
+          candidate.identity.externalUsageUrl === entry.identity.externalUsageUrl &&
+          readingsAgree(candidate.windows, entry.windows),
+      );
+      // Two direct accounts with identical numbers cannot identify a third reading.
+      const group = matches[0];
+      if (group !== undefined && matches.every((match) => match.key === group.key)) {
         if (group.windows.length === 0) group.windows = entry.windows;
         keys.set(entry.source, group.key);
         continue;
       }
       // The first card keeps one stable key; a reading far from every other one is its own.
       const key = groups.some((candidate) => candidate.key === instance) ? entry.source : instance;
-      groups.push({ key, windows: entry.windows });
+      groups.push({ key, identity: entry.identity, windows: entry.windows });
       keys.set(entry.source, key);
     }
   }
@@ -284,7 +378,8 @@ export function providerAccountKeyResolver(providers: readonly ServerProvider[])
 /**
  * One subscription account as the pooled views see it, whichever way it was
  * reported. Matching emails or credentials across environments name one
- * account, unless they name different workspaces. Its quota is one bucket, so
+ * account, unless they name different workspaces, and a workstation's copy of
+ * the owner's login names the owner's account. Its quota is one bucket, so
  * counting it twice would misstate what is left.
  */
 export interface LimitAccount {
@@ -504,6 +599,11 @@ export function collectLimitAccounts(
     presentations,
     (provider) => resolveKey(nativeReport(provider)) ?? unnamedAccountKey(provider),
   );
+  const keyOf = (source: string, provider: ServerProvider) =>
+    resolveKey(nativeReport(provider)) ??
+    unnamedAccountKey(provider) ??
+    instanceKeys.get(source) ??
+    source;
   for (const [environmentId, presentation] of presentations) {
     const label = presentation.entry.target.label;
     const providers = presentation.serverConfig?.providers ?? [];
@@ -533,31 +633,26 @@ export function collectLimitAccounts(
       ) {
         continue;
       }
-      merge(
-        resolveKey(nativeReport(provider)) ??
-          unnamedAccountKey(provider) ??
-          instanceKeys.get(`${environmentId}:${provider.instanceId}`) ??
-          `${environmentId}:${provider.instanceId}`,
-        {
-          key: `${environmentId}:${provider.instanceId}`,
-          sourceKeys: [`${environmentId}:${provider.instanceId}`],
-          driver: provider.driver,
-          displayName: provider.displayName?.trim() || null,
-          primary: provider.instanceId === primaryByDriver.get(provider.driver),
-          email: provider.auth.email,
-          plan: provider.auth.label,
-          accentColor: provider.accentColor,
-          ...(provider.iconUrl ? { iconUrl: provider.iconUrl } : {}),
-          hideRing: provider.hideLimitRing === true,
-          environments: [{ environmentId, label }],
-          sourceLabel: null,
-          redeem: { environmentId, input: { instanceId: provider.instanceId } },
-          ...(provider.incident === undefined ? {} : { incident: provider.incident }),
-          limits: provider.usageLimits,
-          ...(asOf === null ? {} : { asOf }),
-          ...(notice === null ? {} : { notice }),
-        },
-      );
+      const source = `${environmentId}:${provider.instanceId}`;
+      merge(keyOf(source, provider), {
+        key: source,
+        sourceKeys: [source],
+        driver: provider.driver,
+        displayName: provider.displayName?.trim() || null,
+        primary: provider.instanceId === primaryByDriver.get(provider.driver),
+        email: provider.auth.email,
+        plan: provider.auth.label,
+        accentColor: provider.accentColor,
+        ...(provider.iconUrl ? { iconUrl: provider.iconUrl } : {}),
+        hideRing: provider.hideLimitRing === true,
+        environments: [{ environmentId, label }],
+        sourceLabel: null,
+        redeem: { environmentId, input: { instanceId: provider.instanceId } },
+        ...(provider.incident === undefined ? {} : { incident: provider.incident }),
+        limits: provider.usageLimits,
+        ...(asOf === null ? {} : { asOf }),
+        ...(notice === null ? {} : { notice }),
+      });
     }
   }
   // Every hub account, including those a native instance also knows: the hub

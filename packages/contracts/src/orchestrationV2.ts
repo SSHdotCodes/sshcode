@@ -1,5 +1,6 @@
 import {
   ThreadAppearance,
+  ThreadTitleLook,
   DetectedThreadPicture,
   type ThreadBackground,
   type ThreadPicture,
@@ -50,7 +51,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
-import { ChatAttachment } from "./chatAttachment.ts";
+import { ChatAttachment, UserInputImage } from "./chatAttachment.ts";
 import { ChatTabRef, ModelComparison } from "./chatTabs.ts";
 import {
   OrchestrationGetFullThreadDiffInput,
@@ -132,6 +133,10 @@ export type OrchestrationV2ProviderRef = typeof OrchestrationV2ProviderRef.Type;
 export const OrchestrationV2AppThreadLineage = Schema.Struct({
   parentThreadId: Schema.NullOr(ThreadId),
   parentEnvironmentId: Schema.optional(EnvironmentId),
+  /** Last applied reparent generation for a remote subagent child (absent = 0). */
+  reparentGeneration: Schema.optional(NonNegativeInt),
+  /** The child's participation in its parent's board, including after a restart. */
+  teamBoard: Schema.optional(Schema.Boolean),
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
   rootThreadId: ThreadId,
 });
@@ -457,6 +462,10 @@ export const OrchestrationV2AppThread = Schema.Struct({
   title: TrimmedNonEmptyString,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  /** An agent's inline notice already shows this choice before the next run. */
+  agentSelectionAfterRunId: Schema.optional(Schema.NullOr(RunId)),
+  /** When an agent made this choice. A message queued earlier runs on its own pick without replacing it. */
+  agentSelectionAt: Schema.optional(Schema.DateTimeUtc),
   pendingAccountMove: Schema.optional(
     Schema.Struct({
       requestId: CommandId,
@@ -953,6 +962,16 @@ const DedupedBodyMarker = Schema.optionalKey(Schema.Literal(true));
 // Display activity after a delegated task has published its result. The task's
 // own status/result remain the delivery and grading record. Epoch times keep
 // this optional JSON snapshot identical in storage and on the wire.
+/**
+ * On a `system_notice`: these tasks moved to another chat (Take over subagents). Clients
+ * drop their cards from this chat; no event removes a row from a projection.
+ */
+export const OrchestrationV2MovedSubagents = Schema.Struct({
+  threadId: ThreadId,
+  taskIds: Schema.Array(NodeId),
+});
+export type OrchestrationV2MovedSubagents = typeof OrchestrationV2MovedSubagents.Type;
+
 const SubagentChildActivity = Schema.Struct({
   runId: RunId,
   status: Schema.Literals(["running", "completed", "failed", "cancelled", "interrupted"]),
@@ -1167,8 +1186,11 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       /** The subagent's own thread, when it has one. */
       childThreadId: Schema.optional(ThreadId),
       startedAt: Schema.optional(IsoDateTime),
-      /** Finished siblings from the same launch run, carried once per waiting group. */
+      /** Successfully completed siblings from this launch, counted on one waiting member only. */
       finishedSiblingCount: Schema.optional(NonNegativeInt),
+      failedSiblingCount: Schema.optional(NonNegativeInt),
+      /** Cancelled or interrupted. An idle child can resume and is not counted here. */
+      stoppedSiblingCount: Schema.optional(NonNegativeInt),
       /** A held queued message, actionable from the parent chat. */
       held: Schema.optional(Schema.Struct({ runId: RunId, since: IsoDateTime })),
     }),
@@ -1217,6 +1239,10 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   codexAdditionalContextDigest: Schema.optional(TrimmedNonEmptyString),
   /** ACP rejected this specific conversation's history. A broken transport alone is resumable. */
   invalidatedAcpSessionId: Schema.optional(TrimmedNonEmptyString),
+  /** Base64 bytes sent as inline media to this native ACP session, including steers. */
+  acpInlineMedia: Schema.optional(
+    Schema.Struct({ sessionId: TrimmedNonEmptyString, bytes: NonNegativeInt }),
+  ),
   /** ACP instruction blocks the native session already holds; survives runtime restarts. */
   acpInstructions: Schema.optional(
     Schema.Struct({
@@ -1412,6 +1438,9 @@ export const OrchestrationV2ProviderTurnTokenUsage = Schema.Struct({
   cachedInputTokens: Schema.optional(NonNegativeInt),
   outputTokens: Schema.optional(NonNegativeInt),
   reasoningOutputTokens: Schema.optional(NonNegativeInt),
+  /** The harness's active policy can reserve part of maxTokens for compaction. */
+  compactsAutomatically: Schema.optional(Schema.Boolean),
+  autoCompactThreshold: Schema.optional(PositiveInt),
   /** Prompt cache lifetime the provider wrote with this report. Clients treat
       the cache as cold once `updatedAt` is this old. */
   promptCacheTtlMs: Schema.optional(PositiveInt),
@@ -1669,11 +1698,14 @@ export const OrchestrationV2UserInputQuestion = Schema.Struct({
   id: TrimmedNonEmptyString,
   header: TrimmedNonEmptyString,
   question: TrimmedNonEmptyString,
+  /** One reference picture shown above the options. */
+  image: Schema.optional(UserInputImage),
   options: Schema.Array(
     Schema.Struct({
       label: TrimmedNonEmptyString,
       description: TrimmedNonEmptyString,
       value: Schema.optional(Schema.String),
+      image: Schema.optional(UserInputImage),
     }),
   ),
   multiSelect: Schema.optional(Schema.Boolean),
@@ -1743,6 +1775,39 @@ export function inferUserInputSelectedOptionLabels(
       .slice(0, 1)
       .map((option) => option.label);
   });
+}
+
+/** The pictures of the options an answer picked, by question id. Undefined when none. */
+export function pickedUserInputImages(
+  questions: ReadonlyArray<Pick<OrchestrationV2UserInputQuestion, "id" | "options">>,
+  answers: Readonly<Record<string, unknown>>,
+): Record<string, ReadonlyArray<UserInputImage>> | undefined {
+  const entries = questions.flatMap((question) => {
+    if (!question.options.some((option) => option.image !== undefined)) return [];
+    const labels = new Set(inferUserInputSelectedOptionLabels(question, answers[question.id]));
+    const images = question.options.flatMap((option) =>
+      option.image !== undefined && labels.has(option.label) ? [option.image] : [],
+    );
+    return images.length > 0 ? [[question.id, images] as const] : [];
+  });
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/**
+ * Questions as an agent reads them: each picture is its file name, since an
+ * attachment id means nothing to a model and costs tokens.
+ */
+export function userInputQuestionsForAgent<
+  Question extends Pick<OrchestrationV2UserInputQuestion, "image" | "options">,
+>(questions: ReadonlyArray<Question>) {
+  return questions.map(({ image, options, ...question }) => ({
+    ...question,
+    ...(image === undefined ? {} : { image: image.name }),
+    options: options.map(({ image: optionImage, ...option }) => ({
+      ...option,
+      ...(optionImage === undefined ? {} : { image: optionImage.name }),
+    })),
+  }));
 }
 
 /** Questions visible given earlier picked option labels, evaluated in card order. */
@@ -1909,6 +1974,8 @@ export const OrchestrationV2ProviderFailure = Schema.Struct({
   /** Reported reset time; absent when the provider cannot name one. */
   resetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   verificationUrl: Schema.optionalKey(GoogleAccountVerificationUrl),
+  /** A held GPU stopped this specific local model before the turn began. */
+  // Model slot metadata (populated only by runtimes with local slot limits).
   /** The rejection applies to the model used in this turn. */
   usageLimitScope: Schema.optionalKey(Schema.Literal("model")),
   /** The provider's rejected usage-window ids, when it names them. */
@@ -1949,6 +2016,22 @@ export const OrchestrationV2ModelSwitch = Schema.Struct({
   to: ModelSelection,
 });
 export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
+
+/**
+ * Set by the adapter on a tool call that only waits: Codex's interruptible sleep (`until`) or its
+ * wait for agents (`agents`, how many). Presentation only: lists show such a turn waiting.
+ */
+export const OrchestrationV2TurnItemWait = Schema.Struct({
+  until: Schema.optional(IsoDateTime),
+  agents: Schema.optional(NonNegativeInt),
+});
+export type OrchestrationV2TurnItemWait = typeof OrchestrationV2TurnItemWait.Type;
+
+/**
+ * Set on a provider's subagent while the lead's call that launched it is still open, so the lead
+ * waits on it (a Claude foreground Agent). Presentation only.
+ */
+const SubagentForeground = Schema.optional(Schema.Literal(true));
 
 const OrchestrationV2TurnItemBaseFields = {
   toolNonExecutionKind: Schema.optional(Schema.String),
@@ -2021,6 +2104,9 @@ const OrchestrationV2SecretRequestFields = {
 } as const;
 
 export const ASSISTANT_TURN_FRAMING_NOTICE_PREFIX = "assistant-turn-framing:";
+export const AGENT_MODEL_NOTICE_PREFIX = "agent-model:";
+/** Notices of subagents moving between chats; they sit after the chat's latest turn. */
+export const SUBAGENTS_MOVED_NOTICE_PREFIX = "subagents-moved:";
 
 // Stored on the existing preparation item so a week's measurements survive trace rotation.
 const LaunchDecision = Schema.String.check(Schema.isMaxLength(32));
@@ -2174,6 +2260,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("system_notice"),
     message: Schema.String,
+    movedSubagents: Schema.optional(OrchestrationV2MovedSubagents),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2247,6 +2334,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     subagentId: NodeId,
     childActivity: Schema.optional(SubagentChildActivity),
     origin: Schema.Literals(["provider_native", "app_owned"]),
+    foreground: SubagentForeground,
     driver: ProviderDriverKind,
     providerInstanceId: ProviderInstanceId,
     childThreadId: Schema.NullOr(ThreadId),
@@ -2261,6 +2349,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("dynamic_tool"),
     toolName: Schema.NullOr(TrimmedNonEmptyString),
+    wait: Schema.optional(OrchestrationV2TurnItemWait),
     viewedImagePath: Schema.optional(TrimmedNonEmptyString),
     /** Bounded image metadata for tool output, in asset-index order. */
     outputImages: Schema.optional(
@@ -2344,7 +2433,7 @@ const OrchestrationV2EventBase = Schema.Struct({
   nodeId: Schema.optional(NodeId),
   driver: Schema.optional(ProviderDriverKind),
   providerInstanceId: Schema.optional(ProviderInstanceId),
-  /** Closes leftover state without recording new activity in the thread. */
+  /** Changes state without recording new activity in the thread, such as closing leftovers. */
   cleanup: Schema.optional(Schema.Literal(true)),
   rawEventId: Schema.optional(RawEventId),
   occurredAt: Schema.DateTimeUtc,
@@ -2502,6 +2591,12 @@ export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
 export function preservesThreadActivityTime(event: OrchestrationV2DomainEvent): boolean {
   return (
     event.cleanup === true ||
+    ((event.type === "thread.model-selection-updated" ||
+      event.type === "thread.provider-switched") &&
+      event.payload.agentSelectionAfterRunId !== undefined) ||
+    (event.type === "turn-item.updated" &&
+      event.payload.type === "system_notice" &&
+      event.payload.id.startsWith(AGENT_MODEL_NOTICE_PREFIX)) ||
     event.type === "provider-session.attached" ||
     event.type === "provider-session.updated" ||
     event.type === "provider-session.detached"
@@ -2573,6 +2668,13 @@ export const OrchestrationV2ThreadShellStep = Schema.Struct({
   /** A short detail: the command line, file name, search or tool name. */
   detail: Schema.NullOr(Schema.String),
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
+  /**
+   * Still going: a command or tool the agent is waiting on. Lists keep such a chat "Working"
+   * however long the step stays silent. Omitted by servers that predate it.
+   */
+  running: Schema.optional(Schema.Boolean),
+  /** Last event for a command still in progress, separate from the chat and its read receipt. */
+  lastCommandUpdateAt: Schema.optionalKey(IsoDateTime),
 });
 export type OrchestrationV2ThreadShellStep = typeof OrchestrationV2ThreadShellStep.Type;
 
@@ -2622,6 +2724,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   activeRunId: Schema.NullOr(RunId),
+  /** The running turn can outlive a change to the next turn's account. */
+  activeRunProviderInstanceId: Schema.optionalKey(ProviderInstanceId),
   /**
    * orchestrationV2RunWorkStartedAt of the activity-owning run: a wake keeps
    * the start of the work it continues; request time while preparing.
@@ -2714,6 +2818,20 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
       Schema.Struct({
         reference: TrimmedNonEmptyString,
         runId: Schema.optional(RunId),
+      }),
+    ),
+  ),
+  /**
+   * Presentation only. Sent whenever the activity run is running: null while it works, set while
+   * everything it has in progress only waits (sleeps, agent and chat waits, foreground
+   * subagents). `subagents` counts what it waits on when known. Absent from servers before it.
+   */
+  turnWait: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        since: Schema.optional(IsoDateTime),
+        until: Schema.optional(IsoDateTime),
+        subagents: Schema.optional(NonNegativeInt),
       }),
     ),
   ),
@@ -2885,6 +3003,7 @@ export const ThreadPinnedMessageJson = ThreadPinnedMessage.mapFields((fields) =>
 export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((fields) => ({
   ...fields,
   pinnedMessages: Schema.optional(Schema.Array(ThreadPinnedMessageJson)),
+  agentSelectionAt: Schema.optional(Schema.DateTimeUtcFromString),
   createdAt: Schema.DateTimeUtcFromString,
   updatedAt: Schema.DateTimeUtcFromString,
   archivedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
@@ -3177,6 +3296,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("system_notice"),
     message: Schema.String,
+    movedSubagents: Schema.optional(OrchestrationV2MovedSubagents),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
@@ -3246,6 +3366,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     subagentId: NodeId,
     childActivity: Schema.optional(SubagentChildActivity),
     origin: Schema.Literals(["provider_native", "app_owned"]),
+    foreground: SubagentForeground,
     driver: ProviderDriverKind,
     providerInstanceId: ProviderInstanceId,
     childThreadId: Schema.NullOr(ThreadId),
@@ -3257,6 +3378,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("dynamic_tool"),
     toolName: Schema.NullOr(TrimmedNonEmptyString),
+    wait: Schema.optional(OrchestrationV2TurnItemWait),
     viewedImagePath: Schema.optional(TrimmedNonEmptyString),
     /** Bounded image metadata for tool output, in asset-index order. */
     outputImages: Schema.optional(
@@ -3331,6 +3453,13 @@ export const OrchestrationV2LatestVisibleMessageSummaryJson =
 export type OrchestrationV2LatestVisibleMessageSummaryJson =
   typeof OrchestrationV2LatestVisibleMessageSummaryJson.Type;
 
+// A command in progress has a nested timestamp. It also crosses the disk
+// boundary when a shell is saved without a transport codec.
+const OrchestrationV2ThreadShellStepJson = OrchestrationV2ThreadShellStep.mapFields((fields) => ({
+  ...fields,
+  startedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+}));
+
 export const OrchestrationV2ThreadShellJson = OrchestrationV2ThreadShell.mapFields((fields) => ({
   ...fields,
   pinnedMessages: Schema.optional(Schema.Array(ThreadPinnedMessageJson)),
@@ -3340,6 +3469,7 @@ export const OrchestrationV2ThreadShellJson = OrchestrationV2ThreadShell.mapFiel
   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   pendingRuntimeRequest: Schema.NullOr(OrchestrationV2PendingRuntimeRequestSummaryJson),
   latestVisibleMessage: Schema.NullOr(OrchestrationV2LatestVisibleMessageSummaryJson),
+  currentStep: Schema.optional(Schema.NullOr(OrchestrationV2ThreadShellStepJson)),
   latestUserMessageAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   latestUserAuthoredMessageAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   activityLastAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
@@ -3589,6 +3719,21 @@ export const OrchestrationV2MessageDispatchCommand = Schema.Struct({
   ]),
 });
 
+/** Only an actual picker action carries this receipt. It travels with the
+ * command, never with a model selection reused by a child, retry or schedule. */
+export const ModelPickerChoice = Schema.Struct({
+  model: TrimmedNonEmptyString,
+  modelPickedAt: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
+  effort: Schema.optionalKey(
+    Schema.Struct({
+      id: TrimmedNonEmptyString,
+      value: Schema.NullOr(TrimmedNonEmptyString),
+      pickedAt: Schema.Int.check(Schema.isGreaterThan(0)),
+    }),
+  ),
+});
+export type ModelPickerChoice = typeof ModelPickerChoice.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.create"),
@@ -3597,6 +3742,7 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     projectId: ProjectId,
     title: TrimmedNonEmptyString,
+    modelPick: Schema.optionalKey(ModelPickerChoice),
     modelSelection: ModelSelection,
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
@@ -3810,6 +3956,7 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     requestId: CommandId,
     title: Schema.optional(TrimmedNonEmptyString),
+    titleLook: Schema.optional(ThreadTitleLook),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.runtime-mode.set"),
@@ -3827,6 +3974,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.model-selection.set"),
     commandId: CommandId,
     threadId: ThreadId,
+    modelPick: Schema.optionalKey(ModelPickerChoice),
     modelSelection: ModelSelection,
     /** Apply this pending request immediately, if it is still current. */
     switchNow: Schema.optional(CommandId),
@@ -3988,6 +4136,7 @@ export const OrchestrationV2Command = Schema.Union([
     parentNodeId: NodeId,
     task: TrimmedNonEmptyString,
     role: Schema.optional(OrchestrationV2SubagentRole),
+    teamBoard: Schema.optional(Schema.Boolean),
     /** Assigned workflow policy travels with the child, independent of its title or model. */
     context: Schema.optional(OrchestrationMessageContext),
     title: Schema.optional(TrimmedNonEmptyString),
@@ -4034,6 +4183,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("provider.switch"),
     commandId: CommandId,
     threadId: ThreadId,
+    modelPick: Schema.optionalKey(ModelPickerChoice),
     modelSelection: ModelSelection,
     /** Apply this pending request immediately, if it is still current. */
     switchNow: Schema.optional(CommandId),
@@ -4058,6 +4208,32 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     parentThreadId: ThreadId,
     taskId: NodeId,
+  }),
+  /**
+   * Moves app-owned subagents of `fromThreadId`, with their children, to `threadId`'s live
+   * run `runId`. The caller holds every listed thread's lock (and remote tasks' locks).
+   */
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.adopt"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    fromThreadId: ThreadId,
+    childThreadIds: Schema.Array(ThreadId),
+    /** Remote subagent child chats moved with this command. */
+    remoteChildThreadIds: Schema.optional(Schema.Array(ThreadId)),
+    /** Locked subagents below the moved children; they join the adopter's tree. */
+    descendantThreadIds: Schema.Array(ThreadId),
+  }),
+  /** Updates a remote subagent child thread's recorded parent on the host where it runs. */
+  Schema.Struct({
+    type: Schema.Literal("thread.remote-parent.reparent"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    parentEnvironmentId: EnvironmentId,
+    fromParentThreadId: ThreadId,
+    toParentThreadId: ThreadId,
+    generation: NonNegativeInt,
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.sync"),
@@ -4209,10 +4385,21 @@ export type OrchestrationV2ServerCommand =
   | (Extract<OrchestrationV2Command, { readonly type: "thread.create" }> & {
       readonly worktreePending?: true;
     })
+  // Only authenticated MCP intake can request a next-turn-only change and supply its notice.
+  | (Extract<OrchestrationV2Command, { readonly type: "thread.model-selection.set" }> & {
+      readonly creationSource: "mcp";
+      readonly switchNow?: never;
+      /** A GUI tap receipt is never part of an agent edit, including a user-requested one. */
+      readonly modelPick?: never;
+      readonly expectedSelection: ModelSelection;
+      readonly notice: string;
+    })
   | (Extract<OrchestrationV2Command, { readonly type: "thread.metadata.update" }> & {
       readonly worktreePending?: boolean;
       /** Prepared by owner picture intake. Public metadata commands cannot supply asset references. */
       readonly appearancePatch?: {
+        /** Only the title service can attach this compare-and-set suggestion. */
+        readonly suggested?: { readonly forTitle: string; readonly code: string };
         readonly picture?: ThreadPicture | null;
         readonly background?: ThreadBackground | null;
       };
@@ -4264,6 +4451,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   searchThread: "orchestration.searchThread",
   searchThreadStream: "orchestration.searchThreadStream",
   getArchivedShellSnapshot: "orchestration.getArchivedShellSnapshot",
+  getThreadCatchUp: "orchestration.getThreadCatchUp",
   getThreadShell: "orchestration.getThreadShell",
   getThreadFamily: "orchestration.getThreadFamily",
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
@@ -4276,6 +4464,8 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
   startSubagent: "orchestration.startSubagent",
+  subagentTakeoverSources: "orchestration.subagentTakeoverSources",
+  takeOverSubagents: "orchestration.takeOverSubagents",
   subscribeArchivedShell: "orchestration.subscribeArchivedShell",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
@@ -4352,6 +4542,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
   generateTitle: Schema.optional(Schema.Boolean),
+  modelPick: Schema.optionalKey(ModelPickerChoice),
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -4668,6 +4859,32 @@ export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<Orch
   },
 ) {}
 
+/** A visit has fixed boundaries even after the current read receipt arrives. */
+export const ThreadCatchUpInput = Schema.Struct({
+  threadId: ThreadId,
+  since: IsoDateTime,
+  through: IsoDateTime,
+  /** Overview may also extend a live job's clipped sidebar line. */
+  currentRunId: Schema.optionalKey(RunId),
+});
+export type ThreadCatchUpInput = typeof ThreadCatchUpInput.Type;
+export const ThreadCatchUp = Schema.Struct({
+  replies: NonNegativeInt,
+  agentsCompleted: NonNegativeInt,
+  agentsFailed: NonNegativeInt,
+  restarts: NonNegativeInt,
+  retries: NonNegativeInt,
+  /** Kept separate from finished replies and never counted as a milestone. */
+  current: Schema.optionalKey(Schema.Struct({ at: IsoDateTime, text: Schema.String })),
+  updates: Schema.Array(
+    Schema.Struct({
+      at: IsoDateTime,
+      text: Schema.String,
+    }),
+  ),
+});
+export type ThreadCatchUp = typeof ThreadCatchUp.Type;
+
 export class OrchestrationV2GetThreadProjectionError extends Schema.TaggedError<OrchestrationV2GetThreadProjectionError>()(
   "OrchestrationV2GetThreadProjectionError",
   {
@@ -4702,6 +4919,51 @@ export class OrchestrationV2StartSubagentError extends Schema.TaggedError<Orches
   {
     threadId: ThreadId,
     /** Written for the person who pressed Start. */
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+export const OrchestrationV2SubagentTakeoverSourcesInput = Schema.Struct({
+  /** The chat that would take them over; never listed itself. */
+  threadId: ThreadId,
+});
+export type OrchestrationV2SubagentTakeoverSourcesInput =
+  typeof OrchestrationV2SubagentTakeoverSourcesInput.Type;
+
+/** A chat on this computer with subagents still working or holding an unread result. */
+export const OrchestrationV2SubagentTakeoverSource = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.String,
+  /** Its subagent chats that would move. */
+  count: NonNegativeInt,
+});
+export type OrchestrationV2SubagentTakeoverSource =
+  typeof OrchestrationV2SubagentTakeoverSource.Type;
+
+export const OrchestrationV2TakeOverSubagentsInput = Schema.Struct({
+  commandId: CommandId,
+  /** The chat taking over. Results, questions and follow-ups come to it from now on. */
+  threadId: ThreadId,
+  fromThreadId: ThreadId,
+});
+export type OrchestrationV2TakeOverSubagentsInput =
+  typeof OrchestrationV2TakeOverSubagentsInput.Type;
+
+export const OrchestrationV2TakeOverSubagentsResult = Schema.Struct({
+  /** Subagent chats moved. */
+  moved: NonNegativeInt,
+  /** Why the others stayed, one line each. */
+  skipped: Schema.Array(Schema.String),
+});
+export type OrchestrationV2TakeOverSubagentsResult =
+  typeof OrchestrationV2TakeOverSubagentsResult.Type;
+
+export class OrchestrationV2TakeOverSubagentsError extends Schema.TaggedError<OrchestrationV2TakeOverSubagentsError>()(
+  "OrchestrationV2TakeOverSubagentsError",
+  {
+    threadId: ThreadId,
+    /** Written for the person who pressed the button. */
     message: Schema.String,
     cause: Schema.optional(Schema.Defect()),
   },
@@ -4967,6 +5229,10 @@ export const OrchestrationV2RpcSchemas = {
     input: Schema.Struct({}),
     output: OrchestrationV2ArchivedShellSnapshot,
   },
+  getThreadCatchUp: {
+    input: ThreadCatchUpInput,
+    output: ThreadCatchUp,
+  },
   getThreadShell: {
     input: Schema.Struct({ threadId: ThreadId }),
     output: Schema.NullOr(OrchestrationV2ThreadShell),
@@ -5006,6 +5272,14 @@ export const OrchestrationV2RpcSchemas = {
   startSubagent: {
     input: OrchestrationV2StartSubagentInput,
     output: OrchestrationV2StartSubagentResult,
+  },
+  subagentTakeoverSources: {
+    input: OrchestrationV2SubagentTakeoverSourcesInput,
+    output: Schema.Array(OrchestrationV2SubagentTakeoverSource),
+  },
+  takeOverSubagents: {
+    input: OrchestrationV2TakeOverSubagentsInput,
+    output: OrchestrationV2TakeOverSubagentsResult,
   },
   subscribeArchivedShell: {
     input: Schema.Struct({}),

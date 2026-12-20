@@ -17,6 +17,7 @@ import {
   createQuestionHistoryProjector,
   derivePendingThreadRequests,
   hasPendingUserInputWithoutItem,
+  questionTileAspectRatio,
   seedUserInputDraftAnswers,
 } from "./threadRequests.ts";
 
@@ -267,5 +268,20 @@ it("preserves restored question history and update metadata while another row st
   expect(visibleTurnItemsRevision(updated)).toMatchObject({
     previousRevision: visibleTurnItemsRevision(restored).revision,
     index: 1,
+  });
+});
+
+describe("questionTileAspectRatio", () => {
+  it("frames tall screenshots tall and wide ones wide, within 3:4 to 2:1", () => {
+    expect(
+      questionTileAspectRatio([
+        { width: 338, height: 454 },
+        { width: 338, height: 454 },
+      ]),
+    ).toBe(3 / 4);
+    expect(questionTileAspectRatio([{ width: 1600, height: 1000 }])).toBe(1.6);
+    expect(questionTileAspectRatio([{ width: 3000, height: 500 }])).toBe(2);
+    expect(questionTileAspectRatio([undefined, { width: 900, height: 900 }])).toBe(1);
+    expect(questionTileAspectRatio([undefined])).toBe(16 / 10);
   });
 });

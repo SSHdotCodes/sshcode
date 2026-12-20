@@ -496,6 +496,45 @@ describe("prepareTurnAttachments", () => {
     ]);
   });
 
+  it.each(["expired", "moved"])(
+    "uploads the original again after its server copy is %s",
+    async (reason) => {
+      if (reason === "expired")
+        mocks.executeAtomQuery.mockResolvedValue({
+          _tag: "Failure",
+          error: { _tag: "AssetAttachmentNotFoundError" },
+        });
+      const original = {
+        name: "full.png",
+        mimeType: "image/png" as const,
+        sizeBytes: 8,
+        width: 4032,
+        height: 3024,
+      };
+      const prepared = await prepareTurnAttachments({
+        environmentId,
+        supportsImageUploads: true,
+        attachments: [
+          {
+            ...fileBackedImage,
+            originalFileUri: "file:///documents/t3-composer-attachments/full.png",
+            original,
+            originalUploaded: true,
+            uploadedAttachmentId: "old",
+            uploadEnvironmentId:
+              reason === "expired" ? environmentId : EnvironmentId.make("another"),
+            sentSize: { width: 2000, height: 1500 },
+          },
+        ],
+      });
+      expect(mocks.upload).toHaveBeenCalledTimes(2);
+      expect(prepared).toMatchObject({
+        status: "ready",
+        attachments: [{ id: MINTED_ID, original }],
+      });
+    },
+  );
+
   it("uploads the original sidecar after the sent copy and links it to the same attachment", async () => {
     const withOriginal = {
       ...fileBackedImage,

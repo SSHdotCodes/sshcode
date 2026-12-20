@@ -28,7 +28,25 @@ export class MobileSecureStorage extends Context.Service<
   }
 >()("@t3tools/mobile/persistence/MobileSecureStorage") {}
 
-function getItemSyncFn(): ((key: string) => string | null) | null {
+/**
+ * Non-migratable unlocked-only Keychain accessibility for interactive-only secrets (connection
+ * catalog tokens, DPoP proof key, cached relay tokens, device id). Keeps credentials off
+ * iCloud/device backups and unreadable while locked without introducing unlock prompts.
+ * Runtime startup gates reads behind `whenProtectedDataAvailable()` so locked launches recover
+ * cleanly once unlocked.
+ */
+export function deviceOnlySecureStoreOptions(): SecureStore.SecureStoreOptions | undefined {
+  try {
+    const accessible = SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY;
+    return typeof accessible === "number" ? { keychainAccessible: accessible } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function getItemSyncFn():
+  | ((key: string, options?: SecureStore.SecureStoreOptions) => string | null)
+  | null {
   try {
     const fn = SecureStore.getItem;
     return typeof fn === "function" ? fn : null;
@@ -41,29 +59,37 @@ function getItemSyncFn(): ((key: string) => string | null) | null {
 // in the task that starts them instead of yielding behind UI evaluation.
 export const make = MobileSecureStorage.of({
   getItem: Effect.fn("MobileSecureStorage.getItem")((key) => {
+    const options = deviceOnlySecureStoreOptions();
     const getItemSync = getItemSyncFn();
     return getItemSync
       ? Effect.try({
-          try: () => getItemSync(key),
+          try: () => (options ? getItemSync(key, options) : getItemSync(key)),
           catch: (cause) => new MobileSecureStorageError({ operation: "read", key, cause }),
         })
       : Effect.tryPromise({
-          try: () => SecureStore.getItemAsync(key),
+          try: () =>
+            options ? SecureStore.getItemAsync(key, options) : SecureStore.getItemAsync(key),
           catch: (cause) => new MobileSecureStorageError({ operation: "read", key, cause }),
         });
   }),
-  setItem: Effect.fn("MobileSecureStorage.setItem")((key, value) =>
-    Effect.tryPromise({
-      try: () => SecureStore.setItemAsync(key, value),
+  setItem: Effect.fn("MobileSecureStorage.setItem")((key, value) => {
+    const options = deviceOnlySecureStoreOptions();
+    return Effect.tryPromise({
+      try: () =>
+        options
+          ? SecureStore.setItemAsync(key, value, options)
+          : SecureStore.setItemAsync(key, value),
       catch: (cause) => new MobileSecureStorageError({ operation: "write", key, cause }),
-    }),
-  ),
-  removeItem: Effect.fn("MobileSecureStorage.removeItem")((key) =>
-    Effect.tryPromise({
-      try: () => SecureStore.deleteItemAsync(key),
+    });
+  }),
+  removeItem: Effect.fn("MobileSecureStorage.removeItem")((key) => {
+    const options = deviceOnlySecureStoreOptions();
+    return Effect.tryPromise({
+      try: () =>
+        options ? SecureStore.deleteItemAsync(key, options) : SecureStore.deleteItemAsync(key),
       catch: (cause) => new MobileSecureStorageError({ operation: "delete", key, cause }),
-    }),
-  ),
+    });
+  }),
 });
 
 export const layer = Layer.succeed(MobileSecureStorage, make);

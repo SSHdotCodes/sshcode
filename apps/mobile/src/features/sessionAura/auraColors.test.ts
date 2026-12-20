@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { TITLE_COLORS } from "@t3tools/shared/titleLook";
 
 import { auraPalette, auraSwatch, glowColor, hueAuraColor, parseAuraColor } from "./auraColors";
 
@@ -17,23 +18,29 @@ describe("aura colors", () => {
     expect(parseAuraColor("tomato")).toBeNull();
   });
 
-  it("turns the second color by the chat's shift and keeps lightness", () => {
-    const [, , hue] = parseAuraColor("#35e07a")!;
-    const lightness = 0.74;
-    // Out-of-gamut channels clip (as Chromium draws oklch), so chroma may drop a little.
-    const turned = parseAuraColor(auraPalette("#35e07a", 40, true).aura2())!;
-    expect(turned[2]).toBeCloseTo(hue + 40, 0);
-    expect(turned[0]).toBeCloseTo(lightness, 1);
+  it("keeps the chosen hue through the entire range of shading on both themes", () => {
+    for (const { hex } of Object.values(TITLE_COLORS)) {
+      const hue = parseAuraColor(hex)![2];
+      for (const shade of [-0.076, 0.076]) {
+        for (const dark of [true, false]) {
+          const palette = auraPalette(hex, shade, dark);
+          for (const channel of [palette.aura, palette.aura2, palette.aura3]) {
+            const delta = Math.abs(parseAuraColor(channel())![2] - hue);
+            expect(Math.min(delta, 360 - delta)).toBeLessThan(2);
+          }
+        }
+      }
+    }
   });
 
   it("mixes cores toward white on dark screens and toward black on light ones", () => {
     const sum = (color: string) => rgb(color).reduce((total, channel) => total + channel, 0);
-    const base = sum(auraPalette("#3fb6ff", 30, true).aura());
-    expect(sum(auraPalette("#3fb6ff", 30, true).core())).toBeGreaterThan(base);
-    expect(sum(auraPalette("#3fb6ff", 30, true).hot())).toBeGreaterThan(
-      sum(auraPalette("#3fb6ff", 30, true).core()),
+    const base = sum(auraPalette("#3fb6ff", 0.03, true).aura());
+    expect(sum(auraPalette("#3fb6ff", 0.03, true).core())).toBeGreaterThan(base);
+    expect(sum(auraPalette("#3fb6ff", 0.03, true).hot())).toBeGreaterThan(
+      sum(auraPalette("#3fb6ff", 0.03, true).core()),
     );
-    expect(sum(auraPalette("#3fb6ff", 30, false).core())).toBeLessThan(base);
+    expect(sum(auraPalette("#3fb6ff", 0.03, false).core())).toBeLessThan(base);
   });
 
   it("quiets the chat's color: same hue, lightness 0.74, chroma at most 0.11", () => {

@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -353,6 +354,33 @@ it.effect("retries a question notice whose dispatch failed, a bounded number of 
     yield* Fiber.join(givenUp);
     assert.deepEqual(yield* Queue.clear(attempts), []);
     assert.lengthOf(yield* notices, 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a parent finishing ignores closed tasks and tasks from other runs", () =>
+  Effect.gen(function* () {
+    const { parentCompleted, parentThreadId, task } = yield* setup("catchup-scope");
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id,thread_id,run_id,parent_node_id,provider,origin,status,updated_at,payload_json)
+      SELECT subagent_id||':done',thread_id,run_id,parent_node_id,provider,origin,'completed',updated_at,'{}'
+      FROM orchestration_v2_projection_subagents WHERE thread_id=${parentThreadId}
+      UNION ALL
+      SELECT subagent_id||':other',thread_id,'previous',parent_node_id,provider,origin,'waiting',updated_at,'{}'
+      FROM orchestration_v2_projection_subagents WHERE thread_id=${parentThreadId}`;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const reads: string[] = [];
+    const { reactor } = yield* makeReactor().pipe(
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, {
+        ...projections,
+        getThreadRecords: (threadId, fields, options) => {
+          reads.push(threadId);
+          return projections.getThreadRecords(threadId, fields, options);
+        },
+      }),
+    );
+    yield* reactor.handle(parentCompleted);
+    assert.deepEqual(reads, [parentThreadId, task.childThreadId!]);
   }).pipe(Effect.provide(layerTest)),
 );
 

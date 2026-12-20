@@ -125,6 +125,15 @@ function isMistralVibeImageLimit(cause: unknown): cause is EffectAcpErrors.AcpRe
   );
 }
 
+/**
+ * Vibe 3.2 reports an MCP server that failed to load as agent text; its
+ * `integrations_unavailable` code stays inside Vibe. Only that sentence form, e.g.
+ * "MCP server 'aitracker' failed to connect: mcp_transport_failed.", becomes a notice.
+ */
+export function mistralVibeHarnessNotice(text: string) {
+  return /^MCP server '[^'\n]+' failed to connect: [^\n]+\.$/u.test(text) ? text : undefined;
+}
+
 const MistralVibeSessionRetrying = Schema.Struct({
   sessionId: Schema.String,
   category: Schema.Literals(["rate_limited", "server_error", "timed_out", "connection", "unknown"]),
@@ -260,15 +269,16 @@ function makeAcpRegistryRuntime(
           Effect.mapError(refused),
         );
       }
+      const spawn =
+        spawnEnvironment === undefined
+          ? resolved.spawn
+          : { ...resolved.spawn, env: spawnEnvironment };
       const context = yield* Layer.build(
         AcpSessionRuntime.layer({
           ...runtimeInput,
           cancelBehavior: "wait-for-prompt",
           cancelTimeout: "10 seconds",
-          spawn:
-            spawnEnvironment === undefined
-              ? resolved.spawn
-              : { ...resolved.spawn, env: spawnEnvironment },
+          spawn,
           ...(sessionDiscovery && discoveryEnvironment
             ? {
                 onInitialized: (agent) =>
@@ -350,6 +360,9 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(agentId === "mistral-vibe"
       ? {
           registerExtensions: registerMistralVibeAcpExtensions,
+          // Ensure a harness MCP failure never reads as an assistant reply.
+          harnessNotice: mistralVibeHarnessNotice,
+          requireAdvertisedModel: true,
           freshSessionOnPromptFailure: (cause) =>
             isMistralVibeImageLimit(cause)
               ? "Mistral’s 8-image limit was reached. Continued with text history."

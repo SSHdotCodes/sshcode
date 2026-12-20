@@ -8,6 +8,11 @@ import {
   isActiveThreadRunStopping,
   type ThreadQueueWorkflowState,
 } from "./threadWorkflows.ts";
+import {
+  findProjectedMessage,
+  interruptRevision,
+  requestRevision,
+} from "./orchestrationV2Projection.ts";
 import { deriveThreadTurnSubagents, type ThreadTurnSubagents } from "./threadSubagents.ts";
 import type { EnvironmentThread } from "./models.ts";
 import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
@@ -68,6 +73,34 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-visible-turn-items:${key}`));
   });
 
+  // Only the messages referenced by queued runs can affect their text, attachments or
+  // visibility. Reuse the selection while an assistant streams, even across batched updates.
+  const queueMessagesAtomFamily = Atom.family((key: string) => {
+    let runs: OrchestrationV2ThreadProjection["runs"] | undefined;
+    let queued: OrchestrationV2ThreadProjection["runs"] = [];
+    let source: OrchestrationV2ThreadProjection["messages"] | undefined;
+    let selected: OrchestrationV2ThreadProjection["messages"] = [];
+    return Atom.make((get) => {
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      if (runs === projection?.runs && source === projection?.messages) return selected;
+      if (runs !== projection?.runs) {
+        runs = projection?.runs;
+        queued = runs?.filter((run) => run.status === "queued") ?? [];
+      }
+      source = projection?.messages;
+      if (queued.length === 0 || source === undefined) {
+        if (selected.length > 0) selected = [];
+        return selected;
+      }
+      const next: Array<OrchestrationV2ThreadProjection["messages"][number]> = [];
+      for (const run of queued) {
+        const message = findProjectedMessage(source, run.userMessageId);
+        if (message) next.push(message);
+      }
+      if (!arrayElementsEqual(selected, next)) selected = next;
+      return selected;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue-messages:${key}`));
+  });
   const queueWorkflowAtomFamily = Atom.family((key: string) => {
     let previous:
       | (Pick<
@@ -75,6 +108,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
           "thread" | "runs" | "messages" | "providerThreads" | "providerSessions" | "providerTurns"
         > & { readonly stopping: boolean })
       | null = null;
+    let interrupts: object | undefined;
     let value: ThreadQueueWorkflowState | null = null;
     return Atom.make((get) => {
       const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
@@ -82,20 +116,25 @@ export function createEnvironmentThreadDetailAtoms<E>(
         previous = null;
         value = null;
       } else {
-        const stopping = isActiveThreadRunStopping(projection);
+        const messages = get(queueMessagesAtomFamily(key));
+        const revision = interruptRevision(projection.turnItems);
+        const stopping =
+          previous?.runs === projection.runs && interrupts === revision
+            ? previous.stopping
+            : isActiveThreadRunStopping(projection);
+        interrupts = revision;
         if (
           previous === null ||
           stopping !== previous.stopping ||
           projection.thread !== previous.thread ||
           projection.runs !== previous.runs ||
-          projection.messages !== previous.messages ||
+          messages !== previous.messages ||
           projection.providerThreads !== previous.providerThreads ||
           projection.providerSessions !== previous.providerSessions ||
           projection.providerTurns !== previous.providerTurns
         ) {
-          value = deriveThreadQueueWorkflowState(projection);
-          const { thread, runs, messages, providerThreads, providerSessions, providerTurns } =
-            projection;
+          value = deriveThreadQueueWorkflowState({ ...projection, messages });
+          const { thread, runs, providerThreads, providerSessions, providerTurns } = projection;
           previous = {
             thread,
             runs,
@@ -118,10 +157,12 @@ export function createEnvironmentThreadDetailAtoms<E>(
       if (projection === null) {
         previous = null;
         count = 0;
-      } else if (projection.runs !== previous?.runs || projection.messages !== previous?.messages) {
-        const { runs, messages } = projection;
-        previous = { runs, messages };
-        count = getUserQueuedThreadRuns(previous).length;
+      } else {
+        const messages = get(queueMessagesAtomFamily(key));
+        if (projection.runs !== previous?.runs || messages !== previous?.messages) {
+          previous = { runs: projection.runs, messages };
+          count = getUserQueuedThreadRuns(previous).length;
+        }
       }
       return count;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue-count:${key}`));
@@ -159,14 +200,22 @@ export function createEnvironmentThreadDetailAtoms<E>(
   const pendingRequestsAtomFamily = Atom.family((key: string) => {
     let previous: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems"> | null =
       null;
+    let source: OrchestrationV2ThreadProjection["runtimeRequests"] | undefined;
+    let prompts: object | undefined;
     let value: PendingThreadRequests | null = null;
     return Atom.make((get) => {
       const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       if (projection === null) {
         previous = null;
+        source = undefined;
+        prompts = undefined;
         value = null;
         return value;
       }
+      const revision = requestRevision(projection.turnItems);
+      if (source === projection.runtimeRequests && prompts === revision) return value;
+      source = projection.runtimeRequests;
+      prompts = revision;
       const runtimeRequests = projection.runtimeRequests.filter(
         (request) => request.status === "pending",
       );

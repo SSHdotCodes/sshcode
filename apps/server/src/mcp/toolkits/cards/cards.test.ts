@@ -16,6 +16,7 @@ import * as Path from "effect/Path";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../../../config.ts";
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { deferMcpCatalog, deferMcpCatalogFor } from "../../DeferredMcpCatalog.ts";
@@ -174,6 +175,195 @@ it.effect("validates image block paths against workspace and attachments contain
       }).pipe(Effect.provide(cardServerLayer(workspace)));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "allows show_card images from the chat's tree and unshared store briefs while refusing shared callers on unowned store images and rejecting unrelated chats, staging, pending/partial files, links, and private state",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cards-tree-" });
+        const rootId = ThreadId.make("tree-root-card");
+        const siblingId = ThreadId.make("tree-sibling-card");
+        const forkId = ThreadId.make("tree-fork-card");
+        const unrelatedId = ThreadId.make("unrelated-card-chat");
+
+        const callerShell = {
+          ...McpToolAccessTestkit.liveThreadShell(threadId),
+          lineage: {
+            rootThreadId: rootId,
+            parentThreadId: rootId,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        const rootShell = McpToolAccessTestkit.liveThreadShell(rootId);
+        const siblingShell = {
+          ...McpToolAccessTestkit.liveThreadShell(siblingId),
+          lineage: {
+            rootThreadId: rootId,
+            parentThreadId: rootId,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        const forkShell = {
+          ...McpToolAccessTestkit.liveThreadShell(forkId),
+          lineage: {
+            rootThreadId: rootId,
+            parentThreadId: rootId,
+            relationshipToParent: "fork" as const,
+          },
+        };
+        const unrelatedShell = McpToolAccessTestkit.liveThreadShell(unrelatedId);
+        const allShells = [callerShell, rootShell, siblingShell, forkShell, unrelatedShell];
+
+        let callerShared = false;
+        let currentWorkspace = workspace;
+        const configLayer = ServerConfig.layerTest(workspace, { prefix: "t3-cards-privacy-" });
+        const treeLayer = McpHttpServer.toolkitRegistration(CardToolkit, CardHandlers.layer).pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provideMerge(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(allShells.find((shell) => shell.id === id) ?? null),
+              mayHaveThreadLink: () => Effect.succeed(false),
+              getShellSnapshot: (options) =>
+                Effect.succeed({
+                  schemaVersion: 1,
+                  snapshotSequence: 0,
+                  threads: allShells.filter((shell) => {
+                    if (options?.excludeSubagents) {
+                      return shell.lineage.relationshipToParent !== "subagent";
+                    }
+                    if (options?.subagentFamilyOf !== undefined) {
+                      const target = allShells.find((s) => s.id === options.subagentFamilyOf);
+                      return (
+                        shell.lineage.relationshipToParent === "subagent" &&
+                        shell.lineage.rootThreadId === target?.lineage.rootThreadId
+                      );
+                    }
+                    return true;
+                  }),
+                  archivedThreads: [],
+                }),
+            }),
+          ),
+          Layer.provideMerge(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.sync(() =>
+                  Option.some({ id: projectId, workspaceRoot: currentWorkspace } as never),
+                ),
+            }),
+          ),
+          Layer.provideMerge(configLayer),
+          Layer.provideMerge(ServerSettings.layerTest({})),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const { attachmentsDir, secretsDir, stateDir } = yield* ServerConfig.ServerConfig;
+          const subfolderDir = path.join(attachmentsDir, "push-1219");
+          const stageDir = path.join(attachmentsDir, ".chat-send-0123456789abcdef0123456789abcdef");
+          const botWorkspace = path.join(stateDir, "bots", "bot-card");
+          yield* fs.makeDirectory(subfolderDir, { recursive: true });
+          yield* fs.makeDirectory(stageDir, { recursive: true });
+          yield* fs.makeDirectory(botWorkspace, { recursive: true });
+          yield* fs.makeDirectory(secretsDir, { recursive: true });
+
+          const uuid = "55555555-5555-4555-8555-555555555555";
+          const workspaceImg = path.join(workspace, "own-ws.png");
+          const ownAtt = path.join(attachmentsDir, `${threadId}-${uuid}.png`);
+          const parentAtt = path.join(attachmentsDir, `${rootId}-${uuid}.png`);
+          const siblingAtt = path.join(attachmentsDir, `${siblingId}-${uuid}.png`);
+          const forkAtt = path.join(attachmentsDir, `${forkId}-${uuid}.png`);
+          const looseBriefImg = path.join(attachmentsDir, "scroll-bug-1225-end.png");
+          const subfolderImg = path.join(subfolderDir, "diagram.png");
+          const unrelatedAtt = path.join(attachmentsDir, `${unrelatedId}-${uuid}.png`);
+          const pendingAtt = path.join(attachmentsDir, `pending-${uuid}.png`);
+          const partialAtt = path.join(attachmentsDir, `${threadId}-${uuid}.png.1234.part`);
+          const stagedAtt = path.join(stageDir, "0.png");
+          const secretPng = path.join(secretsDir, "secret.png");
+          const statePng = path.join(stateDir, "state.png");
+          const botOwnPng = path.join(botWorkspace, "bot-chart.png");
+          const hardSourcePng = path.join(workspace, "hard-src.png");
+          const hardCopyPng = path.join(workspace, "hard-copy.png");
+
+          for (const file of [
+            workspaceImg,
+            ownAtt,
+            parentAtt,
+            siblingAtt,
+            forkAtt,
+            looseBriefImg,
+            subfolderImg,
+            unrelatedAtt,
+            pendingAtt,
+            partialAtt,
+            stagedAtt,
+            secretPng,
+            statePng,
+            botOwnPng,
+            hardSourcePng,
+          ]) {
+            yield* fs.writeFile(file, TINY_PNG);
+          }
+          yield* fs.link(hardSourcePng, hardCopyPng);
+          const symlinkToUnrelated = path.join(workspace, "leak.png");
+          const symlinkToLoose = path.join(workspace, "loose-link.png");
+          yield* fs.symlink(unrelatedAtt, symlinkToUnrelated);
+          yield* fs.symlink(looseBriefImg, symlinkToLoose);
+
+          // 1. Unshared chat: tree members plus loose and subfolder store images all succeed.
+          for (const allowedPath of [
+            workspaceImg,
+            ownAtt,
+            parentAtt,
+            siblingAtt,
+            forkAtt,
+            looseBriefImg,
+            subfolderImg,
+          ]) {
+            const ok = yield* callShowCard({
+              title: "Allowed",
+              blocks: [{ image: { path: allowedPath, alt: "Tree or brief image" } }],
+            });
+            expect(ok.isError, allowedPath).toBe(false);
+          }
+
+          // 2. Refused for everyone: unrelated chat, pending, .part, .chat-send-* staging, symlinks, hard links, secretsDir, stateDir.
+          for (const forbiddenPath of [
+            unrelatedAtt,
+            pendingAtt,
+            partialAtt,
+            stagedAtt,
+            symlinkToUnrelated,
+            hardCopyPng,
+            secretPng,
+            statePng,
+          ]) {
+            const denied = yield* callShowCard({
+              title: "Denied",
+              blocks: [{ image: { path: forbiddenPath, alt: "Forbidden image" } }],
+            });
+            expect(denied.isError, forbiddenPath).toBe(true);
+            const text = denied.content
+              .map((item) => (item.type === "text" ? item.text : ""))
+              .join(" ");
+            expect(text).toContain("blocks[0].image.path");
+          }
+
+          // 3. Bot's narrow workspace inside stateDir counts as its own workspace.
+          currentWorkspace = botWorkspace;
+          const botOk = yield* callShowCard({
+            title: "Bot workspace",
+            blocks: [{ image: { path: botOwnPng, alt: "Bot chart" } }],
+          });
+          expect(botOk.isError).toBe(false);
+        }).pipe(Effect.provide(treeLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("makes show_card eager when Token use is High or for bot chats, deferred otherwise", () =>

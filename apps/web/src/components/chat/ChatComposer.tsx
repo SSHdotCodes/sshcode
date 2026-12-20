@@ -1,3 +1,4 @@
+import { audioInputLabel } from "@t3tools/shared/audioInput";
 import { DraftConflict } from "../../components/DraftConflict";
 import { environmentFetch } from "../../lib/environmentFetch";
 import { canWaitForComposerConnection } from "./composerConnection";
@@ -55,6 +56,7 @@ import type {
   ChatFileAttachment,
   EnvironmentId,
   ModelSelection,
+  ModelPickerChoice,
   ProjectId,
   PullRequestListInput,
   PreviewAnnotationPayload,
@@ -1206,6 +1208,7 @@ import { useWorkflowsState } from "../workflows/useWorkflows";
 import { useWorkflowsBeta } from "../workflows/workflowsBeta";
 import {
   FileIcon,
+  HeadphonesIcon,
   BotIcon,
   CircleAlertIcon,
   PencilRulerIcon,
@@ -1892,6 +1895,7 @@ export interface ChatComposerProps {
     model: string,
     options?: {
       focusComposer?: boolean;
+      modelPick?: ModelPickerChoice;
       /** The model's options, replacing the ones it remembers. */
       options?: ReadonlyArray<ProviderOptionSelection>;
       /** False keeps the pick to this chat instead of making it the model new chats start on. */
@@ -2428,6 +2432,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     requestedDriverKind,
     lockedContinuationGroupKey,
     unavailableProviderInstanceId,
+    canReplaceMissingRoute,
   } = useMemo(
     () =>
       resolveComposerProviderSelection({
@@ -2465,6 +2470,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // back once the catalog lands.
   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
   const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
+  const missingRoute =
+    showProviderUnavailable && canReplaceMissingRoute && unavailableProviderInstanceId
+      ? [
+          _isServerThread
+            ? undefined
+            : composerDraft.modelSelectionByProvider[unavailableProviderInstanceId],
+          activeThreadModelSelection,
+          activeProjectDefaultModelSelection,
+        ].find((pick) => pick?.instanceId === unavailableProviderInstanceId)
+      : undefined;
+  const pickerSelection = providerCatalogPending ? activeThreadModelSelection : missingRoute;
   const providerSetupInstanceId = noProviderAvailable
     ? (unavailableProviderInstanceId ??
       (lockedProvider === null
@@ -2669,13 +2685,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ],
   );
 
-  const modelDescriptors =
-    getProviderModelCapabilities(
-      selectedProviderModels,
-      selectedModel,
-      selectedProvider,
-      settings.planModeEnabled,
-    ).optionDescriptors ?? [];
+  const selectedCapabilities = getProviderModelCapabilities(
+    selectedProviderModels,
+    selectedModel,
+    selectedProvider,
+    settings.planModeEnabled,
+  );
+  const modelDescriptors = selectedCapabilities.optionDescriptors ?? [];
+  const audioLabel = audioInputLabel(composerFiles, selectedCapabilities.audioInput);
   const approvalModes = findAcpApprovalModes(modelDescriptors);
   const hasAcpSpeed = modelDescriptors.some(acpSpeedChoices);
   const supportedRuntimeModes = selectedProviderEntry?.snapshot.supportedRuntimeModes;
@@ -3536,11 +3553,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const setPromptFromTraitsStable = useStableCallback(setPromptFromTraits);
 
   // Effort lives in the model picker's Reasoning column; comparing models keeps it here.
-  const reasoningColumnShown = multipleModelSelections === null;
+  const reasoningColumnShown = multipleModelSelections === null && !missingRoute;
   const onSharedModelOptionsChange = useStableCallback(
-    (options: ReadonlyArray<ProviderOptionSelection> | undefined) =>
+    (options: ReadonlyArray<ProviderOptionSelection> | undefined, modelPick?: ModelPickerChoice) =>
       onProviderModelSelect(selectedInstanceId, selectedModel, {
         options: options ?? [],
+        ...(modelPick && { modelPick }),
         focusComposer: false,
       }),
   );
@@ -6374,7 +6392,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (enabled) openModelPicker();
   };
   const handleComparisonChangeStable = useStableCallback(handleComparisonChange);
-  const composerControls = showProviderUnavailable ? (
+  const showProviderSetup = showProviderUnavailable && !missingRoute;
+  const composerControls = showProviderSetup ? (
     <ComposerControl
       type="button"
       disabled={!providerSetupInstanceId}
@@ -6403,6 +6422,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       {/* Rendered here, not through the picker: a new render prop on every keystroke made the
           memoized picker re-render as you type. */}
       {settings.autoModelEnabled &&
+      !missingRoute &&
       multipleModelSelections === null &&
       !hasTimelineEntries &&
       !threadStarted &&
@@ -6497,16 +6517,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               },
             }
           : {})}
-        activeInstanceId={
-          providerCatalogPending
-            ? (activeThreadModelSelection?.instanceId ?? selectedInstanceId)
-            : selectedInstanceId
-        }
-        model={
-          providerCatalogPending
-            ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
-            : selectedModelForPickerWithCustomFallback
-        }
+        activeInstanceId={pickerSelection?.instanceId ?? selectedInstanceId}
+        model={pickerSelection?.model ?? selectedModelForPickerWithCustomFallback}
         lockedProvider={lockedProvider}
         lockedContinuationGroupKey={lockedContinuationGroupKey}
         instanceEntries={providerInstanceEntries}
@@ -6568,11 +6580,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               triggerShortcut: "composer.effort",
             }
           : {})}
-        onInstanceModelChange={(instanceId, model, options, accountPick) => {
+        onInstanceModelChange={(instanceId, model, options, accountPick, effort) => {
           setMultipleModelSelections(null);
           // With the Reasoning column the picker stays open for the effort, so focus stays there.
           onProviderModelSelect(instanceId, model, {
             ...(options ? { options } : {}),
+            modelPick: { model, modelPickedAt: Date.now(), ...(effort && { effort }) },
             ...(modelReasoningColumn ? { focusComposer: false } : {}),
             ...(accountPick ? { accountPick: true } : {}),
           });
@@ -8010,6 +8023,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             onProviderModelSelect(instanceId, model, {
               focusComposer: false,
               accountPick: true,
+              modelPick: { model, modelPickedAt: Date.now() },
               ...(model === selectedModel ? { options: selectedModelSelection.options ?? [] } : {}),
             });
           }}
@@ -8142,6 +8156,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       onAdvance={onAdvanceActivePendingUserInput}
                       onDismiss={onDismissActivePendingUserInput}
                       menuOpen={composerSuggestionListVisible}
+                      onExpandImage={onExpandImage}
                     />
                   ) : !renderedTopDrawer.isComposerCollapsedMobile &&
                     renderedTopDrawer.showPlanFollowUpPrompt &&
@@ -8174,6 +8189,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         onToggleOption={onSelectActivePendingUserInputOption}
                         onAdvance={onAdvanceActivePendingUserInput}
                         onDismiss={onDismissActivePendingUserInput}
+                        onExpandImage={onExpandImage}
                       />
                       {!renderedTopDrawer.isChoiceOnlyPendingQuestion ||
                       renderedTopDrawer.activePendingProgress?.activeQuestion?.multiSelect ? (
@@ -8320,7 +8336,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       ? "Choose an option above"
                       : activePendingProgress.customAnswer || pendingAnswerPlaceholder
                     : prompt.trim() ||
-                      (showProviderUnavailable ? "Enable a provider in Settings" : "Ask anything…")}
+                      (missingRoute
+                        ? "Choose an available model"
+                        : showProviderUnavailable
+                          ? "Enable a provider in Settings"
+                          : "Ask anything…")}
                 </button>
                 {collapsedComposerImagePreviews}
                 <button
@@ -8737,6 +8757,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   </div>
                 )}
 
+              {!isComposerCollapsedMobile && !isComposerApprovalBlocked && audioLabel ? (
+                <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-info-foreground">
+                  <HeadphonesIcon aria-hidden className="size-3.5" />
+                  {audioLabel}
+                </div>
+              ) : null}
               {!isComposerCollapsedMobile &&
                 !isComposerApprovalBlocked &&
                 composerOtherFiles.length > 0 && (
@@ -8898,6 +8924,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     }
                     editorRef={composerEditorRef}
                     richTextEnabled={settings.composerRichTextEnabled}
+                    autocorrectEnabled={settings.composerAutocorrectEnabled}
                     literalText={isLiteralPendingAnswer}
                     isPathQueryActive={isPathQueryActiveStable}
                     value={
@@ -8947,11 +8974,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               ? "Add feedback to refine the plan, or leave this blank to implement it"
                               : projectSelectionRequired
                                 ? "Choose a project above to start a chat"
-                                : showProviderUnavailable
-                                  ? "Enable a provider in Settings to send a message"
-                                  : discord
-                                    ? `Message #${threadTitle || "new chat"}`
-                                    : (idlePlaceholder ?? COMPOSER_PLACEHOLDER)
+                                : missingRoute
+                                  ? "Choose an available model to send a message"
+                                  : showProviderUnavailable
+                                    ? "Enable a provider in Settings to send a message"
+                                    : discord
+                                      ? `Message #${threadTitle || "new chat"}`
+                                      : (idlePlaceholder ?? COMPOSER_PLACEHOLDER)
                     }
                     disabled={
                       isConnecting ||

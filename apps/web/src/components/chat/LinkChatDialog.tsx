@@ -16,6 +16,7 @@ import {
 import {
   presentSessionBoxCached,
   sessionBoxFacesFor,
+  sessionBoxFaceThreads,
   sessionBoxSiblingShare,
 } from "@t3tools/client-runtime/state/session-boxes";
 import {
@@ -99,7 +100,7 @@ export function LinkChatDialog({
   const candidates = useMemo(() => linkCandidates(threads, source), [source, threads]);
   const candidatePaintings = useMemo(() => {
     const siblingShare = sessionBoxSiblingShare(candidates.map((thread) => thread.title));
-    const faces = sessionBoxFacesFor(candidates);
+    const faces = sessionBoxFacesFor(sessionBoxFaceThreads(threads));
     const byId = new Map<ThreadId, ReturnType<typeof presentSessionBoxCached>>();
     for (const thread of candidates) {
       byId.set(
@@ -114,7 +115,7 @@ export function LinkChatDialog({
       );
     }
     return byId;
-  }, [candidates, nowMs]);
+  }, [candidates, nowMs, threads]);
   const peer = candidates.find((thread) => thread.id === peerId);
   const sourceTitle = privateLabel("Chat", source.id, source.title);
   const sourcePath = directory(source);

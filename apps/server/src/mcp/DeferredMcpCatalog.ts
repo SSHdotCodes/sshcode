@@ -1,3 +1,5 @@
+import { AGENT_EFFORT_GUIDANCE } from "./agentEffort.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { T3_MCP_DISPATCH_TOOL } from "@t3tools/shared/t3McpToolPresentation";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -10,6 +12,7 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import {
   agentToolListForScope,
+  toolPurposes,
   unsupportedHostToolMessage,
   type ToolsCatalogTransform,
   withoutGrades,
@@ -36,79 +39,16 @@ const eagerTools = new Set([
 ]);
 
 const purposes: Readonly<Record<string, string>> = {
-  ask_user: "Ask on a card",
-  bot_memory: "Edit your saved notes",
-  cloud_session_move: "Move chat to cloud",
-  cloud_session_return: "Return chat to Mac",
-  cloud_session_status: "Cloud progress and cost",
-  computer_action: "Click or type in an app",
-  computer_open: "Lease desktop control",
-  computer_release: "Release desktop lease",
-  computer_screenshot: "Capture an app image",
-  computer_snapshot: "Read app accessibility",
-  computer_status: "Check desktop lease",
-  council: "Compare subagent answers",
-  create_threads: "Create top-level chats",
-  debug_log: "Read chat runtime logs",
-  delegate_task: "Start an owned subagent",
-  delete_scheduled_task: "Delete a schedule",
-  device_close: "Close a device panel",
-  device_list: "List device hosts and sims",
-  device_open: "Open simulator controls",
-  device_screenshot: "Capture device image",
-  list_api_keys: "List saved key names",
-  list_scheduled_tasks: "List project schedules",
-  merge_task: "Validate subagent merge; return apply command.",
-  message_bot: "Tell the user's bot",
-  model_preferences: "Read user model rankings",
-  monitor_list: "List monitors and logs",
-  monitor_start: "Run a background waiter",
-  monitor_stop: "Stop process group",
-  orchestrator_capabilities: "Find models and accounts",
-  prepare_api_key: "Use a saved key privately",
-  preview_act: "Click or type in a tab",
-  preview_dialog: "Handle a browser dialog",
-  preview_evaluate: "Run JS in preview tab",
-  preview_navigate: "Go to a URL or local port",
-  preview_open: "Open browser preview",
-  preview_recording_start: "Start recording a tab",
-  preview_recording_stop: "Save tab recording",
-  preview_resize: "Set browser viewport",
-  preview_set_appearance: "Set light or dark mode",
-  preview_snapshot: "Read browser snapshot",
-  preview_status: "List browser tabs",
-  preview_wait_for: "Await browser condition",
-  qa_sandbox: "Test UI with fake models",
-  read_x_post: "Read an X post by URL",
-  report_progress: "Update live progress card",
-  request_api_key: "Request a reusable key",
-  request_secret: "Ask for a private secret",
-  schedule_task: "Create or edit a schedule",
-  scheduled_task_runs: "List schedule outcomes",
-  search_x: "Search X posts",
-  show_card: "Show a native card",
-  t3_mcp_servers_read: "List MCP servers",
-  t3_mcp_server_update: "Configure an MCP server",
-  t3_link_files: "Read a linked chat's folder",
-  t3_pending_request_list: "List unanswered cards",
-  t3_pending_request_read: "Read a question's options",
-  t3_pending_request_respond: "Answer a question card",
-  t3_project_list: "List registered projects",
-  t3_thread_interrupt: "Interrupt a running turn",
-  t3_thread_list: "List chats and task IDs",
-  t3_thread_read: "Read chat history/activity",
-  t3_thread_send: "Message a chat or subagent",
-  t3_thread_update: "Edit chat metadata",
-  t3_thread_wait: "Wait for a run to finish",
-  t3_workflow_stop: "Stop a Claude workflow",
-  unwatch_chats: "Stop watching chats",
-  task_cancel: "Cancel subagent work",
-  task_status: "Read subagent status/report",
-  usage_limits: "Check quotas and resets",
-  watch_chats: "Wake on chat events",
-  webhook_preview: "Test a webhook template",
-  workflow: "Run a multi-phase workflow",
+  ...toolPurposes,
+  delegate_task: "Start an owned subagent. " + AGENT_EFFORT_GUIDANCE,
+  orchestrator_capabilities: "Find models and accounts. " + AGENT_EFFORT_GUIDANCE,
+  t3_thread_update: "Edit metadata or next-turn model and level, manage your queued messages",
 };
+
+// Low lists every tool behind t3_tool. Keep the original index hints and
+// advertise the added operations. The lookup returns their full schemas, and
+// its compact descriptions carry the effort rule this index leaves out.
+const lowPurposes: typeof purposes = toolPurposes;
 
 const argumentsSchema = Schema.Struct({
   name: Schema.String,
@@ -128,7 +68,7 @@ const dispatcher = new McpSchema.Tool({
 });
 
 const makeDeferMcpCatalog =
-  (keepEager: ReadonlySet<string>): ToolsCatalogTransform =>
+  (keepEager: ReadonlySet<string>, indexHints = purposes): ToolsCatalogTransform =>
   (tools) => {
     const eager = [];
     const index: string[] = [];
@@ -160,7 +100,7 @@ const makeDeferMcpCatalog =
         "description" in tool && typeof tool.description === "string"
           ? (tool.description.split(/(?<=[.!?])\s|\n/u, 1)[0] ?? "")
           : "";
-      index.push(`${tool.name}: ${purposes[tool.name] ?? sentence}`);
+      index.push(`${tool.name}: ${indexHints[tool.name] ?? sentence}`);
     }
     return index.length === 0
       ? eager
@@ -174,7 +114,10 @@ const makeDeferMcpCatalog =
 export const deferMcpCatalog: ToolsCatalogTransform = makeDeferMcpCatalog(eagerTools);
 
 /** Settings > Agents Token use = Low: defer every SSHCode tool behind `t3_tool` until needed. */
-export const deferMcpCatalogLow: ToolsCatalogTransform = makeDeferMcpCatalog(new Set());
+export const deferMcpCatalogLow: ToolsCatalogTransform = makeDeferMcpCatalog(
+  new Set(),
+  lowPurposes,
+);
 
 const eagerToolsWithCards = new Set([...eagerTools, "show_card"]);
 const onlyCards = new Set(["show_card"]);
@@ -193,8 +136,8 @@ export const deferMcpCatalogFor = (options: {
   if (!options.low)
     return options.eagerCards ? makeDeferMcpCatalog(eagerToolsWithCards) : deferMcpCatalog;
   if (options.eagerTeamBoard)
-    return makeDeferMcpCatalog(options.eagerCards ? cardsAndBoard : onlyBoard);
-  return options.eagerCards ? makeDeferMcpCatalog(onlyCards) : deferMcpCatalogLow;
+    return makeDeferMcpCatalog(options.eagerCards ? cardsAndBoard : onlyBoard, lowPurposes);
+  return options.eagerCards ? makeDeferMcpCatalog(onlyCards, lowPurposes) : deferMcpCatalogLow;
 };
 
 const errorResult = (text: string) =>

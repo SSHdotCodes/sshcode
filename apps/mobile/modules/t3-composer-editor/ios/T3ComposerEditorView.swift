@@ -37,6 +37,19 @@ private struct ComposerControlledDocumentPayload: Decodable {
   let resetSequence: Int?
 }
 
+/// A word the composer's own corrector fixed, in source offsets of the current draft.
+private struct ComposerAutocorrectMarkPayload: Decodable, Equatable {
+  let start: Int
+  let end: Int
+  let original: String
+  let replacement: String
+}
+
+private struct ComposerAutocorrectMarksPayload: Decodable {
+  let accent: String?
+  let marks: [ComposerAutocorrectMarkPayload]
+}
+
 private struct ComposerThemePayload: Decodable {
   let text: String
   let placeholder: String
@@ -105,6 +118,8 @@ private final class ComposerTextView: UITextView {
   var onPasteText: ((String, NSRange) -> Void)?
   var clipboardFragment = ""
   var onSubmit: ((Bool) -> Void)?
+  /// Delete with an empty selection; true when it was used to take back a fix.
+  var onBackspace: (() -> Bool)?
   var isReadOnly = false
   var textPasteThresholdBytes = 0
   var maxInputChars = Int.max
@@ -282,6 +297,9 @@ private final class ComposerTextView: UITextView {
       super.deleteBackward()
       return
     }
+    if onBackspace?() == true {
+      return
+    }
 
     let previousOffset = selectedRange.location - 1
     if textStorage.attribute(.attachment, at: previousOffset, effectiveRange: nil)
@@ -405,6 +423,46 @@ private final class ComposerTextView: UITextView {
     return sourceOffset
   }
 
+  /// The display offset of a source offset, or nil when it falls inside a chip or past the end.
+  func displayOffset(forSourceOffset target: Int) -> Int? {
+    guard target >= 0 else { return nil }
+    var source = 0
+    var found: Int?
+    var insideChip = false
+    attributedText.enumerateAttribute(
+      .attachment,
+      in: NSRange(location: 0, length: attributedText.length)
+    ) { value, range, stop in
+      if let attachment = value as? ComposerTextAttachment {
+        let length = (attachment.source as NSString).length
+        if target == source {
+          found = range.location
+          stop.pointee = true
+        } else if target < source + length {
+          insideChip = true
+          stop.pointee = true
+        }
+        source += length
+      } else if target <= source + range.length {
+        found = range.location + (target - source)
+        stop.pointee = true
+      } else {
+        source += range.length
+      }
+    }
+    if insideChip { return nil }
+    return found ?? (target == source ? attributedText.length : nil)
+  }
+
+  func displayRange(forSourceStart start: Int, end: Int) -> NSRange? {
+    guard let displayStart = displayOffset(forSourceOffset: start),
+          let displayEnd = displayOffset(forSourceOffset: end),
+          displayEnd >= displayStart else {
+      return nil
+    }
+    return NSRange(location: displayStart, length: displayEnd - displayStart)
+  }
+
   private static let imageWriteQueue = DispatchQueue(label: "codes.t3.composer.pasted-images", qos: .userInitiated)
 
   private func writeTemporaryImages(_ images: [(data: Data, fileExtension: String)]) {
@@ -492,6 +550,18 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   private var didAutoFocus = false
   private var isReadOnly = false
   private var isApplyingControlledValue = false
+  /// Set while the composer's corrector edits the text, which then reports once, caret and all.
+  private var isApplyingAutocorrect = false
+  private var autocorrectMarks: [ComposerAutocorrectMarkPayload] = []
+  private var autocorrectAccent = UIColor.systemBlue
+  private var autocorrectMarksNeedApply = false
+  /// The newest fix Delete takes back, until the text changes in any other way.
+  private var autocorrectBackspaceUndo: (range: NSRange, original: String, replacement: String)?
+  /// The "change back" bubble over a tapped fix, which lives in the window so no parent clips it.
+  private var autocorrectUndoButton: UIButton?
+  private var autocorrectUndoTarget: ComposerAutocorrectMarkPayload?
+  private var autocorrectUndoContentOffset = CGPoint.zero
+  private var tapBeganWhileEditing = false
   private var nativeEventCount = 0
   private var lastPasteEventCount = 0
   /// The newest reset applied; every event carries it so JS can drop ones sent before it.
@@ -574,6 +644,9 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     textView.onSubmit = { [weak self] alternate in
       self?.onComposerSubmit(["alternate": alternate])
     }
+    textView.onBackspace = { [weak self] in
+      self?.revertAutocorrectOnBackspace() ?? false
+    }
     let contextTap = UITapGestureRecognizer(target: self, action: #selector(openContext(_:)))
     contextTap.cancelsTouchesInView = false
     contextTap.delegate = self
@@ -588,13 +661,24 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   }
 
   @objc private func openContext(_ recognizer: UITapGestureRecognizer) {
-    guard let (index, attachment) = contextAttachment(at: recognizer.location(in: textView)) else {
+    let point = recognizer.location(in: textView)
+    guard let (index, attachment) = contextAttachment(at: point) else {
       textView.becomeFirstResponder()
       if selectionBeforeFocusingTap != nil {
         // UIKit places the caret from its own tap recognizer during this same touch.
         DispatchQueue.main.async { [weak self] in
           self?.restoreSelectionBeforeFocusingTap()
         }
+      }
+      // A resting composer grows when focused, so only a focused one offers the bubble.
+      let tapped = tapBeganWhileEditing ? autocorrectMark(at: point) : nil
+      if let tapped {
+        // After UIKit has put the caret in the word, which keeps the bubble open.
+        DispatchQueue.main.async { [weak self] in
+          self?.showAutocorrectUndo(for: tapped.mark, range: tapped.range)
+        }
+      } else {
+        hideAutocorrectUndo()
       }
       return
     }
@@ -636,6 +720,7 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
     // The collapsed editor only shows the draft's first line, so a tap that expands an
     // overflowing draft returns to the caret it was left at instead of moving it there.
+    tapBeganWhileEditing = textView.isFirstResponder
     let collapsedOverflow = !textView.isFirstResponder && !textView.isScrollEnabled && draftOverflowsBounds()
     selectionBeforeFocusingTap = collapsedOverflow ? (sourceSelection(), value) : nil
     return true
@@ -706,6 +791,10 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
 
   public override func didMoveToWindow() {
     super.didMoveToWindow()
+    if window == nil {
+      hideAutocorrectUndo()
+      autocorrectUndoButton?.removeFromSuperview()
+    }
     guard window != nil, shouldAutoFocus, !didAutoFocus else {
       return
     }
@@ -833,7 +922,13 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   }
 
   func setAutoCorrect(_ autoCorrect: Bool) {
-    textView.autocorrectionType = autoCorrect ? .yes : .no
+    let type: UITextAutocorrectionType = autoCorrect ? .yes : .no
+    guard textView.autocorrectionType != type else { return }
+    textView.autocorrectionType = type
+    // A focused editor keeps its old traits until the keyboard reads them again.
+    if textView.isFirstResponder {
+      textView.reloadInputViews()
+    }
   }
 
   func setSpellCheck(_ spellCheck: Bool) {
@@ -891,8 +986,19 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   }
 
   public func textViewDidChangeSelection(_ textView: UITextView) {
-    guard !isApplyingControlledValue else {
+    guard !isApplyingControlledValue, !isApplyingAutocorrect else {
       return
+    }
+    // The bubble belongs to the word the caret is on.
+    if let target = autocorrectUndoTarget {
+      let caret = textView.selectedRange.location
+      if let range = autocorrectRange(for: target, showing: target.replacement) {
+        if caret < range.location || caret > NSMaxRange(range) {
+          hideAutocorrectUndo()
+        }
+      } else {
+        hideAutocorrectUndo()
+      }
     }
     restoreBaseTypingAttributes()
     // UIKit moves the selection before textViewDidChange runs. Emitting here
@@ -960,7 +1066,16 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   }
 
   public func textViewDidEndEditing(_ textView: UITextView) {
+    hideAutocorrectUndo()
     onComposerBlur()
+  }
+
+  public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+    guard autocorrectUndoTarget != nil else { return }
+    let offset = scrollView.contentOffset
+    if abs(offset.y - autocorrectUndoContentOffset.y) > 1 || abs(offset.x - autocorrectUndoContentOffset.x) > 1 {
+      hideAutocorrectUndo()
+    }
   }
 
   private func applyControlledDocument(force: Bool = false) {
@@ -991,6 +1106,12 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     textView.selectedRange = displayRange(for: targetSelection)
     restoreBaseTypingAttributes()
     isApplyingControlledValue = false
+    // A rebuilt document is a new text to Delete, and loses the underlines it drew.
+    autocorrectBackspaceUndo = nil
+    hideAutocorrectUndo()
+    if !autocorrectMarks.isEmpty {
+      applyAutocorrectMarks()
+    }
     if currentSource != value || previousSelection.start != targetSelection.start || previousSelection.end != targetSelection.end {
       revealSelectionAfterLayout()
     } else {
@@ -1281,8 +1402,13 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   }
 
   private func emitTextChange() {
-    guard !isApplyingControlledValue else {
+    guard !isApplyingControlledValue, !isApplyingAutocorrect else {
       return
+    }
+    autocorrectBackspaceUndo = nil
+    hideAutocorrectUndo()
+    if autocorrectMarksNeedApply, textView.markedTextRange == nil {
+      applyAutocorrectMarks()
     }
     value = textView.serializedText()
     revealSelectionAfterLayout()
@@ -1296,6 +1422,235 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     ])
     updatePlaceholderVisibility()
     emitContentSizeIfNeeded()
+  }
+
+  func setAutocorrectMarksJson(_ json: String) {
+    let payload = json.isEmpty ? nil : decode(ComposerAutocorrectMarksPayload.self, from: json)
+    let marks = payload?.marks ?? []
+    if let accent = payload?.accent.flatMap({ UIColor(composerHex: $0) }) {
+      autocorrectAccent = accent
+    }
+    if let target = autocorrectUndoTarget, !marks.contains(target) {
+      hideAutocorrectUndo()
+    }
+    guard marks != autocorrectMarks || autocorrectMarksNeedApply else { return }
+    let hadMarks = !autocorrectMarks.isEmpty
+    autocorrectMarks = marks
+    if hadMarks || !marks.isEmpty {
+      applyAutocorrectMarks()
+    }
+  }
+
+  /// Applies one fix as its own undo step and keeps the caret where the user is. False when the
+  /// word is no longer what was checked, or the user is working inside it.
+  func applyAutocorrect(start: Int, end: Int, original: String, replacement: String, backspaceUndoes: Bool) -> Bool {
+    guard !isReadOnly, textView.isEditable, textView.markedTextRange == nil,
+          let range = textView.displayRange(forSourceStart: start, end: end),
+          range.length > 0,
+          textView.serializedText(in: range) == original else {
+      return false
+    }
+    let selection = textView.selectedRange
+    guard selection.length == 0,
+          selection.location < range.location || selection.location > NSMaxRange(range) else {
+      return false
+    }
+    guard replaceAutocorrectText(in: range, with: replacement) else {
+      return false
+    }
+    // Delete takes the fix back only while the caret sits right after the space or punctuation
+    // that finished the word.
+    let fixedEnd = range.location + (replacement as NSString).length
+    let caret = textView.selectedRange
+    if backspaceUndoes, caret.length == 0, caret.location == fixedEnd + 1,
+       isWordBoundary(at: fixedEnd) {
+      autocorrectBackspaceUndo = (
+        NSRange(location: range.location, length: fixedEnd - range.location),
+        original,
+        replacement
+      )
+    }
+    return true
+  }
+
+  private func isWordBoundary(at index: Int) -> Bool {
+    let text = textView.textStorage.string as NSString
+    guard index >= 0, index < text.length,
+          let scalar = Unicode.Scalar(text.character(at: index)) else {
+      return false
+    }
+    return CharacterSet.whitespacesAndNewlines.contains(scalar) || ".,!?;:)]}\"".unicodeScalars.contains(scalar)
+  }
+
+  /// Replaces display text through UIKit, which records it for Undo, then reports the new text
+  /// once with the caret put back.
+  private func replaceAutocorrectText(in range: NSRange, with text: String) -> Bool {
+    guard NSMaxRange(range) <= textView.textStorage.length,
+          let start = textView.position(from: textView.beginningOfDocument, offset: range.location),
+          let end = textView.position(from: start, offset: range.length),
+          let textRange = textView.textRange(from: start, to: end) else {
+      return false
+    }
+    let selection = textView.selectedRange
+    let newLength = (text as NSString).length
+    isApplyingAutocorrect = true
+    let undoManager = textView.undoManager
+    undoManager?.beginUndoGrouping()
+    textView.replace(textRange, withText: text)
+    undoManager?.endUndoGrouping()
+    let replaced = textView.serializedText(in: NSRange(location: range.location, length: newLength)) == text
+    if replaced {
+      // UIKit leaves the caret after the new word; the user was typing further on.
+      let caret = selection.location >= NSMaxRange(range)
+        ? selection.location + newLength - range.length
+        : min(selection.location, range.location + newLength)
+      textView.selectedRange = NSRange(location: min(caret, textView.textStorage.length), length: 0)
+    }
+    isApplyingAutocorrect = false
+    emitTextChange()
+    return replaced
+  }
+
+  private func revertAutocorrectOnBackspace() -> Bool {
+    guard let undo = autocorrectBackspaceUndo, textView.markedTextRange == nil else {
+      return false
+    }
+    autocorrectBackspaceUndo = nil
+    let selection = textView.selectedRange
+    guard selection.length == 0,
+          selection.location == NSMaxRange(undo.range) + 1,
+          NSMaxRange(undo.range) <= textView.textStorage.length,
+          textView.serializedText(in: undo.range) == undo.replacement else {
+      return false
+    }
+    return replaceAutocorrectText(in: undo.range, with: undo.original)
+  }
+
+  /// The mark's display range while the draft still shows `text` there.
+  private func autocorrectRange(for mark: ComposerAutocorrectMarkPayload, showing text: String) -> NSRange? {
+    guard let range = textView.displayRange(forSourceStart: mark.start, end: mark.end),
+          range.length > 0,
+          NSMaxRange(range) <= textView.textStorage.length,
+          textView.serializedText(in: range) == text else {
+      return nil
+    }
+    return range
+  }
+
+  /// Draws the faint dotted underline under every fixed word.
+  private func applyAutocorrectMarks() {
+    guard textView.markedTextRange == nil else {
+      autocorrectMarksNeedApply = true
+      return
+    }
+    autocorrectMarksNeedApply = false
+    let storage = textView.textStorage
+    let wasApplying = isApplyingControlledValue
+    isApplyingControlledValue = true
+    storage.beginEditing()
+    let full = NSRange(location: 0, length: storage.length)
+    storage.removeAttribute(.underlineStyle, range: full)
+    storage.removeAttribute(.underlineColor, range: full)
+    for mark in autocorrectMarks {
+      guard let range = autocorrectRange(for: mark, showing: mark.replacement) else { continue }
+      storage.addAttributes([
+        .underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
+        .underlineColor: autocorrectAccent.withAlphaComponent(0.6),
+      ], range: range)
+    }
+    storage.endEditing()
+    isApplyingControlledValue = wasApplying
+    restoreBaseTypingAttributes()
+  }
+
+  private func autocorrectMark(at point: CGPoint) -> (mark: ComposerAutocorrectMarkPayload, range: NSRange)? {
+    guard !autocorrectMarks.isEmpty else { return nil }
+    let containerPoint = CGPoint(x: point.x - textView.textContainerInset.left, y: point.y - textView.textContainerInset.top)
+    let layout = textView.layoutManager
+    let index = layout.characterIndex(for: containerPoint, in: textView.textContainer, fractionOfDistanceBetweenInsertionPoints: nil)
+    for mark in autocorrectMarks {
+      guard let range = autocorrectRange(for: mark, showing: mark.replacement),
+            index >= range.location, index < NSMaxRange(range) else { continue }
+      let glyphRange = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+      guard layout.boundingRect(forGlyphRange: glyphRange, in: textView.textContainer)
+        .insetBy(dx: -4, dy: -4)
+        .contains(containerPoint) else { continue }
+      return (mark, range)
+    }
+    return nil
+  }
+
+  private func showAutocorrectUndo(for mark: ComposerAutocorrectMarkPayload, range: NSRange) {
+    guard let window = textView.window, textView.isFirstResponder,
+          autocorrectRange(for: mark, showing: mark.replacement) == range else {
+      return
+    }
+    let caret = textView.selectedRange.location
+    guard caret >= range.location, caret <= NSMaxRange(range) else { return }
+    let button = autocorrectUndoButton ?? makeAutocorrectUndoButton()
+    autocorrectUndoButton = button
+    var configuration = button.configuration ?? UIButton.Configuration.plain()
+    configuration.attributedTitle = AttributedString(
+      mark.original,
+      attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 13, weight: .medium)])
+    )
+    button.configuration = configuration
+    button.accessibilityLabel = "Change back to \(mark.original)"
+    button.backgroundColor = .secondarySystemGroupedBackground
+    button.layer.borderColor = UIColor.separator.resolvedColor(with: traitCollection).cgColor
+    if button.superview !== window {
+      window.addSubview(button)
+    }
+    let layout = textView.layoutManager
+    let glyphRange = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+    let wordRect = layout.boundingRect(forGlyphRange: glyphRange, in: textView.textContainer)
+      .offsetBy(dx: textView.textContainerInset.left, dy: textView.textContainerInset.top)
+    let anchor = textView.convert(wordRect, to: window)
+    let size = button.sizeThatFits(CGSize(width: window.bounds.width, height: 44))
+    let x = min(max(8, anchor.minX), max(8, window.bounds.width - size.width - 8))
+    let y = max(window.safeAreaInsets.top + 4, anchor.minY - size.height - 6)
+    button.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+    button.isHidden = false
+    window.bringSubviewToFront(button)
+    autocorrectUndoTarget = mark
+    autocorrectUndoContentOffset = textView.contentOffset
+  }
+
+  private func makeAutocorrectUndoButton() -> UIButton {
+    var configuration = UIButton.Configuration.plain()
+    configuration.image = UIImage(
+      systemName: "arrow.uturn.backward",
+      withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+    )
+    configuration.imagePadding = 5
+    configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 9, bottom: 6, trailing: 10)
+    configuration.baseForegroundColor = .label
+    let button = UIButton(configuration: configuration)
+    button.layer.cornerRadius = 8
+    button.layer.borderWidth = 1 / max(1, traitCollection.displayScale)
+    button.layer.shadowColor = UIColor.black.cgColor
+    button.layer.shadowOpacity = 0.16
+    button.layer.shadowRadius = 6
+    button.layer.shadowOffset = CGSize(width: 0, height: 2)
+    button.isHidden = true
+    button.addTarget(self, action: #selector(revertTappedAutocorrect), for: .touchUpInside)
+    return button
+  }
+
+  private func hideAutocorrectUndo() {
+    guard autocorrectUndoTarget != nil else { return }
+    autocorrectUndoTarget = nil
+    autocorrectUndoButton?.isHidden = true
+  }
+
+  @objc private func revertTappedAutocorrect() {
+    guard let mark = autocorrectUndoTarget else { return }
+    hideAutocorrectUndo()
+    guard textView.markedTextRange == nil,
+          let range = autocorrectRange(for: mark, showing: mark.replacement) else {
+      return
+    }
+    _ = replaceAutocorrectText(in: range, with: mark.original)
   }
 
   /// Confirms an applied reset. JS acknowledges the revision and accepts this editor's events

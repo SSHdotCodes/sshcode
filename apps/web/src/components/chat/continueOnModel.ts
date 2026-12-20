@@ -16,7 +16,7 @@ import {
   continueOnProviders,
   usedModels,
 } from "@t3tools/shared/continueOnModel";
-import { defaultModelOptions } from "@t3tools/shared/harnessDefaults";
+import { defaultModelOptions, rememberedOptionsForModel } from "@t3tools/shared/harnessDefaults";
 import { createModelSelection } from "@t3tools/shared/model";
 
 import { getComposerProviderState } from "./composerProviderState";
@@ -119,13 +119,14 @@ export function continueOnModelCandidates(input: {
     if (entry === undefined || found === undefined || scopedLimit(entry.snapshot, found.slug))
       return [];
     if (skipModel(entry.instanceId, found.slug)) return [];
+    const options = rememberedOptionsForModel(found.capabilities?.optionDescriptors, model.options);
     return [
       {
         instanceId: entry.instanceId,
         model: found.slug,
         label: found.name,
         providerLabel: entry.displayName,
-        ...(model.options ? { options: model.options } : {}),
+        ...(options?.length ? { options } : {}),
       },
     ];
   });
@@ -157,7 +158,7 @@ export function continueOnModelCandidates(input: {
   return [...otherPlan, ...defaults];
 }
 
-/** Freeze target defaults and clamp interactionMode for the target provider before continuing. */
+/** Keep omitted effort live for Codex and Claude and clamp the target interaction mode. */
 export function resolveContinueOnModelDispatch(input: {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly candidate: ContinueCandidate;
@@ -186,7 +187,12 @@ export function resolveContinueOnModelDispatch(input: {
         model: candidate.model,
         models: targetProvider.models,
         modelOptions:
-          baseOptions ?? (model && !candidate.otherPlan ? defaultModelOptions(model) : undefined),
+          (candidate.otherPlan
+            ? baseOptions
+            : rememberedOptionsForModel(model?.capabilities?.optionDescriptors, baseOptions)) ??
+          (model && !candidate.otherPlan
+            ? defaultModelOptions(model, targetProvider.driver)
+            : undefined),
         planModeEnabled: input.planModeEnabled,
       }).modelOptionsForDispatch
     : baseOptions;

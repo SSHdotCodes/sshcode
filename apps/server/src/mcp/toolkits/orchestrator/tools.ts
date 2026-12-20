@@ -1,3 +1,4 @@
+import { AGENT_EFFORT_GUIDANCE } from "../../agentEffort.ts";
 import {
   OVERVIEW_OFFER_ACTION_TOOL,
   OverviewActionOffer,
@@ -40,6 +41,7 @@ import {
   OrchestratorMcpMergeTaskInput,
   OrchestratorMcpMergeTaskResult,
   OrchestratorMcpTaskStatusInput,
+  OrchestratorMcpTaskTeamResult,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadListInput,
@@ -53,7 +55,14 @@ import {
   ThreadMetadataMcpUpdateInput,
   ThreadMetadataMcpUpdateResult,
 } from "@t3tools/contracts";
-import { ApiKeyName, ApiKeyScope, ApiKeyExpiry, ApiKeyError } from "@t3tools/contracts";
+import {
+  ApiKeyConnection,
+  ApiKeyPublicOptions,
+  ApiKeyName,
+  ApiKeyScope,
+  ApiKeyExpiry,
+  ApiKeyError,
+} from "@t3tools/contracts";
 import * as ApiKeyStore from "../../../secrets/ApiKeyStore.ts";
 import { Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
@@ -81,7 +90,9 @@ const threadMetadataDependencies = [
 
 const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   description:
-    "Models (6/provider). taskKind scopes yourRuns. Use providerInstanceId, modelSearch (required for old IDs), cursor=nextCursor, includeOptions. images:false text only, audioVideo:true reads media. Avoid accountUnavailable/recentFailure. Credit warnings allow retry. See usage_limits.",
+    "6/provider. taskKind scopes yourRuns. providerInstanceId, modelSearch for old IDs, cursor=nextCursor, includeOptions. images:false no vision, audio:true hears attachmentPaths, audioVideo:true hears/sees. Avoid accountUnavailable/recentFailure. Retry credit warnings. usage_limits." +
+    " " +
+    AGENT_EFFORT_GUIDANCE,
   parameters: OrchestratorMcpCapabilitiesInput,
   success: OrchestratorMcpCapabilitiesResult,
   failure: OrchestratorMcpFailure,
@@ -110,7 +121,8 @@ const UsageLimitsTool = Tool.make("usage_limits", {
 
 export const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start a child owned by this thread with a self-contained task brief and no parent history (async by default; wakes you when done). worktree starts at the last local commit, without uncommitted edits unless withEdits=true. In a scratch chat pass an absolute repositoryPath. Settings inherit; modes may step down. Use a new clientRequestId for each task or independent review round; reuse only for retries. Follow up via t3_thread_send with its taskId; task ids or unique keys work in every thread tool and task_status/cancel until workspace removal. wait returns on completion, a question or waitTimedOut. Read clipped output at nextSummaryOffset via task_status.",
+    "Start a child owned by this thread with a self-contained task brief and no parent history. Async wakes on finish. Worktree uses the last local commit, without uncommitted edits unless withEdits=true. Pass an absolute repositoryPath in a scratch chat. Inherits settings; modes may step down. Use a new clientRequestId for each task or independent review round (reuse only for retries). Follow up via t3_thread_send with its taskId. IDs/keys work in every thread tool and task_status/cancel until workspace removal. Wait returns on result, question or waitTimedOut; page via nextSummaryOffset. " +
+    AGENT_EFFORT_GUIDANCE,
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -123,9 +135,9 @@ export const DelegateTaskTool = Tool.make("delegate_task", {
 
 const TaskStatusTool = Tool.make("task_status", {
   description:
-    "Read one subagent's status or clipped report. Don't poll running tasks. Wakes deliver results. Pass waitForChangeMs to wait for a status change, up to 25 seconds. summary is the original result; pass nextSummaryOffset or a wake's UTF-16 offset as summaryOffset. latestTerminal* covers later non-monitor turns, omitted when they would repeat summary. workState: working, waiting_for_children or result_available. failure may be retryable; hasPendingChildRuns flags later turns. Wakes and terminal reads ack delivery.",
+    "Read one subagent's status or clipped report. Use team=true for your direct children, questions first, or team=nextCursor for the next 12. Don't poll running tasks. Wakes deliver results. Pass waitForChangeMs to wait for a status change, up to 25 seconds. summary is the original result; pass nextSummaryOffset or a wake's UTF-16 offset as summaryOffset. latestTerminal* covers later non-monitor turns, omitted when they would repeat summary. workState: working, waiting_for_children or result_available. failure may be retryable; hasPendingChildRuns flags later turns. Wakes and terminal reads ack delivery. Team reads never do.",
   parameters: OrchestratorMcpTaskStatusInput,
-  success: OrchestratorMcpDelegateTaskResult,
+  success: Schema.Union([OrchestratorMcpDelegateTaskResult, OrchestratorMcpTaskTeamResult]),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -137,7 +149,7 @@ const TaskStatusTool = Tool.make("task_status", {
 
 const TaskCancelTool = Tool.make("task_cancel", {
   description:
-    "Stop an owned subagent. Stops later child turns, nested delegates and PR watches; removes a queued send or holds queued turns and disposes automatic parent delivery. Works after the original task ends; terminal status/results stay readable.",
+    "Stop an owned subagent. Stops later child turns, nested delegates and PR watches; drops a queued send or holds queued turns and stops parent wakes. Works after task end; terminal results stay readable.",
   parameters: OrchestratorMcpTaskCancelInput,
   success: OrchestratorMcpTaskCancelResult,
   failure: OrchestratorMcpFailure,
@@ -172,7 +184,7 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 export const ScheduleTaskTool = Tool.make("schedule_task", {
   description:
-    "Create, edit or pause scheduled work. Creation needs prompt and schedule; scheduledTaskId updates supplied fields only; enabled=false pauses. The schedule is an object: {type:'interval',everyMs:3600000}, {type:'fixed_time',timeOfDay:'09:00',weekdays:[1,2,3,4,5]}, {type:'once',runAt:'2027-01-15T14:30:00.000Z'} or {type:'webhook'}. One-shots steer active threads or start idle ones. Report nextRunAt or share webhookUrl (creation only with T3 Connect and run permission; see webhookSetup). Binds to this thread or starts new ones; inherits defaults.",
+    "Create, edit or pause scheduled work. Pass prompt + schedule to create; scheduledTaskId patches supplied fields; enabled=false pauses. The schedule is an object: {type:'interval',everyMs:3600000}, {type:'fixed_time',timeOfDay:'09:00',weekdays:[1,2,3,4,5]}, {type:'once',runAt:'2027-01-15T14:30:00.000Z'} or {type:'webhook'}. One-shots steer active or start idle threads. Report nextRunAt or webhookSetup (URL copied in app). Binds to this thread by default.",
   parameters: OrchestratorMcpSaveScheduledTaskInput,
   success: OrchestratorMcpScheduleTaskResult,
   failure: OrchestratorMcpFailure,
@@ -204,7 +216,7 @@ const PreviewWebhookTool = Tool.make("webhook_preview", {
 const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   parameters: OrchestratorMcpListScheduledTasksInput,
   description:
-    "List scheduled tasks. Defaults to this thread's project, or all projects outside a thread. Filter by scheduledTaskId for its full prompt. Edit via schedule_task.",
+    "List this project’s schedules, or all outside a thread. Pass scheduledTaskId for a full prompt. Edit via schedule_task.",
   success: OrchestratorMcpListScheduledTasksResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
@@ -229,9 +241,13 @@ const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
 
 const RequestApiKeyTool = Tool.make("request_api_key", {
   description:
-    "Request a reusable API key privately. Returns at once; reply arrives as a message. Check list_api_keys first. User picks chat/all-session scope and expiry (default chat, 30d); values stay in host vault. Use via prepare_api_key on the server host.",
+    "Request a missing key or access privately. The owner picks scope and expiry. Only all-chat keys sync across paired machines. Wait for the reply. Batch saved keys with prepare_api_key.",
   parameters: Schema.Struct({
     name: ApiKeyName,
+    provider: Schema.optional(ApiKeyName).annotate({
+      description:
+        "Provider variable for a custom name, e.g. OPENROUTER_API_KEY. Shown on the card; the key goes only there.",
+    }),
     label: OrchestratorMcpRequestSecretInput.fields.label,
     reason: OrchestratorMcpRequestSecretInput.fields.reason,
     suggestedScope: Schema.optional(ApiKeyScope),
@@ -239,51 +255,75 @@ const RequestApiKeyTool = Tool.make("request_api_key", {
     clientRequestId: OrchestratorMcpRequestSecretInput.fields.clientRequestId,
   }),
   success: OrchestratorMcpRequestApiKeyResult,
-  failure: OrchestratorMcpFailure,
+  failure: Schema.Union([ApiKeyError, OrchestratorMcpFailure]),
   failureMode: "return",
-  dependencies,
+  dependencies: [...dependencies, ApiKeyStore.ApiKeyStore],
 }).annotate(Tool.Destructive, false);
 
 const ListApiKeysTool = Tool.make("list_api_keys", {
   description:
-    "List available API keys without values. Returns names, scopes and expiries (drops expired/other-thread keys). Missing: request_api_key. Use: prepare_api_key.",
+    "List project keys. Defaults first, no values. Use prepare_api_key or request_api_key if missing.",
   parameters: Tool.EmptyParams,
   success: Schema.Struct({
     keys: Schema.Array(
-      Schema.Struct({ name: ApiKeyName, scope: ApiKeyScope, expiresAt: ApiKeyExpiry }),
+      Schema.Struct({
+        name: ApiKeyName,
+        scope: ApiKeyScope,
+        expiresAt: ApiKeyExpiry,
+        savedAs: Schema.optional(ApiKeyName),
+        account: Schema.optional(Schema.String),
+      }),
     ),
   }),
   failure: Schema.Union([ApiKeyError, OrchestratorMcpFailure]),
   failureMode: "return",
-  dependencies: [
-    McpInvocationContext.McpInvocationContext,
-    ApiKeyStore.ApiKeyStore,
-    ThreadManagementService.ThreadManagementService,
-  ],
+  dependencies: [...dependencies, ApiKeyStore.ApiKeyStore],
 }).annotate(Tool.Readonly, true);
 
 const PrepareApiKeyTool = Tool.make("prepare_api_key", {
   description:
-    "Prepare saved keys without seeing them. Pass name (returns command) or names (returns commands). Each carries a one-use, 60-second ticket bound to this thread/key. Run on the server host; child gets env var and echoed values are redacted. Never print, encode, write or extract credentials.",
+    "Pass name or batch names. Defaults approve once/chat or repo; others per command. Run the one-use, 60-second ticket here; launcher sets SDK env. Never print, encode, write or extract keys. For owner approval pass name + connect (exact executable + public args or HTTPS endpoint). APIs/proxies: kind/tool='api', variable='API_KEY', delivery='env'. File delivery needs path variable + optional public fileTemplate with one {{KEY}}. Harnesses use env + baseVariable. Never use project defaults for agent login.",
   parameters: Schema.Struct({
     name: Schema.optional(ApiKeyName),
+    connect: Schema.optional(
+      Schema.Struct({
+        device: ApiKeyConnection.fields.device,
+        kind: ApiKeyConnection.fields.kind,
+        variable: ApiKeyConnection.fields.variable,
+        tool: ApiKeyConnection.fields.tool,
+        target: ApiKeyConnection.fields.target,
+        baseVariable: ApiKeyConnection.fields.baseVariable,
+        publicOptions: Schema.optional(ApiKeyPublicOptions),
+        args: Schema.optional(
+          Schema.Array(Schema.String.check(Schema.isMaxLength(2048))).check(Schema.isMaxLength(32)),
+        ),
+        delivery: ApiKeyConnection.fields.delivery,
+        fileTemplate: ApiKeyConnection.fields.fileTemplate,
+      }),
+    ),
     names: Schema.optional(
       Schema.Array(ApiKeyName).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
     ),
   }),
   success: Schema.Union([
     Schema.Struct({ command: Schema.String }),
+    Schema.Struct({ status: Schema.Literal("asked"), note: Schema.String }),
     Schema.Struct({
-      commands: Schema.Array(Schema.Struct({ name: ApiKeyName, command: Schema.String })),
+      proposed: Schema.Struct({ device: ApiKeyConnection.fields.device, tool: Schema.String }),
+      launch: Schema.String,
+    }),
+    Schema.Struct({
+      commands: Schema.Array(
+        Schema.Struct({
+          name: ApiKeyName,
+          command: Schema.String,
+        }),
+      ),
     }),
   ]),
   failure: Schema.Union([ApiKeyError, OrchestratorMcpFailure]),
   failureMode: "return",
-  dependencies: [
-    McpInvocationContext.McpInvocationContext,
-    ApiKeyStore.ApiKeyStore,
-    ThreadManagementService.ThreadManagementService,
-  ],
+  dependencies: [...dependencies, ApiKeyStore.ApiKeyStore],
 })
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Readonly, false);
@@ -303,7 +343,7 @@ const CouncilTool = Tool.make("council", {
 
 const RequestSecretTool = Tool.make("request_secret", {
   description:
-    "Ask for a secret on a private card. Returns at once; reply arrives as a message. Never ask in chat or invent one. Pass fields for multi-part credentials. Default returns a one-use secretRef for tools (e.g. schedule_task signature). For a sudo password or shell CLI token, set delivery:'file' (deleted after 24h; read inside commands, never print). Longer-lived keys use request_api_key.",
+    "Ask for a secret on a private card. Reply arrives as a message; never ask in chat or invent one; pass fields for multi-part. Default returns one-use secretRef for tools. For a sudo password or shell token set delivery:'file' (24h TTL; read in commands, never print). Reusable keys: request_api_key.",
   // API keys are asked for with request_api_key; offering them here too only cost tokens.
   parameters: OrchestratorMcpRequestSecretInput.mapFields(
     ({ apiKey: _apiKey, ...fields }) => fields,
@@ -330,7 +370,7 @@ const AskUserTool = Tool.make("ask_user", {
 
 export const CreateThreadsTool = Tool.make("create_threads", {
   description:
-    'Create top-level chats only when the user asks. Use delegate_task for delegation. Outside a thread, omit projectId for "No project" scratch (auto-created) or pick from t3_project_list. Inherits caller settings; Share checkouts or use fresh scratch folders. Override target/modes per entry. Waits up to 20s for startup; later first-run failures notify this chat.',
+    'Create top-level chats only when the user asks. Use delegate_task for subagents. Outside a thread, omit projectId for "No project" scratch or pick via t3_project_list. Inherits caller settings; Share checkouts or use fresh scratch folders. Override target/modes per entry; waits <=20s for startup.',
   parameters: OrchestratorMcpCreateThreadsInput,
   success: OrchestratorMcpCreateThreadsResult,
   failure: OrchestratorMcpFailure,
@@ -343,7 +383,7 @@ export const CreateThreadsTool = Tool.make("create_threads", {
 
 const ThreadListTool = Tool.make("t3_thread_list", {
   description:
-    "List project threads, newest first. Defaults to this project and 20 rows. Filter by status, title, settled or snoozed; page via nextCursor. includeDetails adds metadata. Snoozed threads wake on questions, failure or completion.",
+    "List project threads, newest first. Default this project, 20 rows; filter by status/title/settled/snoozed; page via nextCursor. includeDetails adds metadata. Snoozed threads wake on question, failure or finish.",
   parameters: OrchestratorMcpThreadListInput,
   success: OrchestratorMcpThreadListResult,
   failure: OrchestratorMcpFailure,
@@ -373,7 +413,7 @@ const ThreadReadTool = Tool.make("t3_thread_read", {
 
 export const ThreadUpdateTool = Tool.make("t3_thread_update", {
   description:
-    "Update thread metadata. Omit threadId for this thread. rename: title; link_pull_request: pullRequest; cancel_queued: runId; settle/unsettle (this thread settles when turn ends). Workspace and branch unsupported. clientRequestId dedupes retries.",
+    "Edit metadata or your queued sends. set_model applies a delegate_task target next turn on either computer. Use options alone for level. Only your direct subagents unless the user explicitly asked for this edit now (target.userNamedModel=true). Omit threadId for self. Use list_queued’s queuedRunId as runId. Workspace and branch unsupported. Reuse clientRequestId on retry.",
   parameters: ThreadMetadataMcpUpdateInput,
   success: ThreadMetadataMcpUpdateResult,
   failure: OrchestratorMcpFailure,
@@ -381,12 +421,14 @@ export const ThreadUpdateTool = Tool.make("t3_thread_update", {
   dependencies: threadMetadataDependencies,
 })
   .annotate(Tool.Title, "Update SSHCode thread metadata")
+  // Reject owner-only picker receipts, switchNow and misspelled target fields.
+  .annotate(Tool.Strict, true)
   .annotate(Tool.Destructive, true)
   .annotate(Tool.Idempotent, false);
 
 const ThreadSendTool = Tool.make("t3_thread_send", {
   description:
-    "Message a T3 thread within your permission modes. Peer runs wake you on completion. Independent review rounds use delegate_task with full brief and new key. Child follow-ups use taskId; a completed task gets a new short taskId and wakes its parent (if workspace was removed, delegate again). Answer pending questions with t3_pending_request_respond, never a message. Use auto across computers. Local auto starts idle or steers busy. Child-to-parent auto holds text-only progress up to 2m, queue wakes now. Use queue when asked to wait; steer/restart force. Reuse clientRequestId only for retries.",
+    "Message a T3 thread within your permission modes. Peers wake on finish; independent reviews use delegate_task. Child follow-ups use taskId; a completed task gets a new short taskId and wakes parent (if workspace was removed, delegate again). Answer pending questions via t3_pending_request_respond, never a message. Across computers use auto, steer, or queue (never restart). Auto starts idle or steers busy (child-to-parent auto batches text <=2m; queue wakes now). Reuse clientRequestId only on retry.",
   parameters: OrchestratorMcpThreadSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,
@@ -457,7 +499,7 @@ const monitorDependencies = [
 
 const MonitorStartTool = Tool.make("monitor_start", {
   description:
-    "Run a monitored shell command (full-access/default). Returns monitorId and wakes on output/exit. Your own process over 10m: durable:true survives restarts and keeps logPath. Waiting on anything else: a read-only check with restartable:true (relaunched after restarts) and silenceMs for stalls; durable takes neither. Default 1h timeout unless persistent:true (max 24h); stops on excessive output. Use line-buffered output and wakeOn regex for milestones. Stop/archive/removal kills the entire process group. Max 8/thread; reuse clientRequestId only for retries.",
+    "Run a monitored shell command (full-access/default). Returns monitorId and wakes on output/exit. Own process >10m: durable:true survives restarts and keeps logPath. External waits: read-only check with restartable:true + silenceMs for stalls (durable takes neither). Default 1h timeout unless persistent:true (max 24h); stops on excessive output. Use line-buffered output and wakeOn regex for milestones. Stop/archive/removal kills the entire process group. Max 8/thread; reuse clientRequestId only on retry.",
   parameters: MonitorStartInput,
   success: MonitorStartResult,
   failure: OrchestratorMcpFailure,

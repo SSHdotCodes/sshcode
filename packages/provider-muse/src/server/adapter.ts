@@ -353,12 +353,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       if (input.runtimePolicy.interactionMode === "plan")
         return yield* protocolError("Muse Code does not support dedicated Plan mode");
       const scope = yield* Effect.scope;
-      const chatEnvironment = yield* prepareChatEnvironment({
-        instanceId: options.instanceId,
-        driver: MUSE_PROVIDER,
-        threadId: input.threadId,
-        environment: options.environment,
-      });
+      const { environment: chatEnvironment, routeBinding } = ProviderHost.takeRouteBinding(
+        yield* prepareChatEnvironment({
+          instanceId: options.instanceId,
+          driver: MUSE_PROVIDER,
+          threadId: input.threadId,
+          model: input.modelSelection.model,
+          environment: options.environment,
+        }),
+      );
       // Muse rejects non-canonical workspace roots (for example macOS /tmp) and
       // reports canonical paths in approvals, so resolve symlinks once here.
       const requestedCwd = input.runtimePolicy.cwd ?? providerHost.paths.cwd;
@@ -2162,7 +2165,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         const selected = getModelSelectionStringOptionValue(selection, "reasoningEffort");
         // With no saved choice, the model's own default applies. A model the catalog
         // does not list yet (its check is pending or failed) keeps the choice as is.
-        const capabilities = catalog.find((entry) => entry.slug === model)?.capabilities;
+        const capabilities = catalog.find(
+          (entry) => entry.slug === selection.model || entry.slug === model,
+        )?.capabilities;
         const effort = resolveMuseReasoningEffort(capabilities, selected);
         const descriptor = capabilities?.optionDescriptors?.find(
           (option) => option.id === "reasoningEffort",
@@ -2546,6 +2551,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         driver: MUSE_PROVIDER,
         providerSessionId: input.providerSessionId,
         providerSession: session,
+        ...(routeBinding === undefined ? {} : { routeBinding }),
         events: Stream.fromQueue(events),
         // Workflows and subagents run in this session's own `muse` host.
         backgroundTasksEndWithProcess: true,

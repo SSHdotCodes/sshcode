@@ -1113,11 +1113,11 @@ describe("waiting chat progress", () => {
     };
     expect(waitingChatProgress([agent, monitor, latest], nowMs)).toEqual({
       taskId: "latest",
-      detail: "12m: epoch 9",
-      line: "Watching Train · 12m: epoch 9",
+      detail: "epoch 9 · 12m ago",
+      line: "Watching Train · epoch 9 · 12m ago",
     });
     expect(waitingChatProgress([{ ...latest, lastEventSummary: "epoch 9" }], nowMs)?.detail).toBe(
-      "12m: epoch 9",
+      "epoch 9 · 12m ago",
     );
   });
 
@@ -1130,8 +1130,70 @@ describe("waiting chat progress", () => {
         ],
         nowMs,
       )?.line,
-    ).toBe("Subagents: 3 of 5 done · longest 22m");
+    ).toBe("3/5 subagents done · longest 22m");
     expect(waitingChatProgress([], nowMs)).toBeNull();
+  });
+
+  it("distinguishes a stopped or failed sibling from a successful one", () => {
+    const oneStopped = { ...agent, stoppedSiblingCount: 1 };
+    const result = waitingChatProgress([oneStopped], nowMs);
+    expect(result?.line).toBe("1 stopped · 1 subagent running · 22m");
+    expect(result?.label).toBe("1 stopped · 1 running");
+    expect(
+      waitingChatProgress(
+        [{ ...oneStopped, failedSiblingCount: 1, finishedSiblingCount: 2 }],
+        nowMs,
+      )?.line,
+    ).toBe("2 done · 1 failed · 1 stopped · 1 subagent running · 22m");
+  });
+
+  it("shows who is being watched and the last result before the age", () => {
+    const description = "Watch Workstation (read-only) and wake me when training finishes";
+    const work = { ...monitor, description };
+    expect(waitingChatProgress([work], nowMs)?.line).toBe("Watching Workstation");
+    expect(
+      waitingChatProgress(
+        [
+          {
+            ...work,
+            lastEventAt: "2026-07-28T12:21:42Z",
+            lastEventSummary: description + ": Epoch 12 saved",
+          },
+        ],
+        nowMs,
+      )?.line,
+    ).toBe("Watching Workstation · Epoch 12 saved · just now");
+    expect(
+      waitingChatProgress([{ ...monitor, description: "Monitoring tests" }], nowMs)?.line,
+    ).toBe("Watching tests");
+    expect(waitingChatProgress([{ ...monitor, description: "Watchtower" }], nowMs)?.line).toBe(
+      "Watching Watchtower",
+    );
+    expect(
+      waitingChatProgress([{ ...monitor, description: "Monitor disk and network" }], nowMs)?.line,
+    ).toBe("Watching disk and network");
+  });
+
+  it("counts running agents directly before the first completion and skips a zero-minute clock", () => {
+    const fresh = { ...agent, startedAt: "2026-07-28T12:21:38Z" };
+    expect(waitingChatProgress([fresh], nowMs)).toMatchObject({
+      label: "1 subagent running",
+      elapsed: "",
+      line: "1 subagent running",
+    });
+    expect(waitingChatProgress([agent], nowMs)?.line).toBe("1 subagent running · 22m");
+    expect(waitingChatProgress([agent, fresh], nowMs)).toMatchObject({
+      label: "2 subagents running",
+      elapsed: "22m",
+      line: "2 subagents running · longest 22m",
+    });
+    expect(
+      waitingChatProgress([{ ...agent, finishedSiblingCount: 7 }, fresh], nowMs),
+    ).toMatchObject({
+      label: "7/9 subagents done",
+      elapsed: "22m",
+      line: "7/9 subagents done · longest 22m",
+    });
   });
 
   it.each([
@@ -1143,7 +1205,7 @@ describe("waiting chat progress", () => {
     const lastEventAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs - Number(minutes) * 60_000));
     expect(
       waitingChatProgress([{ ...monitor, lastEventAt, lastEventSummary: "ready" }], nowMs)?.detail,
-    ).toBe(`${label}: ready`);
+    ).toBe(`ready · ${label === "0m" ? "just now" : label + " ago"}`);
   });
 });
 

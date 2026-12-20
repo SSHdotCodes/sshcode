@@ -26,9 +26,14 @@ import * as Schema from "effect/Schema";
 import * as Hash from "effect/Hash";
 import * as SqlClient from "effect/sql/SqlClient";
 
-// SQLite trim defaults to ASCII spaces; compact recognition uses JavaScript trim.
-export const javascriptTrimWhitespace =
-  " \t\n\r\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+import {
+  hasContextHandoffSql,
+  javascriptTrimWhitespace,
+  startedAtSql,
+  retryStatusSql,
+  workspacePreparationSql,
+} from "../persistence/turnStartSql.ts";
+
 const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeAttempts = Schema.encodeSync(
   Schema.fromJsonString(Schema.Array(Schema.NullOr(Schema.String))),
@@ -235,11 +240,14 @@ function makeHistory(sql: SqlClient.SqlClient) {
             retry: string | null;
             preparation: string | null;
           };
-          const columns = sql`run_id, ordinal, status, completed_at, json_extract(payload_json, '$.startedAt') AS started_at,
-                json_extract(payload_json, '$.automaticProviderRetry.status') AS retry,
-                json_extract(payload_json, '$.workspacePreparation.type') AS preparation`;
+          const columns = sql`run_id, ordinal, status, completed_at,
+                ${sql.literal(startedAtSql)} AS started_at,
+                ${sql.literal(retryStatusSql)} AS retry,
+                ${sql.literal(workspacePreparationSql)} AS preparation`;
           const rows = yield* sql<HistoryRow>`
-              SELECT ${columns} FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId}
+              SELECT ${columns} FROM orchestration_v2_projection_runs
+                INDEXED BY orchestration_v2_projection_runs_dispatch_idx
+              WHERE thread_id = ${threadId}
                 AND ordinal > ${cached?.through ?? 0} AND ordinal <= ${through}
               ${
                 cached
@@ -334,7 +342,7 @@ function makeHistory(sql: SqlClient.SqlClient) {
         candidates: readonly RunId[] | undefined,
         range?: { after: number; through: number },
       ) => {
-        const columns = sql`run_id, ordinal, completed_at, json_type(payload_json, '$.contextHandoffId') = 'text' AS handoff`;
+        const columns = sql`run_id, ordinal, completed_at, ${sql.literal(hasContextHandoffSql)} AS handoff`;
         const exact = (
           keys: readonly RunId[],
         ) => sql`SELECT ${columns} FROM orchestration_v2_projection_runs

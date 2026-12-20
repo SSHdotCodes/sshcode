@@ -565,8 +565,15 @@ export function applyServerSettingsPatch(
     const from = shown.findIndex((favorite) => same(favorite, moveModelFavorite.from));
     const to = shown.findIndex((favorite) => same(favorite, moveModelFavorite.to));
     if (from !== -1 && to !== -1 && from !== to) {
+      // Use the direction in the picker's original list. A second delivery
+      // after the same drag arrived by sync must not move it back again.
+      const before = moveModelFavorite.shown;
+      const movedDown =
+        before.findIndex((favorite) => same(favorite, moveModelFavorite.from)) <
+        before.findIndex((favorite) => same(favorite, moveModelFavorite.to));
       const [moved] = shown.splice(from, 1);
-      shown.splice(to, 0, moved!);
+      const anchor = from < to ? to - 1 : to;
+      shown.splice(anchor + (movedDown ? 1 : 0), 0, moved!);
       let index = 0;
       favorites = favorites.map((favorite) =>
         moveModelFavorite.shown.some((candidate) => same(candidate, favorite))

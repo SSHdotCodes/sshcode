@@ -48,12 +48,14 @@ import {
 import { SidebarUtilityMenu } from "../sidebar/SidebarChrome";
 import { scrollToSettingsTarget } from "./settingsLayout";
 import {
-  searchSettings,
   isSettingsOverviewVisible,
+  searchSettingsAndSections,
+  settingsNavGroupLabel,
   SETTINGS_NAV_GROUPS,
   SETTINGS_SECTION_LABELS,
   type SettingsPath,
   type SettingsSearchItem,
+  type SettingsSearchResult,
 } from "./settingsSearch";
 import { useAvailableSettingsSearchItems } from "./useAvailableSettingsSearchItems";
 import { BotsIcon } from "../Icons";
@@ -111,23 +113,37 @@ function SettingsSectionIcon({ to }: { to: SettingsPath }) {
   return <Icon className="mt-0.5 size-3.5 shrink-0 text-sidebar-muted-foreground/60" />;
 }
 
+function searchResultDomId(result: SettingsSearchResult): string {
+  return result.kind === "page"
+    ? `settings-search-page-${result.to.replace("/settings/", "")}`
+    : `settings-search-result-${result.item.id}`;
+}
+
 export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const navigate = useNavigate();
   const currentHash = useLocation({ select: (location) => location.hash });
   const currentSearch = useLocation({ select: (location) => location.search });
   const scopeSearch = useMemo(() => validateSettingsScopeSearch(currentSearch), [currentSearch]);
-  const navGroups = SETTINGS_NAV_GROUPS.map((group) => ({
-    label: group.label,
-    paths: group.paths.filter(
-      (to) => to !== "/settings/projects" || isSettingsOverviewVisible(scopeSearch),
-    ),
-  })).filter((group) => group.paths.length > 0);
+  const navGroups = useMemo(
+    () =>
+      SETTINGS_NAV_GROUPS.map((group) => ({
+        label: group.label,
+        paths: group.paths.filter(
+          (to) => to !== "/settings/projects" || isSettingsOverviewVisible(scopeSearch),
+        ),
+      })).filter((group) => group.paths.length > 0),
+    [scopeSearch],
+  );
   const { isMobile, setOpenMobile, open, setOpen } = useSidebar();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const searchableItems = useAvailableSettingsSearchItems(scopeSearch);
-  const results = useMemo(() => searchSettings(query, searchableItems), [query, searchableItems]);
+  const visiblePaths = useMemo(() => navGroups.flatMap((group) => group.paths), [navGroups]);
+  const results = useMemo(
+    () => searchSettingsAndSections(query, searchableItems, visiblePaths),
+    [query, searchableItems, visiblePaths],
+  );
   const isSearching = query.trim().length > 0;
   const hasResults = results.length > 0;
 
@@ -138,9 +154,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   useEffect(() => {
     const result = results[activeResultIndex];
     if (!result) return;
-    document
-      .getElementById(`settings-search-result-${result.id}`)
-      ?.scrollIntoView({ block: "nearest" });
+    document.getElementById(searchResultDomId(result))?.scrollIntoView({ block: "nearest" });
   }, [activeResultIndex, results]);
 
   useEffect(() => {
@@ -204,7 +218,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     setQuery("");
     setActiveResultIndex(0);
   }, []);
-  const handleSearchResultClick = useCallback(
+  const handleSettingResultClick = useCallback(
     (item: SettingsSearchItem) => {
       clearSearch();
       if (isMobile) {
@@ -224,6 +238,17 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
       });
     },
     [clearSearch, currentHash, isMobile, navigate, pathname, setOpenMobile],
+  );
+  const handleSearchResultClick = useCallback(
+    (result: SettingsSearchResult) => {
+      if (result.kind === "setting") {
+        handleSettingResultClick(result.item);
+        return;
+      }
+      clearSearch();
+      handleSectionClick(result.to);
+    },
+    [clearSearch, handleSectionClick, handleSettingResultClick],
   );
   const handleSearchKeyDown = useCallback(
     (event: KeyboardEvent<HTMLInputElement>) => {
@@ -278,7 +303,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                 aria-controls={isSearching && hasResults ? "settings-search-results" : undefined}
                 aria-activedescendant={
                   isSearching && results[activeResultIndex]
-                    ? `settings-search-result-${results[activeResultIndex].id}`
+                    ? searchResultDomId(results[activeResultIndex])
                     : undefined
                 }
                 className="min-w-0 flex-1"
@@ -302,12 +327,22 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
               )}
             </div>
             {isSearching && results.length === 0 ? (
-              <p
-                role="status"
-                className="px-2 py-6 text-center text-xs text-sidebar-muted-foreground"
-              >
-                No settings found
-              </p>
+              <div className="flex flex-col items-center gap-2 px-2 py-6 text-center">
+                <p role="status" className="text-xs text-sidebar-muted-foreground">
+                  No settings match “{query.trim()}”
+                </p>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost-muted"
+                  onClick={() => {
+                    clearSearch();
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  Show all settings
+                </Button>
+              </div>
             ) : null}
             {isSearching ? (
               <SidebarMenu
@@ -315,31 +350,40 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                 role={hasResults ? "listbox" : undefined}
                 aria-label={hasResults ? "Settings search results" : undefined}
               >
-                {results.map((item, index) => (
-                  <SidebarMenuItem key={item.id} role="presentation">
-                    <SidebarMenuButton
-                      id={`settings-search-result-${item.id}`}
-                      role="option"
-                      aria-selected={index === activeResultIndex}
-                      tabIndex={-1}
-                      size="sm"
-                      isActive={index === activeResultIndex}
-                      className="h-auto min-h-10 items-start"
-                      onMouseMove={() => setActiveResultIndex(index)}
-                      onClick={() => handleSearchResultClick(item)}
-                    >
-                      <SettingsSectionIcon to={item.to} />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium text-sidebar-foreground">
-                          {item.title}
+                {results.map((result, index) => {
+                  const to = result.kind === "page" ? result.to : result.item.to;
+                  const domId = searchResultDomId(result);
+                  return (
+                    <SidebarMenuItem key={domId} role="presentation">
+                      <SidebarMenuButton
+                        id={domId}
+                        role="option"
+                        aria-selected={index === activeResultIndex}
+                        tabIndex={-1}
+                        size="sm"
+                        isActive={index === activeResultIndex}
+                        className="h-auto min-h-10 items-start"
+                        onMouseMove={() => setActiveResultIndex(index)}
+                        onClick={() => handleSearchResultClick(result)}
+                      >
+                        <SettingsSectionIcon to={to} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium text-sidebar-foreground">
+                            {result.kind === "page"
+                              ? SETTINGS_SECTION_LABELS[to]
+                              : result.item.title}
+                          </span>
+                          <span className="block truncate text-2xs text-sidebar-muted-foreground/75">
+                            {/* A page names its sidebar group; a setting names its page. */}
+                            {result.kind === "page"
+                              ? (settingsNavGroupLabel(to) ?? "Settings")
+                              : SETTINGS_SECTION_LABELS[to]}
+                          </span>
                         </span>
-                        <span className="block truncate text-2xs text-sidebar-muted-foreground/75">
-                          {SETTINGS_SECTION_LABELS[item.to]}
-                        </span>
-                      </span>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                ))}
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  );
+                })}
               </SidebarMenu>
             ) : (
               <div className="flex flex-col gap-3 pb-4">

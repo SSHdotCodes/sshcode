@@ -27,6 +27,7 @@ import * as TeamBoardGit from "./TeamBoardGit.ts";
 import { STEER_OFFER_MS } from "./TeamBoardMailbox.ts";
 import {
   overlapEdits,
+  participatesInTeamBoard,
   PRESENCE_MS,
   TEAM_BOARD_TOOL,
   type BoardMember,
@@ -149,6 +150,9 @@ export const layer = Layer.effectDiscard(
       const child = yield* projection.getThreadRecords(task.childThreadId, ["runs"], {
         activeRunsOnly: true,
       });
+      // Remove independent tasks from pending membership too. A saved board
+      // from a previous version must not bring them back after a restart.
+      if (!participatesInTeamBoard(child.thread)) return { excluded: task.id };
       // Worktree creation is part of preparation. Wait for its actual path before comparing it.
       const active = child.runs.findLast(
         (run) => run.status === "starting" || run.status === "running" || run.status === "waiting",
@@ -208,6 +212,10 @@ export const layer = Layer.effectDiscard(
         for (const entry of resolved) {
           const found = Option.getOrUndefined(entry);
           if (found === undefined) continue;
+          if ("excluded" in found) {
+            pendingMembers.delete(found.excluded);
+            continue;
+          }
           const group = groups.get(found.repo) ?? { name: found.repoName, members: [] };
           group.members.push(found.member);
           groups.set(found.repo, group);
@@ -429,6 +437,7 @@ export const layer = Layer.effectDiscard(
         ),
       );
       for (const thread of live) {
+        if (!participatesInTeamBoard(thread)) continue;
         const runId = thread.activeRunId!;
         const checkout = yield* locate(thread);
         if (checkout === undefined || !teams.some((team) => team.repo === checkout.repo)) continue;
@@ -518,6 +527,18 @@ export const layer = Layer.effectDiscard(
               const leadId = event.threadId;
               const current = leads.get(leadId) ?? new Map();
               const previous = current.get(task.childThreadId);
+              if (active && previous === undefined) {
+                // An adopted task leaves its old lead's roster.
+                for (const [otherLead, members] of leads) {
+                  if (otherLead === leadId || !members.delete(task.childThreadId)) continue;
+                  const peers = ready.get(otherLead);
+                  peers?.delete(task.childThreadId);
+                  if (peers?.size === 0) ready.delete(otherLead);
+                  if (members.size === 0) leads.delete(otherLead);
+                  // An open board drops the member even when none are left.
+                  if (members.size >= 2 || knownRepos.has(otherLead)) yield* syncLead(otherLead);
+                }
+              }
               if (active) current.set(task.childThreadId, task);
               else {
                 const peers = ready.get(leadId);
@@ -744,7 +765,8 @@ export const layer = Layer.effectDiscard(
               thread.lineage.parentEnvironmentId === undefined
                 ? thread.lineage.parentThreadId
                 : null;
-            if (parent === null || thread.activeRunId === null) continue;
+            if (parent === null || thread.activeRunId === null || !participatesInTeamBoard(thread))
+              continue;
             board.registerSubagent(thread.id);
             grouped.set(parent, (grouped.get(parent) ?? 0) + 1);
           }

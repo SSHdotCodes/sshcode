@@ -9,6 +9,7 @@ import {
   isImageReferencesOnly,
   parseComposerContextHref,
   projectComposerContextForProvider,
+  removeComposerContextReferences,
   replaceComposerContextReferences,
   sanitizeComposerContextLabel,
   toComposerContextId,
@@ -106,6 +107,23 @@ describe("labels and reference links", () => {
     expect(replaceComposerContextReferences(text, (o) => `<${o.contextId}>`)).toBe(
       "a <ctx_1> b <ctx_2> c",
     );
+  });
+
+  it("removes references along with padding spaces", () => {
+    const one = "![a.png](t3-context://v1/image/ctx_1)";
+    const two = "![b.png](t3-context://v1/image/ctx_2)";
+    expect(removeComposerContextReferences(`${one} ${two} `, new Set(["ctx_1", "ctx_2"]))).toEqual({
+      text: "",
+      cursor: 0,
+    });
+    expect(removeComposerContextReferences(`before ${one} after`, new Set(["ctx_1"]))).toEqual({
+      text: "before after",
+      cursor: 7,
+    });
+    expect(removeComposerContextReferences(`tail ${one} `, new Set(["ctx_1"]))).toEqual({
+      text: "tail",
+      cursor: 4,
+    });
   });
 });
 

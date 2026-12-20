@@ -85,6 +85,18 @@ export function TerminalSessionChat(props: {
   const rows = useMemo(() => terminalSessionRows(state?.items ?? []), [state?.items]);
   const tail = items.at(-1);
   const transcriptTail = `${items.length}:${tail?.id ?? ""}:${tail?.text.length ?? 0}`;
+  // This transcript uses a ScrollView, so there is no list viewability token.
+  // Only a trailing group can shimmer. Its expanded details can be much taller
+  // than the header that needs to be on screen.
+  const viewport = useRef({ offset: 0, height: 0, headerTop: 0, headerBottom: 0 });
+  const [headerVisible, setHeaderVisible] = useState(false);
+  const updateViewport = (change: Partial<typeof viewport.current>) => {
+    const { offset, height, headerTop, headerBottom } = Object.assign(viewport.current, change);
+    const last = rows.at(-1);
+    if (last?.kind !== "tools" || last.items.length < 2) return;
+    const visible = height > 0 && headerBottom > offset && headerTop < offset + height;
+    if (visible !== headerVisible) setHeaderVisible(visible);
+  };
 
   useEffect(() => {
     if (transcriptTail.length === 0) return;
@@ -157,11 +169,13 @@ export function TerminalSessionChat(props: {
           contentInsetAdjustmentBehavior="automatic"
           contentContainerClassName="gap-4 px-4 py-4"
           keyboardShouldPersistTaps="handled"
+          onLayout={({ nativeEvent }) => updateViewport({ height: nativeEvent.layout.height })}
           onContentSizeChange={() => {
             if (followRef.current) scrollRef.current?.scrollToEnd({ animated: false });
           }}
           onScroll={(event) => {
             const { contentSize, contentOffset, layoutMeasurement } = event.nativeEvent;
+            updateViewport({ offset: contentOffset.y, height: layoutMeasurement.height });
             followRef.current =
               contentSize.height - contentOffset.y - layoutMeasurement.height < 80;
           }}
@@ -175,6 +189,13 @@ export function TerminalSessionChat(props: {
                 environmentId={props.environmentId}
                 items={row.items}
                 live={state?.working === true && last}
+                headerVisible={last && headerVisible}
+                onHeaderLayout={
+                  last
+                    ? (top, height) =>
+                        updateViewport({ headerTop: top, headerBottom: top + height })
+                    : undefined
+                }
               />
             ) : (
               <TerminalSessionMessage
@@ -329,6 +350,8 @@ function TerminalToolGroup(props: {
   readonly environmentId: EnvironmentId;
   readonly items: readonly ClaudeRcItem[];
   readonly live: boolean;
+  readonly headerVisible: boolean;
+  readonly onHeaderLayout: ((top: number, height: number) => void) | undefined;
 }) {
   const [expanded, setExpanded] = useState(false);
   const theme = useUniwindTheme();
@@ -359,9 +382,17 @@ function TerminalToolGroup(props: {
   if (entries.length === 1) return <WorkLogBlock>{rows}</WorkLogBlock>;
   const latest = entries[entries.length - 1];
   return (
-    <View>
+    <View
+      onLayout={
+        props.onHeaderLayout
+          ? ({ nativeEvent }) =>
+              props.onHeaderLayout?.(nativeEvent.layout.y, rowSizing.estimatedRowHeight)
+          : undefined
+      }
+    >
       <ThreadWorkGroupToggle
         environmentId={props.environmentId}
+        visible={props.headerVisible}
         rowSizing={rowSizing}
         expanded={expanded}
         hiddenCount={entries.length}

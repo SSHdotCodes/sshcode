@@ -15,6 +15,21 @@ describe("harness defaults contracts", () => {
       }),
     ).toMatchObject({ defaultHarness: "codex" });
   });
+  it("accepts a typed personal level or a dated reset but never lets a settings patch manufacture picker history", () => {
+    const modelEfforts = {
+      astra: { value: "persistent", pickedAt: 123 },
+      neon: { value: null, pickedAt: 456 },
+    };
+    expect(state({ harnesses: {}, modelEfforts }).modelEfforts).toEqual(modelEfforts);
+    expect(patch({ modelEfforts })).not.toHaveProperty("modelEfforts");
+    for (const bad of [
+      { value: "untrusted", pickedAt: 1 },
+      { value: "high", pickedAt: -1 },
+      { value: true, pickedAt: 1 },
+    ]) {
+      expect(() => state({ harnesses: {}, modelEfforts: { model: bad } })).toThrow();
+    }
+  });
   it("supports field resets, option resets and harness resets in patches", () => {
     expect(
       patch({

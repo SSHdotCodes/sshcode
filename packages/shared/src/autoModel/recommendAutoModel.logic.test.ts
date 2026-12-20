@@ -90,6 +90,19 @@ describe("recommendAutoModel", () => {
     ];
     expect(recommendAutoModel({ ...base, history })?.selection).toEqual(low);
   });
+  it("carries speed but leaves a projected effort live even if the usual history says otherwise", () => {
+    const speed = { id: "fast", value: true };
+    const old = {
+      ...selection("usual-fast"),
+      options: [{ id: "thought_level", value: "xhigh" }, speed],
+    };
+    const result = recommendAutoModel({
+      ...base,
+      history: [chat("usual-fast", { modelSelection: old })],
+      candidates: base.candidates.map((c) => ({ ...c, defaultEffortId: "thought_level" })),
+    });
+    expect(result?.selection).toEqual({ ...selection("usual-fast"), options: [speed] });
+  });
   it("breaks tied choices by recency", () => {
     expect(
       recommendAutoModel({
@@ -169,4 +182,108 @@ it("counts the same model across routes before choosing its usual selection", ()
   ];
   const result = recommendAutoModel({ ...base, candidates, history });
   expect(["usual-fast", "usual-fast-alias"]).toContain(result?.selection.model);
+});
+
+describe("model preferences for the work at hand", () => {
+  const work = {
+    ...base,
+    text: "Can you redesign this dashboard layout?",
+    currentSelection: selection("quality"),
+    difficulty: { tier: "big", confidence: 0.9 } as const,
+  };
+  const choice = (model: string, starts: number, more = {}) => ({
+    task: "design" as const,
+    instanceId: "provider",
+    model,
+    starts,
+    overrides: 0,
+    declined: 0,
+    accepts: 0,
+    ...more,
+  });
+  it("can suggest another strong model for design, preserving the owner's effort and leaving a short reason", () => {
+    const variant = { ...selection("usual-big"), options: [{ id: "effort", value: "high" }] };
+    const input = {
+      ...work,
+      history: [
+        chat("usual-big", { modelSelection: variant }),
+        ...Array.from({ length: 20 }, () => chat("quality")),
+      ],
+      preferences: [choice("usual-big", 4), choice("quality", 1)],
+    };
+    expect(recommendAutoModel(input)).toMatchObject({
+      selection: variant,
+      reason: "Your design pick",
+    });
+    expect(
+      recommendAutoModel({ ...input, text: "Check the latency of my database server" }),
+    ).toBeNull();
+    expect(recommendAutoModel({ ...input, currentSelection: variant })).toBeNull();
+    expect(
+      recommendAutoModel({ ...input, difficulty: { tier: "big", confidence: 0.69 } }),
+    ).toBeNull();
+  });
+  it("learns deliberate overrides and avoids changing its mind on thin or divided evidence", () => {
+    for (const preferences of [
+      [choice("usual-big", 2)],
+      [choice("usual-big", 3), choice("quality", 2)],
+      [choice("usual-big", 1, { overrides: 1 })],
+      [choice("usual-big", 4, { declined: 2 }), choice("quality", 2)],
+    ]) {
+      expect(recommendAutoModel({ ...work, preferences })).toBeNull();
+    }
+    expect(
+      recommendAutoModel({
+        ...work,
+        preferences: [
+          choice("usual-big", 2, { overrides: 2 }),
+          choice("quality", 4, { declined: 2 }),
+        ],
+      })?.selection.model,
+    ).toBe("usual-big");
+  });
+  it("never favors a hidden, exhausted, retiring or unsuitable model, including after a limits change", () => {
+    const preferences = [choice("usual-big", 10)];
+    for (const flags of [
+      { remainingPercent: 0 },
+      { remainingPercent: 9 },
+      { available: false },
+      { disabled: true },
+      { legacy: true },
+      { superseded: true },
+      { quality: 60 },
+    ]) {
+      const candidates = base.candidates.map((c) =>
+        c.selection.model === "usual-big" ? { ...c, ...flags } : c,
+      );
+      expect(recommendAutoModel({ ...work, candidates, preferences })).toBeNull();
+    }
+  });
+  it("can learn from local titles offline and never counts agents, future dates or old starts", () => {
+    const video = { ...work, text: "Create a short video with a film grain effect" };
+    const title = "Make a 12 second animation";
+    const starts = Array.from({ length: 3 }, () => chat("usual-big", { title }));
+    expect(recommendAutoModel({ ...video, history: starts })?.reason).toBe("Your video pick");
+    for (const extra of [
+      { createdBy: "agent" },
+      { createdAt: now + 1000 },
+      { createdAt: 1 },
+      { createdAt: NaN },
+    ]) {
+      expect(
+        recommendAutoModel({
+          ...video,
+          history: [...starts.slice(1), chat("usual-big", { title, ...extra })],
+        }),
+      ).toBeNull();
+    }
+  });
+  it("uses the same-budget shortlist when an exhausted selection is already on the requested tier", () => {
+    const candidates = base.candidates.map((c) =>
+      c.selection.model === "quality" ? { ...c, remainingPercent: 0 } : c,
+    );
+    expect(
+      recommendAutoModel({ ...work, candidates, history: [chat("usual-big")] })?.selection.model,
+    ).toBe("usual-big");
+  });
 });

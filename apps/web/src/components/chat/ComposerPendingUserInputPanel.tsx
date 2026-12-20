@@ -1,7 +1,14 @@
 import { HarnessMascot, HarnessMascotAgentId, HarnessMascotDriver } from "../HarnessMascot";
+import { questionTileAspectRatio } from "@t3tools/client-runtime/state/thread-requests";
 import { harnessMascotForDriver } from "@t3tools/shared/harnessMascots";
-import { type RuntimeRequestId, type ScopedThreadRef } from "@t3tools/contracts";
-import { memo, useCallback, useContext, useEffect, useRef, useState } from "react";
+import {
+  type AssetResource,
+  type RuntimeRequestId,
+  type ScopedThreadRef,
+  type UserInputImage,
+} from "@t3tools/contracts";
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useAssetUrls } from "../../assets/assetUrls";
 import { type PendingUserInput } from "../../session-logic";
 import {
   derivePendingUserInputProgress,
@@ -15,6 +22,17 @@ import { cn } from "~/lib/utils";
 import { ComposerBanner } from "./ComposerBanner";
 import ChatMarkdown from "../ChatMarkdown";
 import { isInsideComposerFloatingLayer } from "./composerEventScope";
+import type { ExpandedImagePreview } from "./ExpandedImagePreview";
+import {
+  buildQuestionImagePreview,
+  QUESTION_TILE_GRID_CLASS_NAME,
+  QUESTION_TILE_GRID_THREE_CLASS_NAME,
+  questionImageResource,
+  QuestionImageTile,
+  QuestionReferenceImage,
+} from "./QuestionImages";
+
+const NO_IMAGE_RESOURCES: ReadonlyArray<AssetResource> = [];
 
 const RECOMMENDED_SUFFIX = /\s*\(Recommended\)\s*$/i;
 
@@ -40,6 +58,8 @@ interface PendingUserInputPanelProps {
   onDismiss: (requestId: RuntimeRequestId) => void;
   /** The composer's command menu is open over the card: show only its header meanwhile. */
   menuOpen?: boolean;
+  /** Opens the chat's image viewer on a picture the agent put on the card. */
+  onExpandImage?: (preview: ExpandedImagePreview) => void;
 }
 
 export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserInputPanel({
@@ -54,6 +74,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
   onAdvance,
   onDismiss,
   menuOpen = false,
+  onExpandImage,
 }: PendingUserInputPanelProps) {
   if (pendingUserInputs.length === 0) return null;
   const activePrompt = pendingUserInputs[0];
@@ -73,6 +94,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
       onAdvance={onAdvance}
       onDismiss={onDismiss}
       menuOpen={menuOpen}
+      onExpandImage={onExpandImage}
     />
   );
 });
@@ -89,6 +111,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   onAdvance,
   onDismiss,
   menuOpen,
+  onExpandImage,
 }: {
   prompt: PendingUserInput;
   cwd: string | undefined;
@@ -101,6 +124,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   onAdvance: () => void;
   onDismiss: (requestId: RuntimeRequestId) => void;
   menuOpen: boolean;
+  onExpandImage: ((preview: ExpandedImagePreview) => void) | undefined;
 }) {
   const mascotDriver = useContext(HarnessMascotDriver);
   const mascotAgentId = useContext(HarnessMascotAgentId);
@@ -110,6 +134,32 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   const responseDisabled = disabled || isResponding || !canRespond;
   const progress = derivePendingUserInputProgress(prompt.questions, answers, questionIndex);
   const activeQuestion = progress.activeQuestion;
+  // The question's picture first, then its options', in card order.
+  const questionImages = useMemo(
+    () =>
+      activeQuestion === null
+        ? []
+        : [
+            ...(activeQuestion.image ? [activeQuestion.image] : []),
+            ...activeQuestion.options.flatMap((option) => (option.image ? [option.image] : [])),
+          ],
+    [activeQuestion],
+  );
+  const imageResources = useMemo(
+    () =>
+      questionImages.length === 0 ? NO_IMAGE_RESOURCES : questionImages.map(questionImageResource),
+    [questionImages],
+  );
+  const imageUrls = useAssetUrls(threadRef.environmentId, imageResources);
+  const imageUrl = (image: UserInputImage) => imageUrls[questionImages.indexOf(image)] ?? null;
+  const expandImage = (image: UserInputImage) => {
+    const preview = buildQuestionImagePreview(
+      questionImages.map((entry) => ({ image: entry, url: imageUrl(entry) })),
+      image,
+      threadRef.environmentId,
+    );
+    if (preview) onExpandImage?.(preview);
+  };
   const autoAdvanceTimerRef = useRef<number | null>(null);
   const clearAutoAdvance = useCallback(() => {
     if (autoAdvanceTimerRef.current === null) return;
@@ -225,6 +275,10 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   }
 
   const customAnswerActive = progress.customAnswer.trim().length > 0;
+  const hasOptionImages = activeQuestion.options.some((option) => option.image !== undefined);
+  const tileAspectRatio = questionTileAspectRatio(
+    activeQuestion.options.map((option) => option.image),
+  );
 
   return (
     <Collapsible
@@ -285,8 +339,17 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         ) : null}
       </div>
       <CollapsiblePanel>
-        <ComposerBanner.Scroll>
-          <ComposerBanner.Body className="ps-9 pe-3 pt-0.5 pb-2.5 wrap-anywhere sm:ps-8.5">
+        {/* Pictures are the question: give them room before the card starts to scroll, but
+            leave the card's header and the composer inside the canvas so it never covers
+            the chat's title bar. */}
+        <ComposerBanner.Scroll
+          className={
+            questionImages.length > 0
+              ? "max-h-[min(56rem,calc(var(--chat-canvas-height,100dvh)-13.5rem))]"
+              : undefined
+          }
+        >
+          <ComposerBanner.Body className="@container ps-9 pe-3 pt-0.5 pb-2.5 wrap-anywhere sm:ps-8.5">
             <ChatMarkdown
               text={activeQuestion.question}
               cwd={cwd}
@@ -300,7 +363,25 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                   : "Select one or more options. You can add your own words below too."}
               </p>
             ) : null}
-            <div className="mt-2.5 space-y-1.5">
+            {activeQuestion.image ? (
+              <QuestionReferenceImage
+                image={activeQuestion.image}
+                url={imageUrl(activeQuestion.image)}
+                compact={hasOptionImages}
+                onExpand={() => expandImage(activeQuestion.image!)}
+              />
+            ) : null}
+            <div
+              className={
+                hasOptionImages
+                  ? cn(
+                      "mt-2.5",
+                      QUESTION_TILE_GRID_CLASS_NAME,
+                      activeQuestion.options.length === 3 && QUESTION_TILE_GRID_THREE_CLASS_NAME,
+                    )
+                  : "mt-2.5 space-y-1.5"
+              }
+            >
               {activeQuestion.options.map((option, index) => {
                 const optionValue = option.value ?? option.label;
                 const isOptimisticallySelected =
@@ -313,6 +394,40 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                     progress.selectedOptionValues.includes(optionValue));
                 const shortcutKey = index < 9 ? index + 1 : null;
                 const parsedLabel = splitRecommendedOptionLabel(option.label);
+                const labelContent = (
+                  <>
+                    <span>{parsedLabel.text}</span>
+                    {parsedLabel.recommended ? (
+                      <Badge variant="info" size="sm">
+                        Recommended
+                      </Badge>
+                    ) : null}
+                  </>
+                );
+                if (hasOptionImages) {
+                  const optionImage = option.image;
+                  return (
+                    <QuestionImageTile
+                      key={`${activeQuestion.id}:${optionValue}`}
+                      image={optionImage}
+                      url={optionImage ? imageUrl(optionImage) : null}
+                      selected={isSelected}
+                      disabled={responseDisabled}
+                      label={labelContent}
+                      description={
+                        option.description && option.description !== option.label
+                          ? option.description
+                          : null
+                      }
+                      shortcutKey={shortcutKey}
+                      frameAspectRatio={tileAspectRatio}
+                      onSelect={() => handleOptionSelection(activeQuestion.id, optionValue)}
+                      onExpand={() => {
+                        if (optionImage) expandImage(optionImage);
+                      }}
+                    />
+                  );
+                }
                 const className = cn(
                   "group flex w-full items-center gap-3 rounded-xl border px-3 py-2 text-left outline-none transition-[background-color,border-color,box-shadow,scale] duration-120 ease-out motion-reduce:transition-none active:scale-[0.992] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                   isSelected
@@ -325,12 +440,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                   <>
                     <div className="min-w-0 flex-1 flex flex-col gap-0.5">
                       <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-snug">
-                        <span>{parsedLabel.text}</span>
-                        {parsedLabel.recommended ? (
-                          <Badge variant="info" size="sm">
-                            Recommended
-                          </Badge>
-                        ) : null}
+                        {labelContent}
                       </span>
                       {option.description && option.description !== option.label ? (
                         <span className="text-secondary-label text-2xs leading-snug">

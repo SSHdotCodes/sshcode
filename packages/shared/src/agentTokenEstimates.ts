@@ -17,7 +17,10 @@ export type AgentTokenHarness =
   | "muse"
   | "pi"
   | "stepCode"
-  | "cursor";
+  | "cursor"
+  | "mistralVibe"
+  | "hermes"
+  | "qwenCode";
 
 export interface AgentTokenEstimate {
   /** Extra tokens (input + cache reads + output) vs the native harness, in percent. */
@@ -56,12 +59,14 @@ export const AGENT_TOKEN_ESTIMATES: Partial<
   default: {
     claudeCode: { tokensPct: 21, usagePct: 11, measuredAt: "2026-11-27", runs: 6 },
     codex: { tokensPct: 21, usagePct: 13, measuredAt: "2026-11-27", runs: 6 },
-    antigravity: { tokensPct: 27, usagePct: 11, measuredAt: "2026-11-27", runs: 6 },
+    // Re-measured after the 12-19 trims on scripts/agent-quality (9 paired tasks, Neon).
+    antigravity: { tokensPct: 1, usagePct: 7, measuredAt: "2026-12-19", runs: 9 },
   },
   high: {
     claudeCode: { tokensPct: 17, usagePct: 14, measuredAt: "2026-11-27", runs: 6 },
     codex: { tokensPct: 6, usagePct: 0, measuredAt: "2026-11-27", runs: 6 },
-    antigravity: { tokensPct: 39, usagePct: 16, measuredAt: "2026-11-27", runs: 6 },
+    // Re-measured after the 12-19 trims on scripts/agent-quality (9 paired tasks, Neon).
+    antigravity: { tokensPct: 2, usagePct: 3, measuredAt: "2026-12-19", runs: 9 },
   },
 };
 
@@ -89,8 +94,23 @@ export function agentTokenHarness(
     case "stepCode":
     case "cursor":
       return driver;
+    case "qwen":
+    case "qwenCode":
+      return "qwenCode";
     case "acpRegistry":
-      return agentId?.trim() === "devin" ? "devin" : null;
+      switch (agentId?.trim()) {
+        case "devin":
+          return "devin";
+        case "mistral-vibe":
+          return "mistralVibe";
+        case "hermes":
+          return "hermes";
+        case "qwen":
+        case "qwen-code":
+          return "qwenCode";
+        default:
+          return null;
+      }
     default:
       return null;
   }

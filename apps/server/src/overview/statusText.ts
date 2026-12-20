@@ -1,3 +1,9 @@
+import { hasActiveRun } from "@t3tools/client-runtime/overview-digest";
+import {
+  hasBackgroundWork,
+  quietTurnSince,
+  NO_PROGRESS_AFTER_MS,
+} from "@t3tools/shared/chatControls";
 import {
   isHelperThreadId,
   type OrchestrationV2ThreadShell,
@@ -25,8 +31,6 @@ const MAX_PREVIEW_CHARS = 240;
 const MAX_ERROR_CHARS = 160;
 const MAX_NAMED_SUBAGENTS = 4;
 
-const LIVE_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
-
 type Thread = OrchestrationV2ThreadShell;
 
 const millis = (value: DateTime.Utc) => DateTime.toEpochMillis(value);
@@ -37,9 +41,7 @@ function oneLine(text: string, limit: number): string {
 }
 
 const isLive = (thread: Thread) =>
-  thread.activityRunStatus !== undefined
-    ? thread.activityRunStatus !== null
-    : LIVE_STATUSES.has(thread.status);
+  hasActiveRun(thread) || (thread.status !== "failed" && hasBackgroundWork(thread));
 
 const isSettled = (thread: Thread) =>
   thread.settledOverride === "settled" ||
@@ -54,10 +56,11 @@ function needsYou(thread: Thread): string | null {
 }
 
 function stateOf(thread: Thread): string {
-  if (isLive(thread)) {
+  if (hasActiveRun(thread)) {
     const startedAt = thread.activityRunStartedAt ?? thread.latestRunStartedAt ?? null;
     return startedAt === null ? "working" : `working, started ${DateTime.formatIso(startedAt)}`;
   }
+  if (isLive(thread)) return "waiting on background work";
   const at = DateTime.formatIso(thread.updatedAt);
   switch (thread.status) {
     case "failed":
@@ -118,24 +121,22 @@ function threadBlock(
   now: number,
 ): ReadonlyArray<string> {
   const etaAt = thread.liveProgress?.etaAt;
-  const quietFor = Math.floor((now - millis(thread.updatedAt)) / MINUTE);
-  const work = thread.longRunningWork;
-  const hasBackground =
-    (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
-    (work !== undefined &&
-      work.monitorCount + work.backgroundTaskCount + work.runningSubagentCount > 0) ||
-    subagents.some(isLive);
+  const waitingOnChild = subagents.some(isLive);
+  const since = hasActiveRun(thread) && !waitingOnChild ? quietTurnSince(thread) : null;
   const ask = needsYou(thread);
   const head = [
     `- "${oneLine(thread.title, 80)}" (id ${thread.id})`,
     thread.modelSelection.model,
     ...(ask === null ? [] : [ask]),
-    stateOf(thread),
+    !isLive(thread) && thread.status !== "failed" && waitingOnChild
+      ? "waiting on subagents"
+      : stateOf(thread),
+    ...(hasActiveRun(thread) && thread.currentStep?.running ? ["step still running"] : []),
     ...(isLive(thread) && etaAt !== undefined && etaAt > now
       ? [`agent expects to finish around ${DateTime.formatIso(DateTime.makeUnsafe(etaAt))}`]
       : []),
-    ...(isLive(thread) && ask === null && !hasBackground && quietFor >= 30
-      ? [`no new output for ${quietFor} min`]
+    ...(since !== null && ask === null && now - since >= NO_PROGRESS_AFTER_MS
+      ? [`no new output for ${Math.floor((now - since) / MINUTE)} min`]
       : []),
     ...((thread.pendingBackgroundTasks ?? []).length > 0
       ? [`${thread.pendingBackgroundTasks?.length} background tasks still running`]

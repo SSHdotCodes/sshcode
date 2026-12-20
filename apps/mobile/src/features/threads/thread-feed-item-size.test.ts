@@ -10,6 +10,7 @@ describe("resolveThreadFeedFixedItemSize", () => {
   it("keeps fixed timeline chrome on the premeasured path", () => {
     expect(resolveThreadFeedFixedItemSize("run-fold")).toBe(42);
     expect(resolveThreadFeedFixedItemSize("work-toggle")).toBe(28);
+    expect(resolveThreadFeedFixedItemSize("thinking")).toBe(28);
   });
 
   it("measures a work group that shows its tool calls' images", () => {

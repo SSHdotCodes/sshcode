@@ -122,6 +122,55 @@ const writeFirefoxCookieDatabase = (
     database.close();
   });
 
+describe("macOS browser discovery", () => {
+  it.effect("offers Aside and Comet with a root cookie file and omits an empty Arc folder", () =>
+    run(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const context = yield* withSourceHome();
+        const support = context.path.join(context.home, "Library", "Application Support");
+        for (const [id, name] of [
+          ["aside", "Aside"],
+          ["comet", "Comet"],
+        ] as const) {
+          const source = BROWSER_IMPORT_SOURCES.find((item) => item.id === id);
+          assert.isDefined(source);
+          assert.equal(source.name, name);
+          assert.equal(source.engine, "chromium");
+          assert.deepEqual(source.platforms, ["darwin"]);
+          assert.equal(source.keychainService, name + " Safe Storage");
+          assert.equal(source.keychainAccount, name);
+          const root = context.path.join(support, name);
+          assert.equal(source.userDataDirectory(context), root);
+          yield* fs.makeDirectory(root + "/Default", { recursive: true });
+          yield* fs.writeFileString(
+            root + "/Local State",
+            '{"profile":{"info_cache":{"Default":{"name":"Personal"}}}}',
+          );
+          assert.isFalse(yield* isSourceInstalled(source, context));
+          yield* writeCookieDatabase(root + "/Default/Cookies", 2);
+          assert.isTrue(yield* isSourceInstalled(source, context));
+          const profiles = yield* listSourceProfiles(source, context);
+          assert.deepEqual(
+            profiles.map((p) => p.directory),
+            ["Default"],
+          );
+          assert.equal(
+            yield* resolveCookieDatabase(source, context, "Default"),
+            root + "/Default/Cookies",
+          );
+        }
+        const arc = BROWSER_IMPORT_SOURCES.find((item) => item.id === "arc")!;
+        const directory = context.path.join(support, "Arc", "User Data", "Default");
+        yield* fs.makeDirectory(directory + "/Network", { recursive: true });
+        assert.isFalse(yield* isSourceInstalled(arc, context));
+        yield* writeCookieDatabase(directory + "/Network/Cookies", 2);
+        assert.isTrue(yield* isSourceInstalled(arc, context));
+      }),
+    ),
+  );
+});
+
 describe("Helium on Linux", () => {
   it.effect.skipIf(!symlinksSupported)("discovers its profiles and checks the user-data lock", () =>
     run(

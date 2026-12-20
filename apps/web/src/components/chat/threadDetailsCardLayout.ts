@@ -15,9 +15,15 @@ export function resolveThreadDetailsCardDensity(
   return "essential";
 }
 
+// The composer's comfortable width (the default --chat-content-max-width, 46rem) over
+// the lane's measured 40rem minimum, so the protected width follows the root font size.
+const COMPOSER_WIDTH_RATIO = 46 / 40;
+
 /**
- * The card pins to the top right while a readable chat lane fits beside it.
- * The chat canvas decides whether chat moves over to make room.
+ * The card pins to the top right while the composer keeps its comfortable width
+ * beside it. On a narrower canvas the card yields and opens from its button instead,
+ * so it never narrows what the user types in. The chat canvas decides whether chat
+ * moves over to make room.
  */
 export function resolveThreadDetailsCardLayout({
   container,
@@ -36,7 +42,8 @@ export function resolveThreadDetailsCardLayout({
   const gap = THREAD_DETAILS_CARD_GAP;
   const width = THREAD_DETAILS_CARD_WIDTH;
   const x = container.width - width - gap;
-  if (x - DETAILS_CARD_CLEARANCE - lane.padding < lane.minChatWidth) return null;
+  if (x - DETAILS_CARD_CLEARANCE - lane.padding < lane.minChatWidth * COMPOSER_WIDTH_RATIO)
+    return null;
   const y = gap + topInset;
   // Resizing consumes the height above the player. Dragging first tries to
   // clear the full card and folds it only when there is no readable placement.

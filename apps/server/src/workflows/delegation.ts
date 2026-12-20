@@ -1,3 +1,4 @@
+import { isReasoningOptionId } from "@t3tools/shared/model";
 import type {
   ModelSelection,
   OrchestratorMcpDelegateTaskInput,
@@ -83,6 +84,15 @@ export function planWorkflowDelegation(
   const slots = new Set(agents.filter((a) => a.nodeId === node.id).map((a) => a.slot));
   let slot = 0;
   while (slots.has(slot)) slot++;
+  // The drawn node still owns the account, model and non-effort options.
+  // An explicit level on this delegation overrides only its reasoning control.
+  const requested = input.target?.options?.filter((option) => isReasoningOptionId(option.id));
+  const options = requested?.length
+    ? [
+        ...(node.model.options ?? []).filter((option) => !isReasoningOptionId(option.id)),
+        ...requested,
+      ]
+    : node.model.options;
   return {
     node,
     slot,
@@ -96,7 +106,7 @@ export function planWorkflowDelegation(
       target: {
         providerInstanceId: node.model.instanceId,
         model: node.model.model,
-        ...(node.model.options ? { options: node.model.options } : {}),
+        ...(options ? { options } : {}),
         userNamedModel: true,
       },
       task: [input.task, ...results, compactWorkflowPlan(run.snapshot, node.id)].join("\n\n"),

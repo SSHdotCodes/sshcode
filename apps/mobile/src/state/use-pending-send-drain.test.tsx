@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { RegistryContext } from "@effect/atom-react";
-import { Atom, AsyncResult } from "effect/reactivity";
+import { AsyncResult } from "effect/reactivity";
 import {
   CommandId,
   EnvironmentId,
@@ -50,27 +50,32 @@ vi.mock("./use-atom-command", () => ({
 vi.mock("./pending-sends", async () => {
   const { createPendingSendManager } = await import("./pending-send-manager");
   const { appAtomRegistry } = await import("./atom-registry");
+  const pendingSends = createPendingSendManager(appAtomRegistry, {
+    load: async () => {
+      h.loads++;
+      return { sends: [...h.saved.values()], errors: [] };
+    },
+    write: async (send) => {
+      h.saved.set(send.id, send);
+    },
+    remove: async (send) => {
+      await h.remove();
+      h.saved.delete(send.id);
+    },
+  });
   return {
-    pendingSends: createPendingSendManager(appAtomRegistry, {
-      load: async () => {
-        h.loads++;
-        return { sends: [...h.saved.values()], errors: [] };
-      },
-      write: async (send) => {
-        h.saved.set(send.id, send);
-      },
-      remove: async (send) => {
-        await h.remove();
-        h.saved.delete(send.id);
-      },
-    }),
-    acknowledgedSideChatsAtom: Atom.make({}).pipe(Atom.keepAlive),
-    acknowledgedUserInputKeysAtom: Atom.make(new Set()).pipe(Atom.keepAlive),
+    pendingSends,
+    acknowledgedSideChatsAtom: pendingSends.acknowledgedSideChatsAtom,
+    acknowledgedUserInputKeysAtom: pendingSends.acknowledgedUserInputKeysAtom,
   };
 });
 
 import { appAtomRegistry } from "./atom-registry";
-import { pendingSends } from "./pending-sends";
+import {
+  acknowledgedUserInputKeysAtom,
+  acknowledgedSideChatsAtom,
+  pendingSends,
+} from "./pending-sends";
 import { usePendingSendDrain } from "./use-pending-send-drain";
 import { isClosedRuntimeRequestMessage } from "./pending-send-model";
 
@@ -105,6 +110,8 @@ beforeEach(() => {
   h.open.mockReset();
   h.answer.mockReset();
   appAtomRegistry.set(pendingSends.sendsAtom, []);
+  appAtomRegistry.set(acknowledgedUserInputKeysAtom, new Set<string>());
+  appAtomRegistry.set(acknowledgedSideChatsAtom, {});
   root = createRoot(document.createElement("div"));
 });
 afterEach(async () => {
@@ -178,6 +185,102 @@ it("retries a lost acknowledgment immediately on a network wake with the same id
   expect(h.answer).toHaveBeenCalledTimes(2);
   expect(h.answer.mock.calls[1]?.[0].input.commandId).toBe(base.id);
   expect(effects).toBe(1);
+  expect(h.saved.size).toBe(0);
+});
+
+it("reuses the same request across a dropped socket, old in-flight failure, and duplicate wakes", async () => {
+  h.connected = true;
+  const send: PendingSend = {
+    ...base,
+    kind: "user-input",
+    requestId: RuntimeRequestId.make("card"),
+    answers: { a: "keep this answer" },
+  };
+  h.saved.set(send.id, send);
+  const accepted = new Set<string>();
+  let acceptedEffects = 0;
+  const firstAttempt = Promise.withResolvers<unknown>();
+  h.answer.mockImplementation(async ({ input }: { input: { commandId: string } }) => {
+    if (!accepted.has(input.commandId)) {
+      accepted.add(input.commandId);
+      acceptedEffects++;
+    }
+    if (h.answer.mock.calls.length === 1) return firstAttempt.promise;
+    return AsyncResult.success({ sequence: 1 });
+  });
+  await render();
+  expect(acceptedEffects).toBe(1);
+  expect(h.saved.size).toBe(1);
+
+  h.connected = false;
+  await render();
+  h.connected = true;
+  await render();
+  await act(async () => {
+    h.wake();
+    h.wake();
+  });
+  expect(h.answer).toHaveBeenCalledOnce();
+  expect(h.saved.size).toBe(1);
+
+  await act(async () => {
+    firstAttempt.resolve(
+      AsyncResult.failure(Cause.fail({ _tag: "EnvironmentRpcUnavailableError" })),
+    );
+  });
+  expect(h.answer).toHaveBeenCalledTimes(2);
+  expect(h.answer.mock.calls.map(([request]) => request.input.commandId)).toEqual([
+    send.id,
+    send.id,
+  ]);
+  expect(acceptedEffects).toBe(1);
+  expect(h.saved.size).toBe(0);
+
+  await act(async () => {
+    h.wake();
+    h.wake();
+  });
+  expect(h.answer).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a nonretryable failure visible across wakes and resends only when asked", async () => {
+  h.connected = true;
+  h.saved.set(base.id, {
+    ...base,
+    kind: "user-input",
+    requestId: RuntimeRequestId.make("card"),
+    answers: { a: "keep this answer" },
+  });
+  h.answer
+    .mockResolvedValueOnce(
+      AsyncResult.failure(
+        Cause.fail(
+          Object.assign(new Error("This answer was refused."), {
+            _tag: "OrchestrationDispatchCommandError",
+          }),
+        ),
+      ),
+    )
+    .mockResolvedValueOnce(AsyncResult.success({ sequence: 1 }));
+  await render();
+  expect(h.answer).toHaveBeenCalledOnce();
+  expect(h.saved.get(base.id)?.error).toBe("This answer was refused.");
+
+  await act(async () => {
+    h.wake();
+    h.wake();
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(h.answer).toHaveBeenCalledOnce();
+  expect(h.saved.size).toBe(1);
+  expect(h.saved.get(base.id)?.error).toBe("This answer was refused.");
+
+  const failed = appAtomRegistry.get(pendingSends.sendsAtom)[0]!;
+  await act(async () => {
+    await pendingSends.retry(failed);
+  });
+  expect(h.answer).toHaveBeenCalledTimes(2);
+  expect(h.answer.mock.calls[1]?.[0].input.commandId).toBe(base.id);
   expect(h.saved.size).toBe(0);
 });
 
@@ -279,6 +382,56 @@ it("replays immediately when the old socket fails after the replacement is ready
   expect(h.saved.size).toBe(0);
   await act(async () => h.wake());
   expect(h.loads).toBe(1);
+});
+
+it.each(["user-input", "side-question"] as const)(
+  "does not restore a forgotten computer from a late %s delivery",
+  async (kind) => {
+    const send: PendingSend =
+      kind === "user-input"
+        ? {
+            ...base,
+            kind,
+            requestId: RuntimeRequestId.make("late-card"),
+            answers: { choice: "old answer" },
+          }
+        : { ...base, kind, prompt: "old question" };
+    h.saved.set(send.id, send);
+    h.connected = true;
+    const gate = Promise.withResolvers<ReturnType<typeof AsyncResult.success>>();
+    const command = kind === "user-input" ? h.answer : h.open;
+    command.mockReturnValue(gate.promise);
+    await render();
+    expect(command).toHaveBeenCalledTimes(1);
+    h.connected = false;
+    await act(async () => pendingSends.clearEnvironment(send.environmentId));
+    await act(async () =>
+      gate.resolve(AsyncResult.success({ sideChatId: SideChatId.make("old-side") })),
+    );
+    expect(appAtomRegistry.get(acknowledgedUserInputKeysAtom).size).toBe(0);
+    expect(appAtomRegistry.get(acknowledgedSideChatsAtom)).toEqual({});
+    expect(h.saved.size).toBe(0);
+    expect(h.remove).toHaveBeenCalledOnce();
+  },
+);
+
+it("clears accepted answers and side chats only for the removed computer", async () => {
+  const other = "desk%3Ashared:thread";
+  const question = "desk:thread:user-input:question";
+  const retained = other + ":user-input:question";
+  const snapshot = {
+    sideChatId: SideChatId.make("side"),
+    threadId: base.threadId,
+    kind: "side",
+    status: "idle",
+    messages: [],
+    error: null,
+  } as const;
+  appAtomRegistry.set(acknowledgedSideChatsAtom, { "desk:thread": snapshot, [other]: snapshot });
+  appAtomRegistry.set(acknowledgedUserInputKeysAtom, new Set([question, retained]));
+  await pendingSends.clearEnvironment(base.environmentId);
+  expect(appAtomRegistry.get(acknowledgedSideChatsAtom)).toEqual({ [other]: snapshot });
+  expect(appAtomRegistry.get(acknowledgedUserInputKeysAtom)).toEqual(new Set([retained]));
 });
 
 it("finishes acknowledged cleanup offline after a transient disk failure", async () => {

@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as BrowserSession from "../../preview/BrowserSession.ts";
 import * as DesktopClientSettings from "../../settings/DesktopClientSettings.ts";
 import * as DesktopSnapShot from "../../snapShot/DesktopSnapShot.ts";
 import * as IpcChannels from "../channels.ts";
@@ -26,6 +27,12 @@ export const setClientSettings = DesktopIpc.makeIpcMethod({
     const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
     const snapShot = yield* DesktopSnapShot.DesktopSnapShot;
     yield* clientSettings.set(settings);
+    const browser = yield* Effect.serviceOption(BrowserSession.BrowserSession);
+    if (Option.isSome(browser) && browser.value.profilesSaved) {
+      yield* browser.value.profilesSaved(
+        settings.browserProfiles.filter((p) => p.kind === "persistent").map((p) => p.id),
+      );
+    }
     yield* snapShot.configure(settings);
   }),
 });

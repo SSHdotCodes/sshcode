@@ -13,6 +13,8 @@ import {
 } from "@t3tools/contracts";
 import type { ModelOption } from "../../lib/modelOptions";
 import { ThreadSettingsPickerScreen } from "./ThreadSettingsSheet";
+import { makeRawThreadShell } from "../../test-fixtures";
+import { setStickyComposerModelSelection } from "../../state/use-composer-drafts";
 import { useThreadModelPick } from "../../state/use-thread-model-pick";
 
 vi.mock("react-native", () => ({
@@ -78,6 +80,7 @@ vi.mock("../../native/createV5StackNavigator", () => ({
 vi.mock("../../native/StackHeader", () => ({
   nativeHeaderScrollEdgeEffects: () => undefined,
   NativeStackScreenOptions: () => null,
+  SELF_INSET_SCREEN_OPTIONS: {},
   NativeHeaderToolbar: Object.assign(({ children }: { children: ReactNode }) => children, {
     Button: ({ label, onPress }: { label: string; onPress: () => void }) => (
       <button onClick={onPress}>{label}</button>
@@ -132,6 +135,7 @@ vi.mock("../../state/server", () => ({
   },
   serverEnvironment: {},
 }));
+vi.mock("../../state/use-privacy-mode", () => ({ usePrivacyMode: () => false }));
 vi.mock("../../state/preferences", () => ({ mobilePreferencesAtom: "prefs" }));
 vi.mock("../../state/workspace", () => ({ workspaceConnections: {} }));
 vi.mock("@effect/atom-react", () => ({
@@ -220,10 +224,14 @@ let supported: RuntimeMode[] | undefined;
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 
-function Sheet({ existing }: { existing: boolean }) {
+function Sheet({ existing, agent = false }: { existing: boolean; agent?: boolean }) {
   const pick = useThreadModelPick(
     {
       id: threadId,
+      source: makeRawThreadShell({
+        id: threadId,
+        ...(agent ? { createdBy: "agent", creationSource: "mcp" } : {}),
+      }),
       environmentId,
       modelSelection: selected,
       runtimeMode,
@@ -253,7 +261,11 @@ function Sheet({ existing }: { existing: boolean }) {
       currentThreadInstanceId={existing ? selected.instanceId : undefined}
       providerGroups={groups}
       selectedModel={selected}
-      onSelectModel={(option) => (existing ? pick(option.selection) : onSave(option.selection))}
+      onSelectModel={(option, _pinned, modelPick) =>
+        existing
+          ? pick(option.selection, modelPick ? { modelPick } : undefined)
+          : onSave(option.selection)
+      }
       runtimeMode={runtimeMode}
       onUpdateRuntimeMode={chooseRuntime}
       optionDescriptors={[]}
@@ -302,6 +314,7 @@ it("publishes the row's model, options, account and compatible runtime before di
         input: {
           threadId,
           modelSelection: models[1]!.selection,
+          modelPick: { model: models[1]!.selection.model, modelPickedAt: expect.any(Number) },
           fallbackRuntimeMode: "approval-required",
         },
       },
@@ -319,6 +332,15 @@ it("publishes the row's model, options, account and compatible runtime before di
   expect(publish).toHaveBeenCalledTimes(1);
   expect(chooseRuntime).not.toHaveBeenCalled();
 });
+it("allows a switch inside an agent chat without updating the phone or sending a personal choice", () => {
+  act(() => root.render(<Sheet existing agent />));
+  act(() => row("5.5").click());
+  expect(publish.mock.calls[0]?.[0]).toMatchObject({
+    input: { modelSelection: models[1]!.selection },
+  });
+  expect(publish.mock.calls[0]?.[0]?.input).not.toHaveProperty("modelPick");
+  expect(setStickyComposerModelSelection).not.toHaveBeenCalled();
+});
 it("moves from a full-access account to a model on a supervised account", () => {
   selected = { ...models[0]!.selection, instanceId: personal };
   render();
@@ -330,6 +352,7 @@ it("moves from a full-access account to a model on a supervised account", () => 
         input: {
           threadId,
           modelSelection: models[2]!.selection,
+          modelPick: { model: models[2]!.selection.model, modelPickedAt: expect.any(Number) },
           fallbackRuntimeMode: "approval-required",
         },
       },
@@ -343,7 +366,16 @@ it.each([{ modes: undefined }, { modes: [] }, { modes: ["full-access"] }] as con
     render();
     await act(async () => row("5.5").click());
     expect(publish.mock.calls).toEqual([
-      [{ environmentId, input: { threadId, modelSelection: models[1]!.selection } }],
+      [
+        {
+          environmentId,
+          input: {
+            threadId,
+            modelSelection: models[1]!.selection,
+            modelPick: { model: models[1]!.selection.model, modelPickedAt: expect.any(Number) },
+          },
+        },
+      ],
     ]);
   },
 );

@@ -23,6 +23,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { ANTIGRAVITY_AUTH_BROWSER_MARKER } from "./antigravityAuthSupport.ts";
+import { installRelease, lastUpdate } from "./HarnessRollout.ts";
 import {
   resolveAntigravityReleaseAsset,
   type AntigravityReleaseAsset,
@@ -101,9 +102,10 @@ const writeRelease = Effect.fn("test.writeAntigravityRelease")(function* (
   yield* fs.writeFileString(path.join(directory, asset.executable.name), serverContents, {
     mode: 0o755,
   });
-  yield* fs.writeFileString(path.join(directory, asset.harness.name), harnessContents, {
-    mode: 0o755,
-  });
+  if (asset.harness)
+    yield* fs.writeFileString(path.join(directory, asset.harness.name), harnessContents, {
+      mode: 0o755,
+    });
   yield* fs.writeFileString(
     path.join(directory, ".install-complete.json"),
     encodeJsonString({
@@ -138,6 +140,9 @@ interface HarnessOptions {
   readonly validate?: AntigravityInstallation.AntigravityInstallationOptions["validate"];
   readonly useDefaultValidation?: boolean;
   readonly connectTimeout?: boolean;
+  /** Google's updater manifest for the unified CLI. */
+  readonly vendor?: unknown;
+  readonly verifyMacIdentity?: AntigravityInstallation.AntigravityInstallationOptions["verifyMacIdentity"];
 }
 
 const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
@@ -181,6 +186,7 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
   const installation = yield* AntigravityInstallation.makeAntigravityInstallation({
     baseDir,
     releaseAsset: asset,
+    ...(options.verifyMacIdentity ? { verifyMacIdentity: options.verifyMacIdentity } : {}),
     ...(options.useDefaultValidation
       ? {}
       : {
@@ -208,6 +214,10 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
           )
             return Effect.succeed(
               HttpClientResponse.fromWeb(request, new Response(encodeJsonString(options.registry))),
+            );
+          if (options.vendor !== undefined && request.url.includes("antigravity-cli-auto-updater"))
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(request, new Response(encodeJsonString(options.vendor))),
             );
           if (options.connectTimeout) {
             return Effect.fail(
@@ -273,6 +283,30 @@ const expectPreviousRelease = Effect.fn("test.expectPreviousAntigravityRelease")
 });
 
 it.layer(NodeServices.layer)("Antigravity installation", (it) => {
+  if (hostPlatform !== "win32")
+    it.effect("activates a one-file Google CLI and resolves it after reloading its record", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        // tar.gz containing one regular file called antigravity.
+        const archive = Buffer.from(
+          "H4sIAAAAAAAC/+3NMQrCQBQE0H+UHOEnBC9gFfASW6gEwSJuBG/vaiX2CuJ7zQzTTDnX+biU61xv8SnZbMbxmc17ZvYv/bH3OQwZXcYXrJdalnYf/+lQTvtuu5sCAAAAAAAAAACAn3IH4gkKPgAoAAA=",
+          "base64",
+        );
+        const asset = {
+          ...(yield* releaseAsset(archive)),
+          version: "1.5.32",
+          executable: { name: "agy", bytes: null },
+          harness: null,
+        };
+        const { installation, validations } = yield* makeHarness({ archive, asset });
+        yield* installation.start;
+        expect((yield* terminalState(installation)).phase).toBe("succeeded");
+        const resolved = yield* installation.resolve();
+        expect(resolved).toMatchObject({ version: "1.5.32", harnessPath: null, source: "managed" });
+        expect(validations[0]?.executable.harnessPath).toBeNull();
+        expect(yield* fs.readFileString(resolved.executablePath)).toBe("fake CLI");
+      }),
+    );
   // The mocked Linux PATH walk needs POSIX paths; Windows temp paths contain colons.
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "accepts the agy CLI without a harness sibling but still requires one for other binaries",
@@ -1398,91 +1432,281 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
       expect(asset?.url).toContain("1.4.1");
       expect(asset?.archiveBytes).toBeGreaterThan(0);
       expect(asset?.executable.bytes).toBeGreaterThan(0);
-      expect(asset?.harness.bytes).toBeGreaterThan(0);
+      expect(asset?.harness?.bytes).toBeGreaterThan(0);
     }
 
     expect(resolveAntigravityReleaseAsset("freebsd", "x64")).toBeNull();
   });
 });
 
-it.effect(
-  "offers official registry updates and validates a new runtime before switching the active pointer",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* releaseAsset(completeArchive, "linux");
-      const registry = {
-        agents: [
-          {
-            id: "antigravity-acp",
-            version: "2.0.0",
-            distribution: {
-              binary: {
-                "linux-x86_64": {
-                  archive: "https://dl.google.com/agy-extensions/releases/linux/test.zip",
-                  cmd: "./agy_acp_server.par",
-                  sha256: fixture.sha256,
-                },
+// tar.gz containing one regular file called antigravity ("fake CLI").
+const cliArchive = Buffer.from(
+  "H4sIAAAAAAAC/+3NMQrCQBQE0H+UHOEnBC9gFfASW6gEwSJuBG/vaiX2CuJ7zQzTTDnX+biU61xv8SnZbMbxmc17ZvYv/bH3OQwZXcYXrJdalnYf/+lQTvtuu5sCAAAAAAAAAACAn3IH4gkKPgAoAAA=",
+  "base64",
+);
+/** Registry and Google updater entries for unified CLI 2.0.0, with optional tampering. */
+const unifiedRelease = Effect.fn("test.unifiedAntigravityRelease")(function* (
+  platform: "linux" | "darwin",
+  tamper: { readonly registry?: boolean; readonly vendor?: boolean } = {},
+) {
+  const crypto = yield* Crypto.Crypto;
+  const digest = (algorithm: "SHA-256" | "SHA-512") =>
+    crypto.digest(algorithm, cliArchive).pipe(Effect.orDie, Effect.map(Hex.encode));
+  const archive =
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli/2.0.0-123/" +
+    (platform === "linux" ? "linux-x64/cli_linux_x64.tar.gz" : "darwin-arm/cli_mac_arm64.tar.gz");
+  const sha256 = tamper.registry ? "0".repeat(64) : yield* digest("SHA-256");
+  const sha512 = tamper.vendor ? "0".repeat(128) : yield* digest("SHA-512");
+  return {
+    registry: {
+      agents: [
+        {
+          id: "antigravity-acp",
+          version: "2.0.0",
+          distribution: {
+            binary: {
+              [platform === "linux" ? "linux-x86_64" : "darwin-aarch64"]: {
+                archive,
+                cmd: "./antigravity",
+                args: ["acp", "--process-per-session"],
+                sha256,
               },
             },
           },
-        ],
-      };
+        },
+      ],
+    },
+    vendor: { version: "2.0.0", url: archive, sha512 },
+    sha256,
+  };
+});
+
+if (hostPlatform !== "win32")
+  it.effect(
+    "updates from the registry only when Google's updater names the same build, then reports the digest check",
+    () =>
+      Effect.gen(function* () {
+        const release = yield* unifiedRelease("linux");
+        const harness = yield* makeHarness({
+          platform: "linux",
+          previous: true,
+          archive: cliArchive,
+          registry: release.registry,
+          vendor: release.vendor,
+          validate: (): Effect.Effect<void, AntigravityInstallation.AntigravityInstallationError> =>
+            Effect.gen(function* () {
+              expect((yield* harness.installation.resolve()).version).toBe(previousVersion);
+            }),
+        });
+        const old = yield* harness.installation.resolve();
+        const capabilities = yield* harness.installation.maintenance();
+        expect(capabilities.latestVersion).toBe("2.0.0");
+        const installation = capabilities.update!.installation!;
+        expect(installation.sourceChecks!()).toEqual([]);
+        yield* capabilities.update!.run!;
+        expect((yield* harness.installation.resolve()).version).toBe("2.0.0");
+        expect(installation.sourceChecks!()).toEqual(["digest"]);
+        expect(yield* harness.fs.exists(old.executablePath)).toBe(true);
+        const overridden = yield* harness.installation.maintenance(
+          (yield* harness.installation.resolve()).executablePath,
+        );
+        expect(overridden.update).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+if (hostPlatform !== "win32")
+  it.effect.each([
+    { case: "registry SHA-256", tamper: { registry: true } },
+    { case: "Google's SHA-512", tamper: { vendor: true } },
+  ])("keeps the previous runtime when the download fails the $case", ({ tamper }) =>
+    Effect.gen(function* () {
+      const release = yield* unifiedRelease("linux", tamper);
       const harness = yield* makeHarness({
         platform: "linux",
         previous: true,
-        registry,
-        validate: (
-          executable,
-        ): Effect.Effect<void, AntigravityInstallation.AntigravityInstallationError> =>
-          Effect.gen(function* () {
-            const active = yield* harness.installation.resolve();
-            expect(active.version).toBe(previousVersion);
-            expect(executable.source).toBe("managed");
-          }),
+        archive: cliArchive,
+        registry: release.registry,
+        vendor: release.vendor,
       });
-      const old = yield* harness.installation.resolve();
-      const capabilities = yield* harness.installation.maintenance();
-      expect(capabilities.latestVersion).toBe("2.0.0");
-      expect(capabilities.update).not.toBeNull();
-      expect(harness.requests).toHaveLength(1);
-      expect((yield* harness.installation.resolve()).version).toBe(previousVersion);
-      yield* capabilities.update!.run!;
-      expect((yield* harness.installation.resolve()).version).toBe("2.0.0");
-      expect(yield* harness.fs.exists(old.executablePath)).toBe(true);
-      const installed = yield* harness.installation.resolve();
-      const overridden = yield* harness.installation.maintenance(installed.executablePath);
-      expect(overridden.update).toBeNull();
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-);
-
-it.effect(
-  "keeps the previous Antigravity runtime when a registry download fails its checksum",
-  () =>
-    Effect.gen(function* () {
-      const registry = {
-        agents: [
-          {
-            id: "antigravity-acp",
-            version: "2.0.0",
-            distribution: {
-              binary: {
-                "linux-x86_64": {
-                  archive: "https://dl.google.com/agy-extensions/releases/linux/test.zip",
-                  cmd: "./agy_acp_server.par",
-                  sha256: "0".repeat(64),
-                },
-              },
-            },
-          },
-        ],
-      };
-      const harness = yield* makeHarness({ platform: "linux", previous: true, registry });
       const capabilities = yield* harness.installation.maintenance();
       expect((yield* Effect.exit(capabilities.update!.run!))._tag).toBe("Failure");
       expect((yield* harness.installation.resolve()).version).toBe(previousVersion);
       expect(harness.validations).toEqual([]);
+      expect(capabilities.update!.installation!.sourceChecks!()).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-);
+  );
+
+if (hostPlatform !== "win32")
+  it.effect(
+    "offers no update when Google's updater is on another version or unreachable, or a legacy release is unpinned",
+    () =>
+      Effect.gen(function* () {
+        const release = yield* unifiedRelease("linux");
+        for (const [registry, vendor] of [
+          [release.registry, { ...release.vendor, version: "2.0.1" }],
+          // No manifest answer: makeHarness fails the request like a dropped connection.
+          [release.registry, undefined],
+          [
+            {
+              agents: [
+                {
+                  id: "antigravity-acp",
+                  version: "2.0.0",
+                  distribution: {
+                    binary: {
+                      "linux-x86_64": {
+                        archive: "https://dl.google.com/agy-extensions/releases/linux/test.zip",
+                        cmd: "./agy_acp_server.par",
+                        sha256: release.sha256,
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+            release.vendor,
+          ],
+        ] as const) {
+          const harness = yield* makeHarness({
+            platform: "linux",
+            previous: true,
+            archive: cliArchive,
+            registry,
+            vendor,
+            connectTimeout: vendor === undefined,
+          });
+          const capabilities = yield* harness.installation.maintenance();
+          expect(capabilities.update).toBeNull();
+          expect(capabilities.latestVersion).toBeNull();
+          expect((yield* harness.installation.resolve()).version).toBe(previousVersion);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+if (hostPlatform !== "win32")
+  it.effect.each([
+    {
+      case: "names another download",
+      vendor: (vendor: { readonly url: string }) => ({
+        ...vendor,
+        url: vendor.url.replace("-123/", "-124/"),
+      }),
+    },
+    { case: "has no valid SHA-512", vendor: (vendor: object) => ({ ...vendor, sha512: "b" }) },
+  ])(
+    "records a refusal without downloading and keeps the runtime when Google's updater $case",
+    ({ vendor }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        // The rollout requires a canonical anchor; macOS temp paths resolve through /private.
+        const baseDir = yield* fs
+          .makeTempDirectoryScoped({ prefix: "t3-agy-refusal-" })
+          .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+        const release = yield* unifiedRelease("linux");
+        const harness = yield* makeHarness({
+          baseDir,
+          platform: "linux",
+          archive: cliArchive,
+          registry: release.registry,
+          vendor: vendor(release.vendor),
+        });
+        yield* writeRelease(harness.installation.managedDirectory, {
+          ...(yield* releaseAsset(cliArchive, "linux")),
+          sha256: previousReleaseId,
+          version: "1.9.0",
+        });
+        const capabilities = yield* harness.installation.maintenance();
+        expect(capabilities.latestVersion).toBe("2.0.0");
+        const installation = capabilities.update!.installation!;
+        const refusal = yield* Effect.flip(capabilities.update!.run!);
+        expect(refusal).toMatchObject({ operation: "verify" });
+        // The rollout awaits that same run; Settings reads its record as a source refusal.
+        const record = yield* Effect.promise(() =>
+          installRelease(
+            installation,
+            "1.9.0",
+            "2.0.0",
+            () => Promise.reject(refusal),
+            AbortSignal.timeout(60_000),
+          ),
+        );
+        expect(record).toMatchObject({ phase: "failed", sourceRefused: true, from: "1.9.0" });
+        expect((yield* Effect.promise(() => lastUpdate(installation)))?.sourceRefused).toBe(true);
+        expect(installation.sourceChecks!()).toEqual([]);
+        expect(harness.requests.some((url) => url.endsWith(".tar.gz"))).toBe(false);
+        expect(harness.validations).toEqual([]);
+        expect((yield* harness.installation.resolve()).version).toBe("1.9.0");
+        // A separately installed CLI still learns nothing from a refused release.
+        const external = yield* harness.installation.maintenance(
+          (yield* harness.installation.resolve()).executablePath,
+        );
+        expect(external).toMatchObject({ update: null, latestVersion: null });
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+if (hostPlatform !== "win32")
+  it.effect("checks the Mac signature and Team ID before any candidate runs, staged ones too", () =>
+    Effect.gen(function* () {
+      const release = yield* unifiedRelease("darwin");
+      const checked: Array<readonly [string, string]> = [];
+      let refuse = false;
+      const harness = yield* makeHarness({
+        platform: "darwin",
+        arch: "arm64",
+        previous: true,
+        archive: cliArchive,
+        registry: release.registry,
+        vendor: release.vendor,
+        verifyMacIdentity: async (installed, candidate) => {
+          checked.push([installed, candidate]);
+          if (refuse) throw new Error("Team ID changed");
+          return "team";
+        },
+        validate: () => Effect.sync(() => expect(checked.length).toBeGreaterThan(0)),
+      });
+      const old = yield* harness.installation.resolve();
+      const versions = harness.path.join(harness.installation.managedDirectory, "versions");
+
+      refuse = true;
+      const refused = yield* harness.installation.maintenance();
+      expect((yield* Effect.exit(refused.update!.run!))._tag).toBe("Failure");
+      expect((yield* harness.installation.resolve()).version).toBe(previousVersion);
+      expect(harness.validations).toEqual([]);
+      expect(refused.update!.installation!.sourceChecks!()).toEqual([]);
+      expect(checked.at(-1)?.[0]).toBe(old.executablePath);
+      expect(checked.at(-1)?.[1].endsWith("/runtime/agy")).toBe(true);
+
+      // A candidate staged by an earlier run with Google's bytes is checked the same way before it runs.
+      yield* writeRelease(
+        harness.installation.managedDirectory,
+        {
+          ...(yield* releaseAsset(cliArchive, "darwin")),
+          version: "2.0.0",
+          sha256: release.sha256,
+          executable: { name: "agy", bytes: 8 },
+          harness: null,
+        },
+        false,
+      );
+      yield* harness.fs.writeFileString(
+        harness.path.join(versions, release.sha256, "agy"),
+        "fake CLI",
+      );
+      const before = checked.length;
+      const staged = yield* harness.installation.maintenance();
+      expect((yield* Effect.exit(staged.update!.run!))._tag).toBe("Failure");
+      expect(checked.length).toBe(before + 1);
+      expect(checked.at(-1)?.[1]).toBe(harness.path.join(versions, release.sha256, "agy"));
+      expect(harness.validations).toEqual([]);
+      expect((yield* harness.installation.resolve()).version).toBe(previousVersion);
+
+      refuse = false;
+      const accepted = yield* harness.installation.maintenance();
+      yield* accepted.update!.run!;
+      expect((yield* harness.installation.resolve()).version).toBe("2.0.0");
+      expect(accepted.update!.installation!.sourceChecks!()).toEqual(["digest", "team"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
 it.effect("rechecks a newer managed Antigravity install instead of downgrading to the pin", () =>
   Effect.gen(function* () {
@@ -1506,3 +1730,60 @@ it.effect("rechecks a newer managed Antigravity install instead of downgrading t
     expect(h.validations.map((entry) => entry.version)).toEqual(["1.5.1"]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+if (hostPlatform !== "win32")
+  it.effect.each(["linux", "darwin"] as const)(
+    "verifies a previously unpacked %s CLI against the vendor archive before reuse",
+    (platform) =>
+      Effect.gen(function* () {
+        for (const matches of [false, true]) {
+          const release = yield* unifiedRelease(platform);
+          const signed: string[] = [];
+          const harness = yield* makeHarness({
+            platform,
+            ...(platform === "darwin"
+              ? {
+                  arch: "arm64" as const,
+                  verifyMacIdentity: async (_installed: string, candidate: string) => {
+                    signed.push(candidate);
+                    return "team" as const;
+                  },
+                }
+              : {}),
+            previous: true,
+            archive: cliArchive,
+            registry: release.registry,
+            vendor: release.vendor,
+          });
+          const root = harness.installation.managedDirectory;
+          yield* writeRelease(
+            root,
+            {
+              ...(yield* releaseAsset(cliArchive, platform)),
+              version: "2.0.0",
+              sha256: release.sha256,
+              executable: { name: "agy", bytes: 8 },
+              harness: null,
+            },
+            false,
+          );
+          const entry = harness.path.join(root, "versions", release.sha256, "agy");
+          // Same size as Google's "fake CLI", so only the vendor digest tells them apart.
+          yield* harness.fs.writeFileString(entry, matches ? "fake CLI" : "evil CLI");
+          const capabilities = yield* harness.installation.maintenance();
+          const outcome = yield* Effect.exit(capabilities.update!.run!);
+          expect(outcome._tag).toBe(matches ? "Success" : "Failure");
+          expect((yield* harness.installation.resolve()).version).toBe(
+            matches ? "2.0.0" : previousVersion,
+          );
+          expect(capabilities.update!.installation!.sourceChecks!()).toEqual(
+            matches ? (platform === "darwin" ? ["digest", "team"] : ["digest"]) : [],
+          );
+          expect(signed.includes(entry)).toBe(matches && platform === "darwin");
+          if (!matches)
+            expect(harness.validations.some((v) => v.executable.executablePath === entry)).toBe(
+              false,
+            );
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );

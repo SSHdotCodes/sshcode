@@ -896,7 +896,11 @@ export const makeLinkRuntime = (
                     ...rest,
                     peerCaps: [...frame.caps],
                     lastSeenAt: nowMs,
-                    ...(frame.matchCode !== undefined ? { matchCode: frame.matchCode } : {}),
+                    ...(existing.state === "pending" &&
+                    existing.matchCode === undefined &&
+                    frame.matchCode !== undefined
+                      ? { matchCode: frame.matchCode }
+                      : {}),
                     ...(frame.status === "active" && existing.state === "pending"
                       ? { state: "active" as const }
                       : {}),
@@ -975,11 +979,18 @@ export const makeLinkRuntime = (
               }),
             ...(options.fileSeam
               ? {
-                  onFileRequest: (frame: LinkFileFrame) =>
-                    frame.op === "write" &&
-                    !linksCache.get(input.linkId)?.peerCaps?.includes(LINK_CAPABILITIES.filesWrite)
-                      ? Effect.succeed({ ok: false as const, error: "policy" as const })
-                      : options.fileSeam!.onFileRequest(input.linkId, frame),
+                  onFileRequest: (frame: LinkFileFrame) => {
+                    const current = linksCache.get(input.linkId);
+                    if (
+                      !current ||
+                      current.state !== "active" ||
+                      (frame.op === "write" &&
+                        !current.peerCaps?.includes(LINK_CAPABILITIES.filesWrite))
+                    ) {
+                      return Effect.succeed({ ok: false as const, error: "policy" as const });
+                    }
+                    return options.fileSeam!.onFileRequest(input.linkId, frame);
+                  },
                 }
               : {}),
             onFileResponse: (requestId, response) =>

@@ -9,6 +9,9 @@ import * as Layer from "effect/Layer";
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const MAX_BYTES = 20_000;
+const MIN_MAX_CHARS = 500;
+const MAX_MAX_CHARS = 20_000;
+const DEFAULT_MAX_CHARS = 10_000;
 const MAX_BASELINES = 128;
 const BASELINE_TTL_MS = 15 * 60_000;
 // An action's page change rides along only while it stays smaller than this.
@@ -405,7 +408,14 @@ const make = Effect.gen(function* () {
         if (baseline.expiresAt <= now) baselines.delete(id);
       }
       const mode = input.mode ?? "compact";
-      const maxChars = input.maxChars ?? 10_000;
+      const requestedMaxChars = input.maxChars;
+      const clampedMaxChars =
+        requestedMaxChars === undefined
+          ? undefined
+          : Math.min(MAX_MAX_CHARS, Math.max(MIN_MAX_CHARS, requestedMaxChars));
+      const maxChars = clampedMaxChars ?? DEFAULT_MAX_CHARS;
+      const maxCharsClamped =
+        clampedMaxChars !== undefined && clampedMaxChars !== requestedMaxChars;
       const scope = encode([namespace, snapshot.tabId]);
       const options = encode([mode, maxChars, input.includeDiagnostics === true]);
       const raw = semanticTree(snapshot, mode);
@@ -451,6 +461,7 @@ const make = Effect.gen(function* () {
         tree = boundedTree(tree, Math.floor(tree.length * 0.75));
       }
       const omitted = [
+        ...(maxCharsClamped ? [`maxChars clamped to ${maxChars}`] : []),
         ...(tree !== raw || snapshot.truncated === true
           ? [
               "tree truncated; increase maxChars, narrow with preview_evaluate, or inspect another region",
@@ -493,7 +504,7 @@ const make = Effect.gen(function* () {
           options,
           input: {
             ...(input.mode === undefined ? {} : { mode: input.mode }),
-            ...(input.maxChars === undefined ? {} : { maxChars: input.maxChars }),
+            ...(clampedMaxChars === undefined ? {} : { maxChars: clampedMaxChars }),
             ...(input.includeDiagnostics === undefined
               ? {}
               : { includeDiagnostics: input.includeDiagnostics }),

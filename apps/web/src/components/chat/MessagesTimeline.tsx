@@ -9,6 +9,8 @@ import { openTeamBoard } from "../../state/teamBoard";
 import { BugIcon, MessagesSquareIcon, WorkflowIcon } from "lucide-react";
 import { UserMessageBubble } from "./UserMessageBubble";
 import { botInboundNote } from "@t3tools/client-runtime/state/bots";
+import { notificationWakeStamp } from "@t3tools/client-runtime/work-log/monitor-notification";
+import { createHistoryPrefetch } from "@t3tools/client-runtime/state/threads";
 import type { BotWakeItem } from "@t3tools/shared/bots";
 import { BotInboundNotes } from "../bots/BotInboundNote";
 import {
@@ -32,9 +34,17 @@ import { useUser } from "@clerk/react";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import type { HarnessMascotState } from "@t3tools/shared/harnessMascots";
 import { HarnessMascot } from "../HarnessMascot";
+import { TurnWaitClock } from "../TurnWaitClock";
+import { turnWaitLabel } from "@t3tools/shared/chatControls";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext, useFindRevealRef } from "./markdownFindContext";
 import { useChatCanvas } from "./ChatCanvasContext";
+import {
+  ActivityShimmerOverlay,
+  LiveStatusRow,
+  LiveToolLabel,
+  useLiveStatusClock,
+} from "./LiveActivity";
 import { LiveProgressTimeWithFinish, useLiveProgressTimeLeft } from "./LiveProgress";
 import { WorkLogBlock, WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow } from "./WorkLog";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
@@ -57,6 +67,8 @@ import {
 } from "./timelineMinimapItems";
 import {
   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
+  AGENT_MODEL_NOTICE_PREFIX,
+  SUBAGENTS_MOVED_NOTICE_PREFIX,
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   COMPOSER_CONTEXT_KINDS,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
@@ -76,7 +88,7 @@ import {
 } from "@t3tools/contracts";
 import { parseScopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
-import { environmentThreadDetails } from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import { findProjectedSubagent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import {
   agentMessagePreview,
@@ -101,10 +113,16 @@ import {
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import {
-  subagentGroupSummary,
-  summarizeSubagentStatuses,
-  subagentSpeed,
+  formatSubagentDisplayTitle,
+  SUBAGENT_GROUP_MIN_SIZE,
+  subagentChatsNeedingYou,
+  subagentGroupKeepsShown,
+  subagentGroupName,
+  subagentGroupState,
+  summarizeSubagentGroup,
+  type SubagentGroupState,
 } from "@t3tools/client-runtime/state/subagent-display";
+import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
 import { observeResize } from "~/lib/observeResize";
 
 const NOOP_USE_ARTIFACT_TEMPLATE = () => {};
@@ -112,7 +130,7 @@ const NOOP_OPEN_ATTACHMENT = (_attachment: ChatFileAttachment) => {};
 
 import { resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
 import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+import { formatDuration, formatLiveElapsed } from "@t3tools/shared/orchestrationTiming";
 import { formatGenerationRate, generationRateDetails } from "@t3tools/shared/generationRate";
 import { getProjectFaviconCacheKey } from "@t3tools/shared/projectFavicon";
 import { claudeSkillInvocation, isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
@@ -120,6 +138,7 @@ import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { reportChatShown } from "../../lib/chatSwitchTiming";
 import {
   createContext,
+  Fragment,
   memo,
   use,
   useCallback,
@@ -228,6 +247,7 @@ import {
   buildExpandedImagePreview,
   ExpandedImagePreview,
 } from "./ExpandedImagePreview";
+import { buildQuestionImagePreview, questionImageResource } from "./QuestionImages";
 import {
   SNAP_SHOT_ATTACHMENT_FRAME_CLASS,
   SnapShotAttachmentDetails,
@@ -244,7 +264,15 @@ import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { McpAppFrame } from "./McpAppFrame";
 import { ChangedFilesCard } from "./ChangedFilesTree";
 import { useFileContextMenuHandler } from "../../fileContextMenu";
-import { useLinkedThreadShell, useProject, useThreadShell } from "../../state/entities";
+import { workStatusLines } from "@t3tools/client-runtime/state/session-boxes";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
+import {
+  useChildThreadInputs,
+  useLinkedThreadShell,
+  useProject,
+  useThreadShell,
+  useThreadTurnWait,
+} from "../../state/entities";
 import {
   CHAT_TIMELINE_ANCHOR_OFFSET,
   readTimelineViewState,
@@ -277,6 +305,7 @@ import { useAssistantCitationTarget, type CitationHistoryPage } from "./useAssis
 import {
   decorateMessagesTimelineRows,
   completedTimelineRunDuration,
+  stableTimelineRuns,
   type TimelineMessageRun,
   agentActivityRunId,
   discordMessageTimestamp,
@@ -376,7 +405,6 @@ import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { Collapsible, CollapsibleTrigger, CollapsiblePanel } from "../ui/collapsible";
 import {
   isV2LifecycleItem,
-  SubagentAvatar,
   SubagentElapsed,
   SubagentNotificationLink,
   CreatedChatTimelineLink,
@@ -384,6 +412,7 @@ import {
   V2LifecycleRow,
   type HandoffTimelineRun,
 } from "./V2LifecycleRow";
+import { SubagentTeamRing } from "./SubagentCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { ToolOutputDisclosureContext, ToolOutputText } from "./ToolOutputText";
 import { usePersistentDisclosure } from "./usePersistentDisclosure";
@@ -510,6 +539,7 @@ interface TimelineRowSharedState {
 
 interface TimelineRowActivityState {
   mascotState: HarnessMascotState;
+  liveStatusElapsedMs: ReturnType<typeof useLiveStatusClock>;
   isWorking: boolean;
   isCompacting: boolean;
   isRevertingCheckpoint: boolean;
@@ -627,6 +657,7 @@ const TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH = {
 
 export interface MessagesTimelineHistoryControls {
   readonly hasMoreHistory: boolean;
+  readonly historyCursor: string | null;
   readonly loading: boolean;
   readonly error: string | null;
   readonly onLoadEarlier: (throughEntryId?: string) => void;
@@ -872,7 +903,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const casualVoiceEnabled = useClientSettings((settings) => settings.casualVoice);
   const casualVoice = casualVoiceActive(casualVoiceEnabled);
   const listIdentityKey = displayThreadKey ?? routeThreadKey;
-  const presentationNow = useMemo(() => new Date(), [listIdentityKey]);
+  const presentationNow = useMemo(() => presentationTime(listIdentityKey), [listIdentityKey]);
   // LegendList keys its WeakMap size cache by keyExtractor; a per-mount instance lets
   // unmounted timelines and their detached DOM be collected.
   const [keyExtractor] = useState(createTimelineKeyExtractor);
@@ -919,11 +950,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   }, []);
   // Nested tool state shares the bounded thread-position cache.
   const workGroupViewState = useMemo<WorkGroupViewState>(
-    () =>
-      rememberedDisclosures?.workGroupState ?? {
-        scrollPositions: new Map(),
-        expandedEntries: new Set(),
-      },
+    () => rememberedDisclosures?.workGroupState ?? emptyWorkGroupViewState(listIdentityKey),
     [listIdentityKey, rememberedDisclosures],
   );
   useLayoutEffect(() => {
@@ -1744,10 +1771,51 @@ const ConversationTimeline = memo(function ConversationTimeline({
     onContentOverflowChange?.(measureContentOverflow());
   }, [cancelContentOverflowFrame, measureContentOverflow, onContentOverflowChange, rows.length]);
 
+  const [prefetchEarlier] = useState(createHistoryPrefetch);
+  const historyGestureUntil = useRef(0);
+  const canReadEarlier =
+    !paintOnly && !findActive && !citationPositioning && !mediaJump && !restoringThreadPosition;
+  const noteHistoryGesture = useCallback(
+    (event: React.SyntheticEvent) => {
+      if (!canReadEarlier || !historyControls?.hasMoreHistory) return;
+      historyGestureUntil.current = performance.now() + 1200;
+      const state = listRef.current?.getState();
+      if (!state || state.data !== rows) return;
+      // A single flick can reach the top before React turns off follow, and
+      // an upward wheel at the top of a short page produces no scroll event.
+      const input = event.nativeEvent;
+      const upward =
+        (input instanceof WheelEvent && input.deltaY < 0 && !input.ctrlKey) ||
+        (input instanceof KeyboardEvent && ["PageUp", "Home", "ArrowUp"].includes(input.key));
+      if (
+        prefetchEarlier(
+          listIdentityKey,
+          historyControls,
+          state.scroll ?? 0,
+          state.scrollLength ?? 0,
+          upward,
+          upward,
+        )
+      )
+        historyControls.onLoadEarlier();
+    },
+    [canReadEarlier, historyControls, listRef, rows, prefetchEarlier, listIdentityKey],
+  );
   const handleScroll = useCallback(() => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
     const isAtEnd = resolveTimelineIsAtEnd(state);
+    if (
+      state &&
+      prefetchEarlier(
+        listIdentityKey,
+        historyControls,
+        state.scroll ?? 0,
+        state.scrollLength ?? 0,
+        performance.now() < historyGestureUntil.current && canReadEarlier && isAtEnd === false,
+      )
+    )
+      historyControls?.onLoadEarlier();
     const position = state?.data?.length ? resolveWorkGroupScrollAnchor(state) : undefined;
     if (position && state && isAtEnd !== undefined && !paintOnly) {
       const index = state.indexByKey(position.rowId);
@@ -1778,15 +1846,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const scrollTop = state.scroll ?? 0;
     const scrollBottom = scrollTop + (state.scrollLength ?? 0);
 
-    const itemBounds = minimapItems.map((item) => ({
-      top: resolveTimelineRowTop(state, item.rowIndex),
-      height: resolveTimelineRowHeight(state, item.rowIndex),
-    }));
-
     const nextCurrentIndex = resolveTimelineMinimapCurrentIndex({
       scrollTop,
       scrollBottom,
-      itemBounds,
+      itemCount: minimapItems.length,
+      topAt: (index) => resolveTimelineRowTop(state, minimapItems[index]!.rowIndex),
+      heightAt: (index) => resolveTimelineRowHeight(state, minimapItems[index]!.rowIndex),
     });
     setMinimapCurrentIndex((current) =>
       current === nextCurrentIndex ? current : nextCurrentIndex,
@@ -1795,6 +1860,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
     citationPositioning,
     rows,
     listIdentityKey,
+    prefetchEarlier,
+    historyControls,
+    canReadEarlier,
     liveFollowEnabled,
     anchoredEndSpace,
     paintOnly,
@@ -1972,9 +2040,34 @@ const ConversationTimeline = memo(function ConversationTimeline({
     }),
     [generationByRunId, liveProgress, runningRunId],
   );
+  const phase = useMemo(
+    () =>
+      isWorking && !isPreparingWorktree && !isCompacting
+        ? liveStatusPhase(
+            rows,
+            timelineEntries,
+            listIdentityKey,
+            runningRunId ?? latestRun?.runId ?? null,
+            activeTurnStartedAt,
+          )
+        : null,
+    [
+      isWorking,
+      isPreparingWorktree,
+      isCompacting,
+      rows,
+      timelineEntries,
+      listIdentityKey,
+      runningRunId,
+      latestRun?.runId,
+      activeTurnStartedAt,
+    ],
+  );
+  const liveStatusElapsedMs = useLiveStatusClock(phase?.key ?? null, phase?.since);
   const activityState = useMemo<TimelineRowActivityState>(
     () => ({
       mascotState,
+      liveStatusElapsedMs,
       isWorking,
       isCompacting: compactionAwaitingRow,
       isRevertingCheckpoint,
@@ -1986,6 +2079,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     }),
     [
       mascotState,
+      liveStatusElapsedMs,
       awaitingUser,
       compactionAwaitingRow,
       backgroundWorktreeSetup,
@@ -2190,6 +2284,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
           <TimelineGenerationCtx value={generationState}>
             <TooltipScrollDismissArea
               ref={setTimelineViewportElement}
+              onWheelCapture={noteHistoryGesture}
+              onTouchMoveCapture={noteHistoryGesture}
+              onPointerDownCapture={noteHistoryGesture}
+              onKeyDownCapture={noteHistoryGesture}
               className="relative h-full min-h-0"
               data-assistant-citation-viewport="true"
             >
@@ -2343,6 +2441,20 @@ function useSelectedTimelineRowIds(viewport: HTMLElement | null) {
     };
   }, [viewport]);
   return rowIds;
+}
+
+/**
+ * The time a thread's rows are dated against, read once per thread: the timeline stays mounted
+ * across switches. It takes the key so the React Compiler re-reads the clock on a switch; it
+ * keeps only the dependencies a memo reads, and `new Date()` reads none.
+ */
+function presentationTime(_threadKey: string): Date {
+  return new Date();
+}
+
+/** A thread's fresh nested disclosure state. Takes the key for the same reason as `presentationTime`. */
+function emptyWorkGroupViewState(_threadKey: string): WorkGroupViewState {
+  return { scrollPositions: new Map(), expandedEntries: new Set() };
 }
 
 function createTimelineKeyExtractor() {
@@ -2767,6 +2879,8 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
     row.groupedEntries.length === 1 &&
     row.groupedEntries[0]?.itemType === "system_notice" &&
     (row.groupedEntries[0].id.startsWith("terminal:") ||
+      row.groupedEntries[0].id.startsWith(AGENT_MODEL_NOTICE_PREFIX) ||
+      row.groupedEntries[0].id.startsWith(SUBAGENTS_MOVED_NOTICE_PREFIX) ||
       row.groupedEntries[0].id.startsWith(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX))
       ? row.groupedEntries[0]
       : null;
@@ -2860,7 +2974,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
         ) : discord && row.startsAgentGroup ? (
           <DiscordActivityHeader row={row} />
         ) : null}
-        {row.kind === "work" ? <WakeModelSwitchDivider row={row} /> : null}
+        {row.kind === "work" ? <WakeHeader row={row} botNote={botWakeRunId !== null} /> : null}
         {noticeEntry ? (
           <NoticeDividerRow
             key={noticeEntry.id}
@@ -2982,11 +3096,17 @@ function ContextCompactionTimelineRow({
 
 function UserVideoAttachment({ file }: { readonly file: ChatFileAttachment }) {
   const ctx = use(TimelineRowCtx);
+  // Only the fields the asset is built from, so a new `file` object with the same video
+  // keeps the same signed-URL request (and the React Compiler can keep this memo).
   const asset = useMemo(
     () =>
       file.downloadable === false
         ? null
-        : buildAttachmentVideoAsset(ctx.activeThreadEnvironmentId, file),
+        : buildAttachmentVideoAsset(ctx.activeThreadEnvironmentId, {
+            id: file.id,
+            name: file.name,
+            mimeType: file.mimeType,
+          }),
     [ctx.activeThreadEnvironmentId, file.downloadable, file.id, file.mimeType, file.name],
   );
   const resource = asset?.resource ?? null;
@@ -3327,13 +3447,35 @@ function NoticeDividerRow({ label, cutText }: { label: string; cutText: string |
   );
 }
 
-/** The same divider above a wake notification whose run first ran on the new selection. */
-function WakeModelSwitchDivider({ row }: { row: Extract<TimelineRow, { kind: "work" }> }) {
+function WakeHeader({
+  row,
+  botNote,
+}: {
+  row: Extract<TimelineRow, { kind: "work" }>;
+  botNote: boolean;
+}) {
   const ctx = use(TimelineRowCtx);
-  const item = row.groupedEntries.length === 1 ? row.groupedEntries[0]?.projectedItem?.item : null;
-  const modelSwitch = item?.type === "notification" ? item.modelSwitch : undefined;
-  return modelSwitch === undefined ? null : (
-    <ModelSwitchRow providers={ctx.providerStatuses} modelSwitch={modelSwitch} />
+  const entry = row.groupedEntries.length === 1 ? row.groupedEntries[0] : undefined;
+  const item = entry?.projectedItem?.item ?? entry?.structuredPayload;
+  if (!entry || item?.type !== "notification") return null;
+  const stamp = botNote ? null : notificationWakeStamp(item, ctx.runs, entry.createdAt);
+  return (
+    <>
+      {item.modelSwitch && (
+        <ModelSwitchRow providers={ctx.providerStatuses} modelSwitch={item.modelSwitch} />
+      )}
+      {stamp ? (
+        // px-1 starts the label on the timeline's text edge, like "Worked for", not the cards'.
+        <div className="flex items-center gap-2 px-1 pt-2 pb-1 text-xs font-medium text-muted-foreground">
+          <span>{stamp.label}</span>
+          <TimelineRowTimestamp
+            createdAt={stamp.at}
+            timestampFormat={ctx.timestampFormat}
+            alwaysVisible
+          />
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -4839,8 +4981,17 @@ function v2EventPresentation(item: OrchestrationV2TurnItem): {
 function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "event" }> }) {
   const ctx = use(TimelineRowCtx);
   const { item, visibility, sourceThreadId } = row.projectedItem;
-  if (item.type === "subagent" && (row.subagents?.length ?? 1) > 1) {
-    return <V2SubagentGroup key={row.id} row={row} />;
+  if (item.type === "subagent" && row.subagents !== undefined && row.subagents.length > 1) {
+    // A pair stays as its two cards; a burst folds under one row.
+    return row.subagents.length >= SUBAGENT_GROUP_MIN_SIZE ? (
+      <V2SubagentGroup key={row.id} row={row} />
+    ) : (
+      row.subagents.map(({ item: member }) =>
+        member.type === "subagent" ? (
+          <V2SubagentMemberCard key={member.id} item={member} createdAt={row.createdAt} />
+        ) : null,
+      )
+    );
   }
   if (item.type === "secret_request") {
     return (
@@ -5064,6 +5215,41 @@ function subagentGroupTiming(
   };
 }
 
+type SubagentTurnItem = Extract<OrchestrationV2TurnItem, { type: "subagent" }>;
+
+/** One member's own card, the same one it shows outside a group. */
+function V2SubagentMemberCard({ item, createdAt }: { item: SubagentTurnItem; createdAt: string }) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <V2LifecycleRow
+      environmentId={ctx.activeThreadEnvironmentId}
+      item={item}
+      createdAt={createdAt}
+      timestampFormat={ctx.timestampFormat}
+      providerStatuses={ctx.providerStatuses}
+      runs={ctx.runs}
+      onOpenThread={ctx.onOpenThread}
+      renderSubagentImages={renderGeneratedImages}
+    />
+  );
+}
+
+/** A settled member's share of the group's compact progress mark, by outcome. */
+const SUBAGENT_GROUP_PROGRESS: ReadonlyArray<{
+  readonly states: ReadonlyArray<SubagentGroupState>;
+  readonly className: string;
+}> = [
+  { states: ["done"], className: "bg-muted-foreground/60" },
+  { states: ["failed"], className: "bg-destructive" },
+  { states: ["stopped", "idle"], className: "bg-muted-foreground/30" },
+];
+
+/**
+ * A burst of sibling subagents as one plain row: the team mark, what the
+ * members share in their titles, counts by current state and how many have
+ * settled. Members that wait on the owner or failed keep their own cards
+ * under the row while it is folded.
+ */
 const V2SubagentGroup = memo(function V2SubagentGroup({
   row,
 }: {
@@ -5077,80 +5263,127 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
   const members = (row.subagents ?? [row.projectedItem]).flatMap(({ item }) =>
     item.type === "subagent" ? [item] : [],
   );
+  const parentRef = scopeThreadRef(ctx.activeThreadEnvironmentId, row.projectedItem.item.threadId);
   const liveAgents = useAtomValue(
-    environmentThreadDetails.threadAtom(
-      scopeThreadRef(ctx.activeThreadEnvironmentId, row.projectedItem.item.threadId),
-    ),
+    environmentThreadDetails.threadAtom(parentRef),
     (thread) => thread?.projection.subagents,
   );
+  // The chat's first subagent can carry a "Use subagents?" ask under its card.
+  const askOpenFor = useAtomValue(
+    environmentThreadShells.threadShellAtom(parentRef),
+    (shell) => shell?.source.firstSubagentAsk,
+  );
+  const needingYou = subagentChatsNeedingYou(useChildThreadInputs(parentRef));
   const agents = members.map((item) => {
     const live = findProjectedSubagent(liveAgents, item.subagentId);
+    const status = live?.status ?? item.status;
+    const state = subagentGroupState(
+      status,
+      item.childThreadId !== null && needingYou.has(item.childThreadId),
+    );
     return {
       item,
-      status: live?.status ?? item.status,
+      status,
+      state,
+      model: live?.model ?? live?.modelSelection?.model,
       startedAt: live?.startedAt ?? item.startedAt,
       completedAt: live?.completedAt ?? item.completedAt,
-      speed: subagentSpeed(live?.modelSelection),
+      keepsShown:
+        subagentGroupKeepsShown(state) ||
+        (item.subagentId === askOpenFor && isActiveSubagentStatus(status)),
     };
   });
-  const summary = subagentGroupSummary(agents);
-  const label = `${members.length} ${members.length === 1 ? "subagent" : "subagents"}`;
-  const statusSummary = summarizeSubagentStatuses(agents.map(({ status }) => status));
+  const summary = summarizeSubagentGroup(agents);
+  const name = subagentGroupName(
+    members.map((item) => formatSubagentDisplayTitle(item.title ?? "Subagent")),
+  );
+  const countLabel = `${members.length} subagents`;
+  const needsYou = summary.tally["needs-you"] > 0;
+  const working = summary.tally.working > 0;
+  const shownWhileFolded = expanded ? [] : agents.filter(({ keepsShown }) => keepsShown);
   const toggleExpanded = (open: boolean) => {
     ctx.onToggleWorkEntry(row.id, expanded);
     if (open) ctx.workGroupViewState.expandedEntries.add(groupId);
     else ctx.workGroupViewState.expandedEntries.delete(groupId);
     setExpanded(open);
   };
+  // Nested cards hang from a rule under the team mark.
+  const nestedClassName = "ms-6.5 border-s border-border/50 ps-2.5";
   return (
     <WorkLogBlock continues={row.continuesWorkLog}>
       <Collapsible open={expanded} onOpenChange={toggleExpanded} data-subagent-group>
+        {/* The card's own box and avatar size, so the mark lines up with the members' avatars. */}
         <CollapsibleTrigger
-          aria-label={label}
-          aria-description={statusSummary}
+          aria-label={`${name ? `${countLabel}: ${name}` : countLabel}, ${summary.label}`}
           className={cn(
-            "flex w-full min-w-0 items-center gap-3 py-2 text-left transition-opacity hover:opacity-100",
-            expanded || summary.active
-              ? "text-foreground opacity-100"
-              : "text-muted-foreground opacity-55",
+            "flex w-full min-w-0 items-center gap-3 rounded-xl border border-transparent px-3 py-1.5 text-left transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+            expanded || working || needsYou ? "opacity-100" : "opacity-55",
           )}
         >
-          <span className="flex shrink-0 items-center -space-x-1.5" aria-hidden>
-            {agents.slice(0, 3).map(({ item, status, speed }) => (
-              <SubagentAvatar
-                key={item.id}
-                speed={speed}
-                driver={item.driver}
-                provider={ctx.providerStatuses.find(
-                  (provider) => provider.instanceId === item.providerInstanceId,
-                )}
-                status={agents.length === 1 ? status : undefined}
-              />
-            ))}
-            {agents.length > 3 ? (
-              <span className="inline-flex size-6 items-center justify-center rounded-full bg-muted text-3xs font-medium text-muted-foreground ring-2 ring-background">
-                +{agents.length - 3}
+          <SubagentTeamRing
+            members={agents.map(({ item, state, model }) => ({
+              model,
+              key: item.id,
+              driver: item.driver,
+              provider: ctx.providerStatuses.find(
+                (provider) => provider.instanceId === item.providerInstanceId,
+              ),
+              settled: state !== "working" && state !== "needs-you",
+            }))}
+            working={working}
+            needsYou={needsYou}
+            // The card's avatars are 28px; the ring's extra 4px hangs evenly over the rule.
+            className="-mx-0.5"
+          />
+          <span className="min-w-0 flex-1 space-y-0.5">
+            <span className="flex items-baseline gap-2">
+              <span className="min-w-0 flex-1 truncate text-xs leading-snug">
+                <span className="font-medium text-foreground">{countLabel}</span>
+                {name ? <span className="text-muted-foreground"> · {name}</span> : null}
               </span>
-            ) : null}
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-xs font-semibold">{label}</span>
-            <span
-              className={cn(
-                "block truncate text-3xs text-muted-foreground",
-                summary.active ? "text-info" : summary.failed && "text-destructive",
-              )}
-            >
-              {statusSummary}
+              <span className="shrink-0 text-2xs text-muted-foreground/85 tabular-nums">
+                <SubagentElapsed agent={subagentGroupTiming(agents)} />
+              </span>
             </span>
-          </span>
-          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-            <SubagentElapsed agent={subagentGroupTiming(agents)} />
+            <span className="flex items-center gap-2 text-xs">
+              <span className="min-w-0 flex-1 truncate text-muted-foreground tabular-nums">
+                {summary.counts.map(({ state, label }, index) => (
+                  <Fragment key={state}>
+                    {index > 0 ? <span className="text-muted-foreground/60"> · </span> : null}
+                    <span
+                      className={cn(
+                        state === "needs-you" && "font-medium text-warning-foreground",
+                        state === "working" && "text-info-foreground",
+                        state === "failed" && "text-destructive",
+                      )}
+                    >
+                      {label}
+                    </span>
+                  </Fragment>
+                ))}
+              </span>
+              <span
+                aria-hidden
+                data-subagent-group-progress
+                className="flex h-1 w-12 shrink-0 overflow-hidden rounded-full bg-muted"
+              >
+                {SUBAGENT_GROUP_PROGRESS.map(({ states, className }) => {
+                  const count = states.reduce((total, state) => total + summary.tally[state], 0);
+                  return count === 0 ? null : (
+                    <span
+                      key={className}
+                      className={className}
+                      style={{ width: `${(count / members.length) * 100}%` }}
+                    />
+                  );
+                })}
+              </span>
+            </span>
           </span>
           <ChevronDownIcon
             aria-hidden
             className={cn(
-              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              "size-3.5 shrink-0 text-muted-foreground/55 transition-transform",
               expanded && "rotate-180",
             )}
           />
@@ -5158,24 +5391,21 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
         {/* Virtualized rows must settle before disclosure scroll anchoring resumes. */}
         <CollapsiblePanel animate={false}>
           {expanded ? (
-            <div className="mt-1 mb-1 rounded-lg border border-border/60 bg-card/30 p-1">
+            <div className={nestedClassName}>
               {members.map((item) => (
-                <V2LifecycleRow
-                  environmentId={ctx.activeThreadEnvironmentId}
-                  key={item.id}
-                  item={item}
-                  createdAt={row.createdAt}
-                  timestampFormat={ctx.timestampFormat}
-                  providerStatuses={ctx.providerStatuses}
-                  runs={ctx.runs}
-                  onOpenThread={ctx.onOpenThread}
-                  renderSubagentImages={renderGeneratedImages}
-                />
+                <V2SubagentMemberCard key={item.id} item={item} createdAt={row.createdAt} />
               ))}
             </div>
           ) : null}
         </CollapsiblePanel>
       </Collapsible>
+      {shownWhileFolded.length > 0 ? (
+        <div className={nestedClassName} data-subagent-group-kept>
+          {shownWhileFolded.map(({ item }) => (
+            <V2SubagentMemberCard key={item.id} item={item} createdAt={row.createdAt} />
+          ))}
+        </div>
+      ) : null}
     </WorkLogBlock>
   );
 });
@@ -5263,12 +5493,7 @@ function formatWorkingTimer(startIso: string, endIso: string): string | null {
     return null;
   }
 
-  const elapsedSeconds = Math.max(0, Math.floor((endedAtMs - startedAtMs) / 1000));
-  if (elapsedSeconds < 60) {
-    return `${elapsedSeconds}s`;
-  }
-
-  return formatDuration(elapsedSeconds * 1_000);
+  return formatLiveElapsed((endedAtMs - startedAtMs) / 1_000);
 }
 
 function formatWorkingTimerNow(startIso: string): string {
@@ -5458,19 +5683,6 @@ function ExpandedWorkGroupEntries({
 
 const workEntryKey = (entry: TimelineWorkEntry) => entry.id;
 
-function ActivityShimmerOverlay({ children }: { children: ReactNode }) {
-  return (
-    <span
-      aria-hidden
-      className="live-activity-focus pointer-events-none absolute inset-y-0 select-none"
-    >
-      <span className="live-activity-focus-counter block">
-        <span className="live-activity-focus-aligned block text-foreground">{children}</span>
-      </span>
-    </span>
-  );
-}
-
 export const failedToolIconClassName = "text-tool-error-icon/40";
 
 /** Image icons cannot take a currentColor tint, so failed rows get a trailing x. */
@@ -5478,10 +5690,23 @@ function toolIconAcceptsTint(toolIcon: ToolActivityIcon | undefined): boolean {
   return toolIcon === undefined;
 }
 
+/** The shell and minute clock subscriptions live only in the open tooltip. */
+function WorkStatusDetail({ threadRef }: { readonly threadRef: ScopedThreadRef | null }) {
+  const shell = useThreadShell(threadRef);
+  const now = useNowMinuteMs();
+  const lines = shell && workStatusLines(shell.source, now);
+  return lines?.length
+    ? lines.map((line) => <p key={line}>{line}</p>)
+    : "Waiting for a progress update";
+}
+
 function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
-  const { discord, botChat } = use(TimelineRowCtx);
+  const { discord, botChat, threadRef } = use(TimelineRowCtx);
   const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup, mascotState } =
     use(TimelineRowActivityCtx);
+  // A turn that only waits (a sleep, or other chats) is calm: no working pose or rate.
+  // Read before the Discord return so switching the UI mode keeps the hook order.
+  const turnWait = useThreadTurnWait(threadRef);
   if (discord)
     return backgroundWorktreeSetup ? (
       <BackgroundWorktreeSetupChip snapshot={backgroundWorktreeSetup} />
@@ -5493,7 +5718,8 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
   const reacting = shownState === "done" || shownState === "failed";
   const shimmer = !reacting && (isPreparingWorktree || isCompacting);
   const { running: generation, liveProgress } = use(TimelineGenerationCtx);
-  const showsRate = !reacting && !isPreparingWorktree && !isCompacting;
+  const wait = reacting || isPreparingWorktree || isCompacting ? null : turnWait;
+  const showsRate = !reacting && !isPreparingWorktree && !isCompacting && wait === null;
   const label = reacting ? (
     shownState === "done" ? (
       "Done"
@@ -5504,9 +5730,21 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
     "Setting up worktree…"
   ) : isCompacting ? (
     <CompactingLabel />
+  ) : wait !== null ? (
+    <>
+      {turnWaitLabel(wait)}
+      <TurnWaitClock wait={wait} prefix=" · " />
+    </>
   ) : row.createdAt ? (
     <>
-      Working for <WorkingTimer createdAt={row.createdAt} />
+      <Tooltip>
+        <TooltipTrigger render={<span className="cursor-help" tabIndex={0} />}>
+          Working for <WorkingTimer createdAt={row.createdAt} />
+        </TooltipTrigger>
+        <TooltipPopup>
+          <WorkStatusDetail threadRef={threadRef} />
+        </TooltipPopup>
+      </Tooltip>
       {showsRate ? <WorkingHeaderTail generation={generation} liveProgress={liveProgress} /> : null}
     </>
   ) : (
@@ -5526,7 +5764,12 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
         <div className="border-b border-border/60 pb-2 pt-1">
           <div className="flex h-7 min-w-0 items-center gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
             {/* A bot's own face works in its header instead. */}
-            {botChat ? null : <HarnessMascot state={reacting ? shownState : "working"} size={28} />}
+            {botChat ? null : (
+              <HarnessMascot
+                state={reacting ? shownState : wait !== null ? "idle" : "working"}
+                size={28}
+              />
+            )}
             <span
               ref={shimmer ? observeVisibleAnimation : undefined}
               className="relative shrink-0 overflow-hidden whitespace-nowrap"
@@ -5634,19 +5877,98 @@ function CompactingLabel() {
   );
 }
 
+// The main clock owns the turn start. A phase starts with the last visible
+// change, including tool finishes inside one collapsed group. For projections
+// without event times, measure from the first commit of that phase instead.
+function liveStatusPhase(
+  rows: readonly TimelineRow[],
+  entries: readonly TimelineEntry[],
+  threadKey: string,
+  runId: RunId | null,
+  turnStart: string | null,
+) {
+  const row = rows.findLast(
+    (item) => item.kind === "thinking" || (item.kind === "work-live" && item.active),
+  );
+  const thought = row?.kind === "work-live" && row.entry === row.thought ? row.entry : null;
+  const writing = row?.kind === "thinking" && row.writing;
+  if (!thought && (row?.kind !== "thinking" || row.runningToolLabel !== undefined)) return null;
+  let anchor: string | null = null;
+  let since: number | undefined;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const item = entries[index]!;
+    let time: number | undefined;
+    if (item.kind === "message") {
+      const message = item.message;
+      if (message.runId !== runId) continue;
+      if (message.role === "user") {
+        if (
+          !message.agentWasWaiting &&
+          message.inputIntent !== "steer" &&
+          message.inputIntent !== "promoted_queued_to_steer"
+        )
+          break;
+        time = Date.parse(message.createdAt);
+      } else {
+        if (!message.text && !message.attachments?.length) continue;
+        const stamp = writing
+          ? item.projectedItem?.item.startedAt
+          : item.projectedItem?.item.completedAt;
+        if (stamp) time = DateTime.toEpochMillis(stamp);
+      }
+    } else if (item.kind === "work") {
+      const work = item.entry;
+      if (
+        work.runId !== runId ||
+        work.tone === "thinking" ||
+        work.toolLifecycleStatus === "inProgress"
+      )
+        continue;
+      const end = work.projectedItem?.item.completedAt;
+      if (end) time = DateTime.toEpochMillis(end);
+    } else if (
+      (item.kind === "agent-card" || item.kind === "html-render" || item.kind === "mcp-app") &&
+      item.runId === runId
+    ) {
+      time = Date.parse(item.createdAt);
+    } else continue;
+    if (anchor === null || (time !== undefined && time > (since ?? 0))) {
+      anchor = item.id;
+      since = time;
+    }
+    // Parallel commands may complete out of order. Nothing before the most
+    // recent reply can make that reply start later.
+    if (item.kind === "message" && (writing || !item.message.streaming)) break;
+  }
+  const thoughtStart = thought?.projectedItem?.item.startedAt;
+  if (thoughtStart) since = Math.max(since ?? 0, DateTime.toEpochMillis(thoughtStart));
+  // Before the first event the Thinking duration would duplicate Working.
+  if (!anchor && !thought && !writing) return null;
+  if (since !== undefined && !Number.isFinite(since)) since = undefined;
+  if (since !== undefined && turnStart && since <= Date.parse(turnStart)) return null;
+  return {
+    key: [
+      threadKey,
+      runId ?? turnStart,
+      writing ? "writing" : "thinking",
+      thought?.id,
+      anchor,
+    ].join("\u0000"),
+    since,
+  };
+}
+
 function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
   const ctx = use(TimelineRowCtx);
-  const { isCompacting, isPreparingWorktree } = use(TimelineRowActivityCtx);
+  const { isCompacting, isPreparingWorktree, liveStatusElapsedMs } = use(TimelineRowActivityCtx);
   // Reserve the activity row during setup so the handoff keeps the same height.
   if (isPreparingWorktree || isCompacting) return <WorkLogRow label="" />;
-  const runningTool = row.runningToolLabel !== undefined;
-  const activity = (
-    <LiveActivityRow
-      label={row.runningToolLabel ?? (row.writing ? "Writing…" : "Thinking…")}
-      active={runningTool}
-      shimmer={runningTool}
-    />
-  );
+  const activity =
+    row.runningToolLabel !== undefined ? (
+      <LiveActivityRow label={row.runningToolLabel} active shimmer />
+    ) : (
+      <LiveStatusRow label={row.writing ? "Writing" : "Thinking"} elapsedMs={liveStatusElapsedMs} />
+    );
   const { groupId } = row;
   if (groupId === undefined) return activity;
   return (
@@ -5680,8 +6002,8 @@ function LiveActivityRow({
   const showShimmer = animated && shimmer;
   return (
     <div
-      ref={animated ? observeVisibleAnimation : undefined}
-      className="relative min-h-6 w-fit max-w-full min-w-0 overflow-hidden rounded-md text-sm leading-relaxed"
+      ref={showShimmer ? observeVisibleAnimation : undefined}
+      className="live-tool-shine relative min-h-6 w-fit max-w-full min-w-0 overflow-hidden rounded-md text-sm leading-relaxed"
     >
       <LiveActivityContent
         label={label}
@@ -5746,15 +6068,9 @@ function LiveActivityContent({
         ) : null
       }
       label={
-        <span
-          className={cn(
-            "block truncate",
-            highlighted && "text-foreground",
-            active && "live-tool-shine",
-          )}
-        >
+        <LiveToolLabel active={active} className={highlighted ? "text-foreground" : undefined}>
           {label}
-        </span>
+        </LiveToolLabel>
       }
       trailing={
         showTrailingFailureMark ? (
@@ -5882,49 +6198,52 @@ function LiveWorkEntryTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
             wrapLabel
           />
         ) : null}
-        <LiveActivityRow
-          label={
-            thoughtIsStatus ? (
-              row.active ? (
-                "Thinking"
-              ) : (
+        {thoughtIsStatus && row.active ? (
+          <LiveStatusRow
+            label="Thinking"
+            elapsedMs={use(TimelineRowActivityCtx).liveStatusElapsedMs}
+          />
+        ) : (
+          <LiveActivityRow
+            label={
+              thoughtIsStatus ? (
                 "Thought"
-              )
-            ) : row.entry.questionAnswer && hasQuestionAnswer(row.entry.questionAnswer) ? (
-              <span className="flex min-w-0 gap-1.5">
-                <span className="min-w-0 truncate">{label}</span>
-                <span className="min-w-0 truncate text-foreground">
-                  {getQuestionAnswerPreview(row.entry.questionAnswer)}
+              ) : row.entry.questionAnswer && hasQuestionAnswer(row.entry.questionAnswer) ? (
+                <span className="flex min-w-0 gap-1.5">
+                  <span className="min-w-0 truncate">{label}</span>
+                  <span className="min-w-0 truncate text-foreground">
+                    {getQuestionAnswerPreview(row.entry.questionAnswer)}
+                  </span>
                 </span>
-              </span>
-            ) : row.entry.itemType === "reasoning" ? (
-              <ReactMarkdown
-                remarkPlugins={[
-                  [remarkGfm, { singleTilde: false }],
-                  remarkKeepWindowsPaths,
-                  [remarkThoughtPreview, row.active ? "Thinking" : "Thought"],
-                ]}
-              >
-                {row.entry.detail ?? label}
-              </ReactMarkdown>
-            ) : row.shimmer ? (
-              runningToolStatusLabel(label)
-            ) : threadLabel ? (
-              <ThreadReadLabel
-                label={threadLabel}
-                environmentId={ctx.activeThreadEnvironmentId}
-                linked={false}
-              />
-            ) : (
-              label
-            )
-          }
-          iconName={workEntryIconName(row.entry)}
-          toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
-          failed={failed}
-          active={row.active}
-          shimmer={row.shimmer === true}
-        />
+              ) : row.entry.itemType === "reasoning" ? (
+                <ReactMarkdown
+                  remarkPlugins={[
+                    [remarkGfm, { singleTilde: false }],
+                    remarkKeepWindowsPaths,
+                    [remarkThoughtPreview, row.active ? "Thinking" : "Thought"],
+                  ]}
+                >
+                  {row.entry.detail ?? label}
+                </ReactMarkdown>
+              ) : row.shimmer ? (
+                runningToolStatusLabel(label)
+              ) : threadLabel ? (
+                <ThreadReadLabel
+                  label={threadLabel}
+                  environmentId={ctx.activeThreadEnvironmentId}
+                  linked={false}
+                />
+              ) : (
+                label
+              )
+            }
+            iconName={workEntryIconName(row.entry)}
+            toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
+            failed={failed}
+            active={row.active}
+            shimmer={row.shimmer === true}
+          />
+        )}
       </button>
       {viewedImagePaths.length > 0 ? <WorkViewedImages paths={viewedImagePaths} /> : null}
       {outputImages.length > 0 ? <WorkOutputImages images={outputImages} /> : null}
@@ -6136,7 +6455,6 @@ function WorkGroupHeader(props: {
 }) {
   return (
     <WorkLogButton
-      ref={props.active && !props.failed ? observeVisibleAnimation : undefined}
       aria-label={props.failed ? `${props.label}, tool call failed` : props.label}
       aria-expanded={props.expanded}
       onClick={props.onToggle}
@@ -6150,9 +6468,9 @@ function WorkGroupHeader(props: {
       }
       label={
         <span className="inline-flex max-w-full items-center gap-1">
-          <span className={cn("truncate", props.active && !props.failed && "live-tool-shine")}>
+          <LiveToolLabel active={props.active === true && !props.failed}>
             {props.label}
-          </span>
+          </LiveToolLabel>
           <ChevronRightIcon
             aria-hidden
             className={cn(
@@ -6950,31 +7268,10 @@ function UserMessageReviewCommentCard({ comment }: { comment: ReviewCommentConte
 function useStableHandoffRuns(
   runs: ReadonlyArray<TimelineMessageRun>,
 ): ReadonlyArray<TimelineMessageRun> {
-  const prev = useRef<{
-    signature: string;
-    value: ReadonlyArray<TimelineMessageRun>;
-  }>({ signature: "", value: EMPTY_TIMELINE_RUNS });
+  const previous = useRef(EMPTY_TIMELINE_RUNS);
   return useMemo(() => {
-    const signature = runs
-      .map(
-        (run) =>
-          `${run.id}\0${run.status ?? ""}\0${run.providerInstanceId}\0${run.ordinal}\0${run.modelSelection.instanceId}\0${run.modelSelection.model}\0${run.startedAt == null ? "" : DateTime.toEpochMillis(run.startedAt)}\0${run.completedAt == null ? "" : DateTime.toEpochMillis(run.completedAt)}`,
-      )
-      .join("\n");
-    if (signature === prev.current.signature) {
-      return prev.current.value;
-    }
-    const value = runs.map((run) => ({
-      id: run.id,
-      ...(run.status === undefined ? {} : { status: run.status }),
-      ordinal: run.ordinal,
-      providerInstanceId: run.providerInstanceId,
-      modelSelection: run.modelSelection,
-      ...(run.startedAt === undefined ? {} : { startedAt: run.startedAt }),
-      ...(run.completedAt === undefined ? {} : { completedAt: run.completedAt }),
-    }));
-    prev.current = { signature, value };
-    return value;
+    previous.current = stableTimelineRuns(previous.current, runs);
+    return previous.current;
   }, [runs]);
 }
 
@@ -8004,8 +8301,16 @@ function QuestionAnswerHistory({
 }: {
   answer: import("@t3tools/contracts").UserInputAttachmentAnswerPayload;
 }) {
-  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+  const { activeThreadEnvironmentId, onImageExpand } = use(TimelineRowCtx);
   const attachments = useMemo(() => Object.values(answer.attachmentsByQuestionId).flat(), [answer]);
+  const pickedImages = useMemo(
+    () => Object.values(answer.pickedImagesByQuestionId ?? {}).flat(),
+    [answer],
+  );
+  const pickedUrls = useAssetUrls(
+    activeThreadEnvironmentId,
+    useMemo(() => pickedImages.map(questionImageResource), [pickedImages]),
+  );
   const resources = useMemo(
     () =>
       attachments.map((attachment) => ({
@@ -8031,9 +8336,35 @@ function QuestionAnswerHistory({
             </p>
           ) : null}
           {getQuestionAnswerText(answer.answers[questionId]) ? (
-            <p className="ms-3 whitespace-pre-wrap text-sm text-muted-foreground">
-              {getQuestionAnswerText(answer.answers[questionId])}
-            </p>
+            <div className="ms-3 flex flex-wrap items-center gap-2">
+              <p className="whitespace-pre-wrap text-sm text-muted-foreground">
+                {getQuestionAnswerText(answer.answers[questionId])}
+              </p>
+              {(answer.pickedImagesByQuestionId?.[questionId] ?? []).map((image) => {
+                const url = pickedUrls[pickedImages.indexOf(image)] ?? null;
+                return url === null ? null : (
+                  <button
+                    key={image.attachmentId}
+                    type="button"
+                    aria-label={`Enlarge ${image.name}`}
+                    className="h-10 w-16 cursor-zoom-in overflow-hidden rounded-md border border-border/60 bg-muted/40"
+                    onClick={() => {
+                      const preview = buildQuestionImagePreview(
+                        pickedImages.map((entry, index) => ({
+                          image: entry,
+                          url: pickedUrls[index] ?? null,
+                        })),
+                        image,
+                        activeThreadEnvironmentId,
+                      );
+                      if (preview) onImageExpand(preview);
+                    }}
+                  >
+                    <img src={url} alt="" className="size-full object-contain" />
+                  </button>
+                );
+              })}
+            </div>
           ) : null}
           <div className="flex flex-wrap gap-2">
             {(answer.attachmentsByQuestionId[questionId] ?? []).map((attachment) => {

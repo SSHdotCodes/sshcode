@@ -259,14 +259,17 @@ export function accountStandings(
         { now, accepts, preferAsked: false },
       )
     : pick;
-  const why = pick === null ? null : accountPickSummary(pick, nameOf);
+  // The note names the account this draft will really start on: a draft keeps its account on
+  // a near-tie (ChatView's draft follow), so a tie-broken pick would contradict "This chat".
+  const draftPick = pickAccountForNewSession(providers, selection, { now, accepts });
+  const why = draftPick === null ? null : accountPickSummary(draftPick, nameOf);
   return {
     pickedInstanceId: pick?.instanceId ?? null,
     byInstance: new Map((rows?.standings ?? []).map((standing) => [standing.instanceId, standing])),
     newChatNote:
-      pick === null || why === null
+      draftPick === null || why === null
         ? null
-        : `New chats start on ${nameOf(pick.instanceId)}: ${why}.`,
+        : `New chats start on ${nameOf(draftPick.instanceId)}: ${why}.`,
   };
 }
 

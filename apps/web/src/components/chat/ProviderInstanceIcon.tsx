@@ -5,6 +5,11 @@ import {
   providerInstanceMark,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 
+import {
+  resolveModelIcon,
+  type ModelIconSource,
+  type ModelMakerLogo,
+} from "@t3tools/client-runtime/model-makers";
 import { ProviderDriverKind } from "@t3tools/contracts";
 import { ClaudeAI, GeminiIcon, Icon, OpenAI } from "../Icons";
 
@@ -77,7 +82,21 @@ function markHalo(surface: string): string {
     .join(", ");
 }
 
+export function MakerLogoIcon({ logo, className }: { logo: ModelMakerLogo; className: string }) {
+  return (
+    <svg
+      viewBox={logo.viewBox}
+      className={cn("shrink-0 text-foreground", className)}
+      fill="currentColor"
+      aria-hidden
+    >
+      <path d={logo.path} fillRule={logo.evenOdd ? "evenodd" : "nonzero"} />
+    </svg>
+  );
+}
+
 export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
+  model?: ModelIconSource | null | undefined;
   driverKind: ProviderDriverKind;
   displayName: string;
   accentColor?: string | undefined;
@@ -90,18 +109,22 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
   statusDotClassName?: string;
   indicatorBackground?: string;
 }) {
-  const Icon = PROVIDER_ICON_BY_PROVIDER[props.driverKind] ?? null;
-  const packageIcon = providerClients.get(props.driverKind)?.icon;
+  const mark = resolveModelIcon(props.model);
+  const driverKind = mark?.driver ? ProviderDriverKind.make(mark.driver) : props.driverKind;
+  const Icon = PROVIDER_ICON_BY_PROVIDER[driverKind] ?? null;
+  const packageIcon = providerClients.get(driverKind)?.icon;
   const indicatorBackground = props.indicatorBackground ?? "var(--card)";
   const accentStyle = props.accentColor
     ? ({ "--provider-accent": props.accentColor } as CSSProperties)
     : undefined;
-  const acpRegistryIconUrl = resolveProviderInstanceAcpRegistryIconUrl({
-    driverKind: props.driverKind,
-    agentId: props.acpRegistryAgentId,
-    iconUrl: props.acpRegistryIconUrl,
-  });
-  const isAcpRegistry = props.driverKind === "acpRegistry" || acpRegistryIconUrl !== null;
+  const acpRegistryIconUrl = mark
+    ? (mark.iconUrl ?? null)
+    : resolveProviderInstanceAcpRegistryIconUrl({
+        driverKind,
+        agentId: props.acpRegistryAgentId,
+        iconUrl: props.acpRegistryIconUrl,
+      });
+  const isAcpRegistry = driverKind === "acpRegistry" || acpRegistryIconUrl !== null;
 
   return (
     <span
@@ -112,7 +135,19 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
       style={accentStyle}
       data-provider-accent-color={props.accentColor}
     >
-      {isAcpRegistry ? (
+      {mark?.logo ? (
+        <MakerLogoIcon logo={mark.logo} className={cn("size-5", props.iconClassName)} />
+      ) : mark?.monogram ? (
+        <span
+          className={cn(
+            "inline-flex items-center justify-center text-3xs font-semibold leading-none",
+            props.iconClassName,
+          )}
+          aria-hidden
+        >
+          {mark.monogram}
+        </span>
+      ) : isAcpRegistry ? (
         <AcpRegistryAgentIcon
           // The search-tile radius would crop most of the glyph at these
           // inline sizes.

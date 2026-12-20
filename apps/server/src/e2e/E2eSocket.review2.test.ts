@@ -28,6 +28,7 @@ import * as Environment from "../environment/ServerEnvironment.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import * as ServerBrowser from "../preview/ServerBrowser.ts";
 import * as AgentTokenCost from "../provider/AgentTokenCost.ts";
+import * as ProviderMaintenanceRunner from "../provider/providerMaintenanceRunner.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -386,6 +387,7 @@ it.live(
           Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
           Layer.mock(ThreadUsageService.ThreadUsageService)({}),
           Layer.mock(AgentTokenCost.AgentTokenCost)({}),
+          Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
           Layer.succeed(SqlClient.SqlClient, {} as SqlClient.SqlClient),
           Layer.mock(Devices.E2eDeviceStore)({}),
           Layer.mock(Enrollment.E2eEnrollment)({}),

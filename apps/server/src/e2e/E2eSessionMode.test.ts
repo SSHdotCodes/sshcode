@@ -14,6 +14,8 @@ import { expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthOwnerConnectScopes,
+  type AuthEnvironmentScope,
   type AuthSessionState,
   AuthStandardClientScopes,
   EnvironmentHttpApi,
@@ -29,7 +31,11 @@ import {
   type DpopPublicJwk,
 } from "@t3tools/shared/dpop";
 import { wireFromWebSocket } from "@t3tools/shared/e2e/client/rpcSocket";
-import { startE2eClient, type E2eClientEvent } from "@t3tools/shared/e2e/client/socket";
+import {
+  startE2eClient,
+  startPreviewChannel,
+  type E2eClientEvent,
+} from "@t3tools/shared/e2e/client/socket";
 import { createClientTrustStore } from "@t3tools/shared/e2e/client/trustStore";
 import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
 import {
@@ -42,12 +48,14 @@ import {
   type ControlMessage,
   type RequestHead,
   type ResponseHead,
+  type StreamClock,
 } from "@t3tools/shared/e2e/streams";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Etag from "effect/http/Etag";
@@ -60,6 +68,10 @@ import * as AuthHttp from "../auth/http.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as Config from "../config.ts";
+import * as OwnerKeys from "../auth/TrustedOwnerKeys.ts";
+import * as ServerBrowser from "../preview/ServerBrowser.ts";
+import { servePreviewChannel } from "../preview/ServerBrowserStream.ts";
+import * as Channels from "./E2eChannels.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
 import { layerTransportSecurity } from "../httpSecurity.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -93,7 +105,7 @@ const authApi = HttpApiBuilder.layer(AuthApi).pipe(
   Layer.provide(HttpPlatform.layer.pipe(Layer.provideMerge(Etag.layerWeak))),
 );
 
-const startServer = Effect.gen(function* () {
+const makeServer = Effect.fnUntraced(function* (browser?: ServerBrowser.ServerBrowser["Service"]) {
   const contexts: E2eSessionContext[] = [];
   const switched: string[] = [];
   const uploads: Uint8Array[] = [];
@@ -147,6 +159,7 @@ const startServer = Effect.gen(function* () {
           tables: new HalfOpenTables(),
           router,
           authenticateSession: E2eSessionLogin.authenticate,
+          ...(browser ? { servePreview: (channel) => servePreviewChannel(browser, channel) } : {}),
           serveRpc: (context) =>
             Effect.andThen(
               Effect.sync(() => contexts.push(context)),
@@ -175,6 +188,7 @@ const startServer = Effect.gen(function* () {
       disableLogger: true,
     }).pipe(
       Layer.provideMerge(Enrollment.layer),
+      Layer.provide(Channels.layer),
       Layer.provide(
         Layer.succeed(E2eSwitch, {
           maybeRun: (deviceId) => Effect.sync(() => switched.push(deviceId)),
@@ -207,6 +221,7 @@ const startServer = Effect.gen(function* () {
     .pipe(Effect.orDie);
   return {
     port: address.port,
+    directory: Context.get(services, Config.ServerConfig).baseDir,
     auth: Context.get(services, EnvironmentAuth.EnvironmentAuth),
     sessions: Context.get(services, SessionStore.SessionStore),
     store,
@@ -218,6 +233,7 @@ const startServer = Effect.gen(function* () {
   };
 });
 
+const startServer = makeServer();
 type Server = Effect.Success<typeof startServer>;
 
 const withServer = <A>(body: (server: Server) => Effect.Effect<A, never, Scope.Scope>) =>
@@ -236,14 +252,15 @@ const base64url = (value: object) => Buffer.from(JSON.stringify(value)).toString
  */
 const issueLogin = (
   server: Server,
-  scopes: ReadonlyArray<(typeof AuthStandardClientScopes)[number]> = AuthStandardClientScopes,
+  scopes: ReadonlyArray<AuthEnvironmentScope> = AuthStandardClientScopes,
+  subject = "fixture-owner",
 ) =>
   Effect.gen(function* () {
     const key = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
     const jwk = key.publicKey.export({ format: "jwk" }) as DpopPublicJwk;
     const proofKeyThumbprint = computeDpopJwkThumbprint(jwk);
     const session = yield* server.sessions.issue({
-      subject: "fixture-owner",
+      subject,
       method: "dpop-access-token",
       scopes,
       proofKeyThumbprint,
@@ -284,7 +301,7 @@ const issueLogin = (
       url,
       dpop: proof({ handshake, ...(port === undefined ? {} : { port }) }),
     });
-    return { session, ticket, url, proof, login };
+    return { session, ticket, url, proof, login, proofKeyThumbprint };
   }).pipe(Effect.orDie);
 
 // --- Client: the core's handshake with a throwaway key and a login in message 3 -----------
@@ -536,7 +553,7 @@ it.live("a login inside the handshake opens the session /ws would have opened", 
       yield* Effect.promise(() => client.request({ p: PROBE }));
       expect(server.switched).toEqual([]);
       expect(yield* deviceCount(server)).toBe(0);
-      // A view grant needs an enrolled device: refused, not minted.
+      // An ordinary login is not a trusted owner phone.
       yield* Effect.promise(() =>
         client.session.sendControl({
           t: "channel",
@@ -1011,6 +1028,14 @@ it.live("attack: a changed offer or a malformed version 2 message 1 goes nowhere
 
 // --- The shared client against the real socket ---------------------------------------------
 
+const realClock: StreamClock = {
+  now: () => performance.now(),
+  schedule: (delay, run) => {
+    const timer = setTimeout(run, delay);
+    return () => clearTimeout(timer);
+  },
+};
+
 /** One run of the client every app uses, with an in-memory key store. */
 const runSharedClient = (
   port: number,
@@ -1042,13 +1067,7 @@ const runSharedClient = (
       announcePinChange: () => {},
       watchPin: () => () => {},
     }),
-    clock: {
-      now: () => performance.now(),
-      schedule: (delay, run) => {
-        const timer = setTimeout(run, delay);
-        return () => clearTimeout(timer);
-      },
-    },
+    clock: realClock,
     enrolledAt: () => "2026-12-03T00:00:00.000Z",
     openSocket: () => {
       sockets.opened++;
@@ -1101,6 +1120,115 @@ it.live(
           reason: "identity-changed",
         });
         expect(other.contexts).toHaveLength(0);
+      }),
+    ),
+);
+
+it.live(
+  "a trusted phone streams one tab, a watch grant cannot drive, and session revocation closes the viewer",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const output = yield* Queue.make<ServerBrowser.ServerBrowserViewerOutput>();
+        const received = Promise.withResolvers<Uint8Array | string>();
+        const released = Promise.withResolvers<void>();
+        const acked = Promise.withResolvers<void>();
+        const inputs: unknown[] = [];
+        const permissions: boolean[] = [];
+        const browser = ServerBrowser.ServerBrowser.of({
+          attachViewer: ({ canOperate }) =>
+            Effect.gen(function* () {
+              permissions.push(canOperate);
+              yield* Effect.addFinalizer(() => Effect.sync(() => released.resolve()));
+              return { output, input: (message) => Effect.sync(() => void inputs.push(message)) };
+            }),
+          clearProfile: () => Effect.void,
+          reportProfiles: () => Effect.void,
+          answerFileChooser: () => Effect.succeed(false),
+          openDownload: () => Effect.succeedNone,
+        });
+        const server = yield* makeServer(browser);
+        const owner = yield* issueLogin(server, AuthOwnerConnectScopes, "cloud-connect");
+        const other = yield* issueLogin(server, AuthOwnerConnectScopes, "cloud-connect");
+        OwnerKeys.loadTrustedOwnerKeys(server.directory + "/owner-test.json");
+        yield* Effect.addFinalizer(() => Effect.sync(OwnerKeys.resetTrustedOwnerKeysForTest));
+        const { code } = OwnerKeys.startOwnerPhonePairing();
+        const key = owner.proofKeyThumbprint;
+        expect(
+          OwnerKeys.claimOwnerPhonePairing(key, OwnerKeys.ownerPhonePairingProof(code, key)),
+        ).toBe("trusted");
+        const grant = (login: typeof owner.login) =>
+          Effect.gen(function* () {
+            const run = runSharedClient(server.port, new Map(), login);
+            yield* Effect.addFinalizer(() => Effect.sync(run.client.close));
+            yield* Effect.promise(() => run.open);
+            const event = run.events.find((event) => event.type === "open")!;
+            const view = new AbortController();
+            yield* Effect.addFinalizer(() => Effect.sync(() => view.abort()));
+            return yield* Effect.tryPromise(() =>
+              event.session.grantPreview!(
+                { threadId: "thread", tabId: "tab", interactive: false },
+                view.signal,
+              ),
+            );
+          });
+        yield* Effect.flip(grant(other.login));
+        const granted = yield* grant(owner.login);
+        const frame = primitives.randomBytes(48 * 1024);
+        yield* Queue.offer(output, {
+          _tag: "frame",
+          data: frame,
+          ack: Effect.sync(() => acked.resolve()),
+        });
+        const relay = yield* Effect.promise(() => startRelay(server.port));
+        yield* Effect.addFinalizer(() => Effect.sync(relay.close));
+        const channel = startPreviewChannel(granted, {
+          primitives,
+          clock: realClock,
+          openSocket: () =>
+            wireFromWebSocket(new WebSocket(`ws://127.0.0.1:${relay.port}${E2E_SOCKET_PATH}`)),
+          onEvent: (event) => {
+            if (event.type === "open") {
+              // Omitting interactive normally asks to drive. The watch grant wins.
+              void event.session
+                .openStream({
+                  m: "GET",
+                  p: "/api/preview-stream/ws?threadId=thread&tabId=tab",
+                  ws: true,
+                  h: [],
+                })
+                .catch(received.reject);
+            } else if (event.type === "message") {
+              event.take();
+              received.resolve(event.message);
+              void event.stream
+                .writeMessage('{"type":"takeControl"}')
+                .then(() => event.stream.writeMessage('{"type":"ack"}'))
+                .catch(acked.reject);
+            }
+          },
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(channel.close));
+        expect(yield* Effect.promise(() => received.promise)).toEqual(frame);
+        yield* Effect.promise(() => acked.promise);
+        expect(permissions).toEqual([false]);
+        expect(inputs).toEqual([]);
+        const sent = readWebSocket(relay.fromClient);
+        expect(sent.head).toContain("GET /api/e2e/ws HTTP/1.1");
+        expect(sent.head).not.toContain("wsTicket");
+        const relayed = Buffer.concat([...sent.frames, ...readWebSocket(relay.fromServer).frames]);
+        for (const marker of [
+          "/api/preview-stream/ws",
+          "takeControl",
+          owner.ticket,
+          frame.subarray(0, 64),
+        ]) {
+          expect(relayed.indexOf(marker)).toBe(-1);
+        }
+        yield* server.auth.revokeSession(owner.session.sessionId);
+        yield* Effect.promise(() => channel.done);
+        yield* Effect.promise(() => released.promise);
+        expect(yield* deviceCount(server)).toBe(0);
       }),
     ),
 );

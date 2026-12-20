@@ -224,6 +224,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
      compositor updates discrete frames instead of every vsync. */
   --animate-status-pulse: status-pulse 2s infinite;
   --animate-status-ping: status-ping 2s infinite;
+  /* A subagent team's logos orbit while any of them works; each logo turns back to stay upright.
+     Transform-only, so the compositor runs it. */
+  --animate-team-orbit: team-orbit 18s linear infinite;
+  --animate-team-orbit-upright: team-orbit 18s linear infinite reverse;
   --color-warning-foreground: var(--warning-foreground);
   --color-warning: var(--warning);
   --color-warning-surface: var(--warning-surface);
@@ -304,6 +308,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     }
     100% {
       opacity: 1;
+    }
+  }
+  @keyframes team-orbit {
+    to {
+      transform: rotate(360deg);
     }
   }
   @keyframes status-pulse {
@@ -524,32 +533,29 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
-@keyframes live-tool-shine {
-  from {
-    background-position:
-      -4.5rem 0,
-      0 0;
-  }
+@keyframes live-status-turn {
   to {
-    background-position:
-      calc(100% + 4.5rem) 0,
-      0 0;
+    transform: rotate(360deg);
   }
 }
 
-@utility live-tool-shine {
+@keyframes live-status-breathe {
+  from {
+    opacity: 0.45;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@utility live-status-mark {
   @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-    color: transparent;
-    background-image:
-      linear-gradient(to right, transparent, var(--contrast-foreground), transparent),
-      linear-gradient(var(--contrast-secondary-label), var(--contrast-secondary-label));
-    background-size:
-      4.5rem 100%,
-      100% 100%;
-    background-repeat: no-repeat;
-    background-clip: text;
-    animation: live-tool-shine 2.2s steps(30) infinite;
+    transform-origin: 50% 50%;
+    animation:
+      live-status-turn 3.2s linear infinite,
+      live-status-breathe 1.6s ease-in-out infinite alternate;
     animation-play-state: var(--visible-animation-state, paused);
+    will-change: var(--visible-animation-will-change, auto);
   }
 }
 
@@ -685,6 +691,26 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
+@utility live-tool-shine {
+  --live-activity-motion: 2.4s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Match a 300%-wide gradient with stops at 40/50/60%. The mask travels two
+   label widths while the counter-transform holds the foreground text still. */
+@utility live-status-label {
+  & .live-activity-focus {
+    left: -100%;
+    width: 200%;
+    -webkit-mask-image: linear-gradient(to right, transparent 10%, black 25%, transparent 40%);
+    mask-image: linear-gradient(to right, transparent 10%, black 25%, transparent 40%);
+  }
+
+  & .live-activity-focus-aligned {
+    width: 50%;
+    margin-left: 50%;
+  }
+}
+
 @utility live-activity-focus {
   --live-activity-focus-width: 4.5rem;
 
@@ -715,7 +741,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     transparent 100%
   );
   mask-repeat: no-repeat;
-  animation: live-activity-focus 2.2s steps(30) infinite;
+  animation: live-activity-focus var(--live-activity-motion, 2.2s steps(30)) infinite;
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
 
@@ -728,7 +754,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
 @utility live-activity-focus-counter {
   width: 100%;
-  animation: live-activity-focus-counter 2.2s steps(30) infinite;
+  animation: live-activity-focus-counter var(--live-activity-motion, 2.2s steps(30)) infinite;
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
 
@@ -2809,39 +2835,22 @@ html[data-quest-panel] [class*="group-hover:opacity-0"]:not([class~="opacity-0"]
   pointer-events: none;
 }
 
-/* Session boxes. Each chat is a small painted square: its own hue (from the thread id)
-   tints a paper-like surface, the topic is the painted face, and what happens now is a
-   painted badge. Motion stays small: a wet-paint sweep while working, a soft halo when
-   the chat needs you, and a brush reveal when a picture changes. */
+/* Session boxes. Each chat is a plain card: the topic is the painted face, and colour on
+   the card itself means state only (amber edge and halo when it needs you, red when it
+   failed), never which chat it is. The chat's hue stays for its painting. */
 @utility session-box {
   --box-paint: oklch(0.66 0.13 var(--box-hue));
-  --box-surface: oklch(0.975 0.016 var(--box-hue));
-  --box-edge: oklch(0.9 0.035 var(--box-hue));
-  --box-ink: oklch(0.3 0.045 var(--box-hue));
+  --box-surface: var(--card);
+  --box-edge: var(--border);
+  --box-ink: var(--foreground);
   --box-asking-ink: oklch(0.55 0.14 65);
   --box-failed-ink: oklch(0.55 0.17 25);
-  --box-grain: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.5 0 0 0 0 0.45 0 0 0 0 0.4 0 0 0 0.07 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
   color: var(--box-ink);
   background-color: var(--box-surface);
-  background-image:
-    radial-gradient(
-      120% 85% at 0% 0%,
-      color-mix(in oklch, var(--box-paint) 24%, transparent),
-      transparent 62%
-    ),
-    radial-gradient(
-      90% 70% at 100% 100%,
-      color-mix(in oklch, var(--box-paint) 13%, transparent),
-      transparent 70%
-    ),
-    var(--box-grain);
   border-color: var(--box-edge);
 
   @variant dark {
     --box-paint: oklch(0.72 0.12 var(--box-hue));
-    --box-surface: oklch(0.255 0.022 var(--box-hue));
-    --box-edge: oklch(0.35 0.04 var(--box-hue));
-    --box-ink: oklch(0.93 0.025 var(--box-hue));
     --box-asking-ink: oklch(0.82 0.14 75);
     --box-failed-ink: oklch(0.78 0.13 25);
   }
@@ -3861,4 +3870,14 @@ html[data-ui-mode="discord"] [data-dc-members-dialog] {
     display: block;
     animation: effort-ember 1.3s ease-out infinite backwards;
   }
+}
+
+/* Composer autocorrect: a quiet mark on words it changed; click one to change it back. */
+.composer-tiptap .composer-autocorrected {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in oklab, var(--color-primary) 60%, transparent);
+  cursor: pointer;
 }

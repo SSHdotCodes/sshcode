@@ -169,9 +169,10 @@ export function AgentActivity(
 
   // Any registered scheme variant routes back to this app; taps are delivered
   // to the widget's containing app, so the prod scheme is safe for all builds.
+  // Restrict to exact thread paths so lock-screen cards cannot carry action routes or queries.
   const deepLinkRow = attentionRow ?? row0;
   const deepLink =
-    deepLinkRow && deepLinkRow.deepLink.startsWith("/") && !deepLinkRow.deepLink.startsWith("//")
+    deepLinkRow && /^\/threads\/[^/?#\s]+\/[^/?#\s]+$/.test(deepLinkRow.deepLink)
       ? `sshcode://${deepLinkRow.deepLink.slice(1)}`
       : null;
 

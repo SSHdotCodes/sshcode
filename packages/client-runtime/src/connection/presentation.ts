@@ -6,9 +6,11 @@ import {
   type ConnectionEncryption,
   type ConnectionTarget,
   isIdentityRefusal,
+  plainConnection,
+  type PreparedConnection,
   type SupervisorConnectionState,
 } from "./model.ts";
-import { connectionRouteId, connectionRoutes, routeHttpBaseUrl } from "./routes.ts";
+import { connectionRouteId, connectionRoutes, routeEntry, routeHttpBaseUrl } from "./routes.ts";
 
 export type EnvironmentConnectionPhase =
   | "available"
@@ -35,6 +37,76 @@ export function connectionWorkLabel(status: "connecting" | "reconnecting" | "off
     : status === "reconnecting"
       ? "Reconnecting"
       : "Offline";
+}
+
+/**
+ * `reconnecting` retries on its own, `offline` keeps cached content readable until the
+ * network or a manual reconnect brings it back, and `failed` waits for the owner.
+ */
+export type ConnectionRecoveryKind = "reconnecting" | "offline" | "failed";
+
+/** What a chat or environment pane says while its environment is not live. */
+export interface ConnectionRecovery {
+  readonly kind: ConnectionRecoveryKind;
+  /** The one cause, as the notice's headline. */
+  readonly title: string;
+  /** Label for the surface's retry callback; null when the next step is waiting or outside the app. */
+  readonly action: "Retry now" | "Reconnect" | null;
+  /** The raw failure or update guidance, for a secondary line or an existing disclosure. */
+  readonly detail: string | null;
+}
+
+/**
+ * Shared words for web and mobile connection notices, so a reconnect, an offline
+ * device, and a stopped connection read the same on every surface.
+ */
+export function connectionRecovery(
+  connection: Pick<EnvironmentConnectionPresentation, "phase" | "error">,
+  environmentLabel: string,
+): ConnectionRecovery | null {
+  switch (connection.phase) {
+    case "connected":
+      return null;
+    case "connecting":
+    case "reconnecting":
+      return connection.error === null
+        ? {
+            kind: "reconnecting",
+            title: `Reconnecting to ${environmentLabel}…`,
+            action: null,
+            detail: null,
+          }
+        : {
+            kind: "reconnecting",
+            title: `Can't reach ${environmentLabel}. Retrying…`,
+            action: "Retry now",
+            detail: connection.error,
+          };
+    case "offline":
+      // A manual retry ignores the device's offline signal, which can be wrong on VPNs.
+      return { kind: "offline", title: "You're offline", action: "Retry now", detail: null };
+    case "available":
+      return {
+        kind: "offline",
+        title: `${environmentLabel} is disconnected`,
+        action: "Reconnect",
+        detail: null,
+      };
+    case "error":
+      return {
+        kind: "failed",
+        title: `Can't connect to ${environmentLabel}`,
+        action: "Reconnect",
+        detail: connection.error,
+      };
+    case "unsupported":
+      return {
+        kind: "failed",
+        title: `Update needed to connect to ${environmentLabel}`,
+        action: null,
+        detail: connection.error,
+      };
+  }
 }
 
 export interface EnvironmentConnectionPresentation {
@@ -119,6 +191,34 @@ export function presentConnectionState(
         ...plaintextOffer,
       };
   }
+}
+
+/**
+ * What owner-only actions (saving or releasing a key, adding this phone) a live connection's UI
+ * offers. The server checks every such action itself; this only picks what to show.
+ * - `owner`: the live connection said it has owner rights.
+ * - `t3-connect`: a T3 Connect login the live connection has not called owner. A phone gets
+ *   owner rights by adding its key on the Mac.
+ * - `not-owner`: another login the live connection said has no owner rights.
+ * - `unknown`: no live answer: not connected, or a server from before the flag.
+ */
+export type ConnectionOwnerAccess = "owner" | "t3-connect" | "not-owner" | "unknown";
+
+/**
+ * Reads the flag from the live session's own config, never a cached one: each connection gets
+ * its own answer, and a cache may hold another connection's or an older server's.
+ */
+export function connectionOwnerAccess(
+  liveConfig: Pick<ServerConfig, "environment"> | null,
+  prepared: PreparedConnection | null,
+): ConnectionOwnerAccess {
+  const flag = liveConfig?.environment.capabilities.directOwnerConnection;
+  if (flag === true) return "owner";
+  // T3 Connect signs in with a DPoP access token; in session mode that login is the plain one.
+  if (prepared !== null && plainConnection(prepared).httpAuthorization?._tag === "Dpop") {
+    return "t3-connect";
+  }
+  return flag === false ? "not-owner" : "unknown";
 }
 
 /** The words for a live connection's encryption; null where the question does not come up. */
@@ -216,5 +316,29 @@ export function connectionCatalogDisplayUrl(entry: ConnectionCatalogEntry): stri
       return Option.isSome(entry.profile) && entry.profile.value._tag === "SshConnectionProfile"
         ? `${entry.profile.value.target.username}@${entry.profile.value.target.hostname}`
         : null;
+  }
+}
+
+/**
+ * The address a connection header shows: the route in use, or the preferred route while
+ * none is. T3 Connect has no address of its own, and no other route stands in for it.
+ * Credentials, queries and fragments in a saved URL are never shown.
+ */
+export function routeInUseDisplayUrl(
+  entry: ConnectionCatalogEntry,
+  activeTarget: ConnectionTarget | null,
+): string | null {
+  if (activeTarget?._tag === "RelayConnectionTarget") return null;
+  const routes = connectionRoutes(entry);
+  const activeId = activeTarget === null ? null : connectionRouteId(activeTarget);
+  const route =
+    routes.find((candidate) => connectionRouteId(candidate.target) === activeId) ?? routes[0]!;
+  const address = connectionCatalogDisplayUrl(routeEntry(entry, route));
+  if (address === null || route.target._tag === "SshConnectionTarget") return address;
+  try {
+    const url = new URL(address);
+    return `${url.protocol}//${url.host}${url.pathname}`;
+  } catch {
+    return null;
   }
 }

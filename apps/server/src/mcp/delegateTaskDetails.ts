@@ -26,3 +26,7 @@ export const compactDelegateTaskResult = (
     nextSummaryOffset: summaryOffset + read,
   };
 };
+
+/** A worktree was asked for a folder that is not a Git checkout, with no repositoryPath to use instead. */
+export const noWorktreeRefusalMessage = (folder: string): string =>
+  `No worktree: "${folder}" is not a Git checkout with a commit. Pass repositoryPath, or isolation: "shared" to work in that folder.`;

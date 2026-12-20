@@ -6,11 +6,23 @@ const isInside = (path: string, root: string) => {
 };
 
 /**
+ * Whether a folder is one the app made in its own worktree folders, such as a
+ * subagent's copy.
+ */
+export function isAppMadeFolder(
+  path: string | null | undefined,
+  worktreesRoots: ReadonlyArray<string> = [],
+): boolean {
+  if (!path) return false;
+  const normalized = normalize(path);
+  return worktreesRoots.some((root) => root !== "" && isInside(normalized, root));
+}
+
+/**
  * The folder a "No project" thread was started in, when the user picked one.
  * Threads started without a folder get their own managed folder directly
- * under the scratch root, and agents put subagents and moved chats in the
- * app's own worktree folders (`t3-1a2b3c4d`, `mac-…`). Both are
- * implementation details nobody opens, so those return null.
+ * under the scratch root, and agents put subagents in the app's own worktree
+ * folders. Both are implementation details nobody opens, so those return null.
  */
 export function pickedScratchFolder(
   worktreePath: string | null | undefined,
@@ -20,5 +32,5 @@ export function pickedScratchFolder(
   if (!worktreePath) return null;
   const path = normalize(worktreePath);
   if (scratchWorkspaceRoot && isInside(path, scratchWorkspaceRoot)) return null;
-  return worktreesRoots.some((root) => root !== "" && isInside(path, root)) ? null : worktreePath;
+  return isAppMadeFolder(path, worktreesRoots) ? null : worktreePath;
 }

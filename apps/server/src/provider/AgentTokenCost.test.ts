@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   DEFAULT_AGENT_BEHAVIOR,
   DEFAULT_AGENT_TOOL_POLICY,
+  MODELSCOPE_QWEN_INSTANCE_ID,
   type AgentBehaviorLevels,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -58,6 +59,9 @@ const turns = [
     { usedTokens: 91_623, inputTokens: 36_119_844 },
   ],
   ["acpRegistry", "acpRegistry_kimi_open", "2026-11-27T09:00:00.000Z", { usedTokens: 50_000 }],
+  ["acpRegistry", "acpRegistry_mistral_vibe", "2026-11-28T08:00:00.000Z", { usedTokens: 84_000 }],
+  ["acpRegistry", "acpRegistry_hermes", "2026-11-28T09:00:00.000Z", { usedTokens: 72_000 }],
+  ["acpRegistry", MODELSCOPE_QWEN_INSTANCE_ID, "2026-11-28T10:00:00.000Z", { usedTokens: 64_000 }],
   // Older than a week: left out.
   ["codex", "codex", "2026-11-10T09:00:00.000Z", { usedTokens: 158_606 }],
 ] as const;
@@ -70,6 +74,7 @@ const layer = AgentTokenCost.layer.pipe(
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed([
         provider("claudeAgent_work", "claudeAgent"),
+        provider("antigravity", "antigravity", "1.5.30"),
         provider("codex", "codex"),
         provider("cursor", "cursor"),
         provider("opencode", "opencode", "2.0.18"),
@@ -84,6 +89,8 @@ const layer = AgentTokenCost.layer.pipe(
       providerInstances: {
         acpRegistry_devin: { driver: "acpRegistry", config: { agentId: "devin" } },
         acpRegistry_kimi_open: { driver: "acpRegistry", config: { agentId: "kimi" } },
+        acpRegistry_mistral_vibe: { driver: "acpRegistry", config: { agentId: "mistral-vibe" } },
+        acpRegistry_hermes: { driver: "acpRegistry", config: { agentId: "hermes" } },
         stepCode: { driver: "stepCode" },
       },
     } as never),
@@ -125,13 +132,78 @@ const piIndex = (tools: ReadonlyArray<typeof representativeTool>) =>
     .join("\n")}`;
 
 describe("AgentTokenCost", () => {
-  it("selects the versioned OpenCode and Pi payload shape", () => {
+  it("selects the versioned Antigravity, OpenCode, and Pi payload shape", () => {
+    assert.strictEqual(AgentTokenCost.antigravityToolExposureForVersion("1.5.25"), "direct");
+    assert.strictEqual(AgentTokenCost.antigravityToolExposureForVersion("1.5.26"), "deferred");
+    assert.strictEqual(AgentTokenCost.antigravityToolExposureForVersion("1.5.30"), "deferred");
+    assert.strictEqual(AgentTokenCost.antigravityToolExposureForVersion(null), undefined);
     assert.strictEqual(AgentTokenCost.openCodeGenerationForVersion("1.11.2"), "v1");
     assert.strictEqual(AgentTokenCost.openCodeGenerationForVersion("2.0.18"), "v2");
     assert.strictEqual(AgentTokenCost.openCodeGenerationForVersion(null), undefined);
     assert.strictEqual(AgentTokenCost.piToolExposureForVersion("0.98.4"), "direct");
     assert.strictEqual(AgentTokenCost.piToolExposureForVersion("0.99.0"), "deferred");
     assert.strictEqual(AgentTokenCost.piToolExposureForVersion("1.0.0"), "deferred");
+  });
+
+  it("measures Antigravity lazy MCP loading on agy >= 1.5.26 and eager schemas on older builds", () => {
+    const base = {
+      harness: "antigravity" as const,
+      instanceId: "antigravity",
+      current: {
+        policy: DEFAULT_AGENT_TOOL_POLICY,
+        agentBehavior: DEFAULT_AGENT_BEHAVIOR,
+        providerInstances: { antigravity: { driver: "antigravity" } },
+        grading: true,
+        teamBoardHandOffs: false,
+      },
+      capabilities: new Set(["orchestration"] as const),
+      tools: [representativeTool],
+    };
+    const eager = AgentTokenCost.agentFixedText({
+      ...base,
+      runtime: { antigravityToolExposure: "direct" },
+    });
+    const lazy = AgentTokenCost.agentFixedText({
+      ...base,
+      runtime: { antigravityToolExposure: "deferred" },
+    });
+    assert.strictEqual(eager?.toolsLoadOnLookup, false);
+    assert.isTrue((eager?.toolBytes ?? 0) > bytes("# t3-code\nLazy:\ndelegate_task\n"));
+    assert.strictEqual(lazy?.toolsLoadOnLookup, true);
+    assert.strictEqual(lazy?.toolBytes, bytes("# t3-code\nLazy:\ndelegate_task\n"));
+    assert.strictEqual(lazy?.rulesBytes, eager?.rulesBytes);
+  });
+
+  it("measures Mistral Vibe, Hermes, and Qwen Code ACP payloads", () => {
+    const tool = { ...representativeTool, name: "t3_project_list" };
+    const acpInput = (harness: "mistralVibe" | "hermes" | "qwenCode", instanceId: string) => ({
+      harness,
+      instanceId,
+      current: {
+        policy: DEFAULT_AGENT_TOOL_POLICY,
+        agentBehavior: DEFAULT_AGENT_BEHAVIOR,
+        providerInstances: {},
+        grading: true,
+        teamBoardHandOffs: false,
+      },
+      capabilities: new Set(["orchestration"] as const),
+      tools: [tool],
+    });
+    const vibe = AgentTokenCost.agentFixedText(acpInput("mistralVibe", "acpRegistry_mistral_vibe"));
+    assert.strictEqual(vibe?.toolBytes, 0);
+    assert.strictEqual(vibe?.toolsLoadOnLookup, true);
+    assert.strictEqual(vibe?.detail, "tools looked up when needed");
+
+    const hermes = AgentTokenCost.agentFixedText(acpInput("hermes", "acpRegistry_hermes"));
+    assert.strictEqual(hermes?.toolsLoadOnLookup, false);
+    assert.strictEqual(hermes?.rulesBytes, vibe?.rulesBytes);
+    assert.isTrue((hermes?.toolBytes ?? 0) > 0);
+
+    // Qwen Code lists the core tools and looks the rest up through t3_tool.
+    const qwen = AgentTokenCost.agentFixedText(acpInput("qwenCode", MODELSCOPE_QWEN_INSTANCE_ID));
+    assert.strictEqual(qwen?.toolsLoadOnLookup, true);
+    assert.strictEqual(qwen?.rulesBytes, vibe?.rulesBytes);
+    assert.strictEqual(qwen?.toolBytes, bytes(JSON.stringify(deferMcpCatalog([tool] as never))));
   });
 
   it("measures OpenCode's exact v1 system field and v2 session instructions entry", () => {
@@ -266,6 +338,9 @@ describe("AgentTokenCost", () => {
         grok: { turns: 1, typical: undefined },
         stepCode: { turns: 1, typical: 40_000 },
         devin: { turns: 1, typical: 91_623 },
+        mistralVibe: { turns: 1, typical: 84_000 },
+        hermes: { turns: 1, typical: 72_000 },
+        qwenCode: { turns: 1, typical: 64_000 },
         // Enabled but unused this week: measured, no turns.
         codex: { turns: 0, typical: undefined },
         cursor: { turns: 0, typical: undefined },
@@ -273,6 +348,9 @@ describe("AgentTokenCost", () => {
         muse: { turns: 0, typical: undefined },
         pi: { turns: 0, typical: undefined },
       });
+      const agy = report.harnesses.find((entry) => entry.harness === "antigravity");
+      assert.isTrue(agy?.default.toolsLoadOnLookup);
+      assert.isBelow(agy?.default.fixedTextBytes ?? Infinity, 16_000);
       assert.strictEqual(
         report.harnesses.find((entry) => entry.harness === "opencode")?.detail,
         "OpenCode 2: tools looked up when needed",

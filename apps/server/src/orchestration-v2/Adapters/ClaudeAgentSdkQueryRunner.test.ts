@@ -188,6 +188,72 @@ const resumedMcpQueryInput = {
   },
 } satisfies ClaudeAgentSdkQueryOpenInput;
 
+it.effect("checks a startup login on the same Claude process without sending a prompt", () =>
+  Effect.gen(function* () {
+    const asked = Promise.withResolvers<void>();
+    const usage = vi
+      .fn()
+      .mockResolvedValueOnce({ rate_limits_available: true, rate_limits: { model_scoped: [] } })
+      .mockResolvedValueOnce({ rate_limits_available: true, rate_limits: {} })
+      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockRejectedValueOnce(new Error("read ECONNRESET"))
+      .mockRejectedValueOnce(Object.assign(new Error("read failed"), { code: "ETIMEDOUT" }))
+      .mockImplementationOnce(() => {
+        asked.resolve();
+        return new Promise(() => {});
+      });
+    const query = vi.spyOn(ClaudeSdk, "query").mockReturnValue({
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: usage,
+      close: () => {},
+    } as unknown as ClaudeSdk.Query);
+    yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+    const runner = yield* ClaudeAgentSdkQueryRunner;
+    const open = (env: NodeJS.ProcessEnv) =>
+      runner.open({
+        threadId: resumedMcpQueryInput.threadId,
+        providerSessionId: resumedMcpQueryInput.providerSessionId,
+        options: {
+          sessionId: "native-login",
+          model: "claude-sonnet-4-6",
+          tools: [],
+          permissionMode: "default",
+          env,
+        },
+      });
+    const session = yield* open({});
+    assert.equal(usage.mock.calls.length, 0);
+    const check = session.checkLogin!;
+    assert.deepEqual(yield* check, {
+      rate_limits_available: true,
+      rate_limits: { model_scoped: [] },
+    });
+    assert.deepEqual(usage.mock.calls[0], [{ skipBehaviors: true }]);
+    assert.isUndefined(yield* check);
+    assert.isUndefined(yield* check);
+    assert.equal(yield* check, "unreachable");
+    assert.equal(yield* check, "unreachable");
+    const waiting = yield* check.pipe(Effect.forkChild);
+    yield* Effect.promise(() => asked.promise);
+    yield* TestClock.adjust("5 seconds");
+    assert.equal(yield* Fiber.join(waiting), "unreachable");
+    yield* session.close;
+    assert.equal(query.mock.calls.length, 1);
+    const prompt = query.mock.calls[0]![0].prompt;
+    if (typeof prompt === "string") throw new Error("Expected streaming input");
+    assert.isTrue((yield* Effect.promise(() => prompt[Symbol.asyncIterator]().next())).done);
+    for (const env of [
+      { CLAUDE_CODE_OAUTH_TOKEN: "saved-token" },
+      { ANTHROPIC_API_KEY: "api-key" },
+      { ANTHROPIC_BASE_URL: "https://synthetic.example" },
+      { CLAUDE_CODE_USE_BEDROCK: "1" },
+    ]) {
+      const external = yield* open(env);
+      assert.isUndefined(external.checkLogin);
+      yield* external.close;
+    }
+  }).pipe(Effect.provide(realQueryRunner)),
+);
+
 it.effect("reopens a stalled MCP registration before delivering the resumed prompt", () =>
   Effect.scoped(
     Effect.gen(function* () {

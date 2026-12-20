@@ -8,9 +8,11 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   attachmentFileExtension,
   chatAttachmentStableKey,
+  classifyAttachmentStoreRelativeSegments,
   createAttachmentId,
   createDeterministicAttachmentId,
   createPendingAttachmentId,
+  parseAttachmentFileThreadSegment,
   parseAttachmentUuid,
   parseAttachmentFileExtension,
   planAttachmentClaim,
@@ -20,6 +22,7 @@ import {
   resolveAttachmentPathById,
   sweepStalePendingAttachments,
   threadHtmlRenderAttachmentIds,
+  threadQuestionImageAttachmentIds,
 } from "./attachmentStore.ts";
 
 describe("attachmentStore", () => {
@@ -364,5 +367,78 @@ describe("threadHtmlRenderAttachmentIds", () => {
         },
       ]),
     ).toEqual([app]);
+  });
+});
+
+describe("threadQuestionImageAttachmentIds", () => {
+  it("collects the chat's own card pictures and skips a fork's source pictures", () => {
+    const own = (name: string) => ({ attachmentId: createAttachmentId("thread-a")!, name });
+    const reference = own("current.png");
+    const optionA = own("a.png");
+    const source = { attachmentId: createAttachmentId("thread-b")!, name: "b.png" };
+    expect(
+      threadQuestionImageAttachmentIds("thread-a", [
+        {
+          questions: [
+            {
+              image: reference,
+              options: [{ image: optionA }, { image: source }, { label: "Neither" }],
+            },
+          ],
+        },
+        { questions: "not a list" },
+        { questions: [{ image: { attachmentId: 7 } }, null] },
+        {},
+      ]),
+    ).toEqual([reference.attachmentId, optionA.attachmentId]);
+  });
+});
+
+describe("classifyAttachmentStoreRelativeSegments", () => {
+  it("distinguishes finalized thread attachments, unowned brief files, and private store entries", () => {
+    const uuid = "44444444-4444-4444-8444-444444444444";
+    expect(classifyAttachmentStoreRelativeSegments(["push-1206-RULES.md"])).toEqual({
+      kind: "unowned",
+    });
+    expect(classifyAttachmentStoreRelativeSegments(["scroll-bug-1225-end.png"])).toEqual({
+      kind: "unowned",
+    });
+    expect(classifyAttachmentStoreRelativeSegments(["push-1219", "RULES.md"])).toEqual({
+      kind: "unowned",
+    });
+    expect(parseAttachmentFileThreadSegment("push-1206-RULES.md")).toBeNull();
+
+    expect(classifyAttachmentStoreRelativeSegments([`tree-root-${uuid}.png`])).toEqual({
+      kind: "thread",
+      threadSegment: "tree-root",
+    });
+    expect(classifyAttachmentStoreRelativeSegments([`tree-root-${uuid}.original.png`])).toEqual({
+      kind: "thread",
+      threadSegment: "tree-root",
+    });
+    expect(
+      classifyAttachmentStoreRelativeSegments([`workstation-5b82343a79938425482e381a-${uuid}-md.md`]),
+    ).toEqual({
+      kind: "thread",
+      threadSegment: "workstation-5b82343a79938425482e381a",
+    });
+    expect(parseAttachmentFileThreadSegment(`tree-root-${uuid}.png`)).toBe("tree-root");
+
+    for (const privateSegments of [
+      [`pending-${uuid}.png`],
+      [`pending-${uuid}-mp4.mp4`],
+      [`pending-${uuid}.original.png`],
+      [`tree-root-${uuid}.png.1234.part`],
+      ["push-1206-RULES.md.part"],
+      [`.chat-send-${"a".repeat(32)}`, "0"],
+      [".move-thread-1", `tree-root-${uuid}.png`],
+      [`picture~${"a".repeat(64)}~${uuid}.png`],
+    ]) {
+      expect(classifyAttachmentStoreRelativeSegments(privateSegments)).toEqual({
+        kind: "private",
+      });
+    }
+    expect(parseAttachmentFileThreadSegment(`pending-${uuid}.png`)).toBeNull();
+    expect(parseAttachmentFileThreadSegment(`tree-root-${uuid}.png.1234.part`)).toBeNull();
   });
 });

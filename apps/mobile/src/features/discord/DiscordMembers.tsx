@@ -15,6 +15,7 @@ import {
 
 export function DiscordMember(props: {
   readonly name: string;
+  readonly model?: string | undefined;
   readonly driver?: string | null;
   readonly status: string;
   readonly color: string;
@@ -30,7 +31,7 @@ export function DiscordMember(props: {
         ) : props.user ? (
           <SymbolView name="person.crop.circle" size={25} tintColorClassName="accent-foreground" />
         ) : (
-          <ProviderIcon provider={props.driver} size={23} />
+          <ProviderIcon model={props.model} provider={props.driver} size={23} />
         )}
         <View
           className="border-sheet-solid"
@@ -93,6 +94,7 @@ export function DiscordMainMembers(props: {
       <DiscordMember name="You" status="Online" user color="#23A55A" />
       <DiscordMember
         name={provider?.displayName ?? provider?.driver ?? "Agent"}
+        model={thread?.modelSelection.model}
         driver={provider?.driver}
         status={`${needsYou ? "Needs you" : working ? (activity ?? "Working") : status === "waiting" ? "Idle" : status === "connecting" || status === "reconnecting" || status === "offline" ? connectionWorkLabel(status) : "Offline"} · ${thread?.modelSelection.model ?? "Agent"}`}
         color={

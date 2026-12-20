@@ -35,6 +35,7 @@ import {
   OrchestrationV2RunStatus,
   OrchestrationV2SubagentSeen,
   OrchestrationV2TurnItemStatus,
+  OrchestrationV2UserInputQuestion,
 } from "./orchestrationV2.ts";
 import {
   ProviderOptionDescriptor,
@@ -130,7 +131,8 @@ export const OrchestratorMcpTarget = Schema.Struct({
    * Accepts the canonical `[{ id, value }]` array or the shorthand
    * `{ id: value }` record; valid ids come from the option descriptors
    * advertised by orchestrator_capabilities. When omitted, options inherit
-   * from the parent only when the child runs the parent's provider and model.
+   * from the parent only on the same route. Configured personal effort or
+   * a harness default takes precedence over inherited effort at turn start.
    */
   options: Schema.optional(
     OrchestratorMcpTargetOptions.annotate({
@@ -234,9 +236,11 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
-      description:
-        "Default shared. Worktree runs project setup. A non-Git parent without repositoryPath falls back to shared.",
+      description: "Default shared. Worktree runs setup; outside Git it needs repositoryPath.",
     }),
+  ),
+  teamBoard: Schema.optional(
+    describeInput(Schema.Boolean, "Default on if shared except research/review. Worktrees opt in."),
   ),
   withEdits: Schema.optional(
     describeInput(Schema.Boolean, "Include edits in a worktree subagent. Default false."),
@@ -249,12 +253,11 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   mode: Schema.optional(
     Schema.Literals(["async", "wait"]).annotate({
-      description: "Defaults to async. Use wait only when this turn needs the result to continue.",
+      description: "Defaults to async. Wait only if needed now.",
     }),
   ),
   timeoutMs: Schema.optional(Schema.Number).annotate({
-    description:
-      "Wait budget, default 4 min. Expiry returns waitTimedOut and does not cancel the child.",
+    description: "Default 4 min. Timeout does not cancel the child.",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
   runtimeMode: Schema.optional(
@@ -339,10 +342,13 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
         id: RuntimeRequestId,
         kind: Schema.String,
         label: Schema.String.check(Schema.isMaxLength(80)),
+        questions: Schema.optionalKey(Schema.Array(OrchestrationV2UserInputQuestion)),
         threadId: Schema.optionalKey(ThreadId),
       }),
     ),
-  ).annotate({ description: "Pending handles; an omitted threadId is the task's child thread." }),
+  ).annotate({
+    description: "For a direct child, use taskId as threadId in t3_pending_request_*.",
+  }),
   /** Present (true) only while a blocking question waits. */
   hasPendingQuestion: Schema.optionalKey(Schema.Literal(true)).annotate({
     description:
@@ -379,18 +385,66 @@ export const OrchestratorMcpCouncilResult = Schema.Struct({
 export type OrchestratorMcpCouncilResult = typeof OrchestratorMcpCouncilResult.Type;
 
 export const OrchestratorMcpTaskStatusInput = Schema.Struct({
-  taskId: describeInput(
-    NodeId,
-    "Task handle, full taskId, or unique clientRequestId from this parent thread.",
+  /** Required unless `team` asks for every direct child instead. */
+  taskId: Schema.optionalKey(
+    describeInput(
+      NodeId,
+      "Task handle, full taskId, or unique clientRequestId from this parent thread.",
+    ),
   ),
   /** UTF-16 offset into the published summary, as supplied in a clipped wake. */
   summaryOffset: Schema.optionalKey(NonNegativeInt),
   waitForChangeMs: Schema.optionalKey(
     describeInput(NonNegativeInt, "Wait for a status change for up to 25 seconds."),
   ),
+  team: Schema.optionalKey(
+    describeInput(
+      Schema.Union([Schema.Boolean, NonNegativeInt]),
+      "Instead of taskId: true lists your direct children, 12 per page, blocked/running first; pass nextCursor for more.",
+    ),
+  ),
   grades: Schema.optionalKey(OrchestratorMcpTaskGrades),
 });
 export type OrchestratorMcpTaskStatusInput = typeof OrchestratorMcpTaskStatusInput.Type;
+
+/**
+ * One direct child in a `task_status` team page, from records this computer already holds.
+ * It never carries briefs, results or messages; `task_status({taskId})` reads those.
+ */
+export const OrchestratorMcpTaskTeamEntry = Schema.Struct({
+  taskId: NodeId,
+  /** The recorded state; `unknown` when no record says what the child is doing. */
+  status: Schema.Literals([
+    "queued",
+    "running",
+    "waiting",
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "unknown",
+  ]),
+  /** Omitted while no model is recorded yet. */
+  model: Schema.optionalKey(Schema.String),
+  /** Omitted for a child on this computer, as in t3_thread_list. */
+  computer: Schema.optionalKey(Schema.Literals(["Mac", "Remote", "unknown"])),
+  /** Time in the current state, such as "45s", "12m", "3h" or "2d". */
+  age: Schema.String,
+  /** Present (true) only while a question or approval waits for an answer. */
+  needsInput: Schema.optionalKey(Schema.Literal(true)),
+  /** Present (true) once a result is ready for task_status({taskId}). */
+  hasResult: Schema.optionalKey(Schema.Literal(true)),
+});
+export type OrchestratorMcpTaskTeamEntry = typeof OrchestratorMcpTaskTeamEntry.Type;
+
+export const OrchestratorMcpTaskTeamResult = Schema.Struct({
+  tasks: Schema.Array(OrchestratorMcpTaskTeamEntry),
+  total: NonNegativeInt,
+  /** Present only while more children remain; pass it back as `team`. */
+  nextCursor: Schema.optionalKey(NonNegativeInt),
+  grades: Schema.optional(OrchestratorMcpGradesResult),
+});
+export type OrchestratorMcpTaskTeamResult = typeof OrchestratorMcpTaskTeamResult.Type;
 
 export const OrchestratorMcpTaskCancelInput = Schema.Struct({
   taskId: describeInput(
@@ -761,10 +815,23 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
       images: Schema.optionalKey(Schema.Literal(false)),
       /** Present (true) only where a subagent on this model takes audio and video files as input. */
       audioVideo: Schema.optionalKey(Schema.Literal(true)),
+      /** Native listening via attachmentPaths, without implying support for video. */
+      audio: Schema.optionalKey(Schema.Literal(true)),
+      /** Local-slot models: chats the model runs at once. */
+      maxRunning: Schema.optionalKey(PositiveInt),
+      /** Loaded local-slot models: of those, in use now. */
+      inUse: Schema.optionalKey(NonNegativeInt),
+      /** Loaded local-slot models: SSHCode chats waiting for a slot, when any are. */
+      waiting: Schema.optionalKey(NonNegativeInt),
+      /** Loaded local-slot models: requests the engine queued beyond its slots, when any are. */
+      engineQueued: Schema.optionalKey(NonNegativeInt),
+      /** Local-slot models: "runs N at once, M in use now", plus any waiting or queued. */
+      slots: Schema.optionalKey(Schema.String),
       isLegacy: Schema.optional(Schema.Boolean),
       /** The newer version of this family/line, possibly on another provider instance. */
       supersededBy: Schema.optional(Schema.String),
       supersededByProviderInstanceId: Schema.optional(ProviderInstanceId),
+      contextWindow: Schema.optionalKey(PositiveInt),
       /** The provider said this model is gone. */
       unavailable: Schema.optionalKey(Schema.String),
       recentFailure: Schema.optionalKey(Schema.String).annotate({
@@ -872,10 +939,10 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
-  /** For webhook tasks: the public T3 Connect URL, returned only on creation. */
+  /** Legacy field. New replies point to the owner-only task view. */
   webhookUrl: Schema.optional(Schema.String).annotate({
     description:
-      "Public URL to give the sender, only on creation by a caller allowed to run it; lists and updates omit it (see Settings). Also absent without T3 Connect remote access.",
+      "Older servers only. For new webhooks, the owner can copy the URL from the task on a direct connection. Never include the bearer URL in chat.",
   }),
   webhookSignature: Schema.optional(Schema.Literals(["none", "set"])).annotate({
     description: "Whether requests must carry a valid signature.",
@@ -1006,10 +1073,16 @@ const OrchestratorMcpAskUserOption = Schema.Struct({
   description: Schema.optional(TrimmedNonEmptyString).annotate({
     description: "One short line on what picking it means.",
   }),
+  image: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "Absolute path to a PNG/JPEG/WebP/GIF shown with this option.",
+  }),
 });
 
 const OrchestratorMcpAskUserQuestion = Schema.Struct({
   question: TrimmedNonEmptyString.annotate({ description: "The full question." }),
+  image: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "Absolute path to a PNG/JPEG/WebP/GIF shown above the options.",
+  }),
   header: Schema.optional(TrimmedNonEmptyString).annotate({
     description: "A label of a few words, e.g. 'Database'. Defaults to 'Question'.",
   }),

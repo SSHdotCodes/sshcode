@@ -1,4 +1,3 @@
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, it, assert } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -6,6 +5,8 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { makeLocalFileTracer, type EffectTraceRecord } from "@t3tools/shared/observability";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as ByteSize from "effect/ByteSize";
 import * as DateTime from "effect/DateTime";
@@ -16,11 +17,13 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import * as ProviderHost from "./ProviderHost.ts";
 import { makeManagedServerProvider } from "./managedProvider.ts";
@@ -1009,6 +1012,48 @@ describe("makeManagedServerProvider", () => {
   );
 
   it.effect(
+    "drops the previous account's quota on sign-out and keeps it through an unknown check",
+    () =>
+      Effect.gen(function* () {
+        const authStatus = yield* Ref.make<"authenticated" | "unauthenticated" | "unknown">(
+          "authenticated",
+        );
+        const limits = {
+          checkedAt: "2026-04-10T00:01:00.000Z",
+          windows: [{ id: "budget", kind: "other", label: "Console", usedPercent: 90 }],
+        } as const;
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.get(authStatus).pipe(
+            Effect.map((status) => ({ ...refreshedSnapshot, auth: { status } })),
+          ),
+          // Like Grok: no reading while signed out.
+          checkUsageLimits: Ref.get(authStatus).pipe(
+            Effect.map((status) => (status === "authenticated" ? limits : undefined)),
+          ),
+          refreshInterval: "1 hour",
+        });
+        yield* provider.refresh;
+        assert.deepStrictEqual((yield* provider.refreshUsageLimits!).usageLimits, limits);
+
+        yield* Ref.set(authStatus, "unknown");
+        assert.deepStrictEqual((yield* provider.refresh).usageLimits, limits);
+
+        yield* Ref.set(authStatus, "authenticated");
+        yield* provider.refresh;
+        yield* Ref.set(authStatus, "unauthenticated");
+        const signedOut = yield* provider.refresh;
+        assert.strictEqual(signedOut.auth.status, "unauthenticated");
+        assert.isUndefined(signedOut.usageLimits);
+        assert.isUndefined((yield* provider.getSnapshot).usageLimits);
+      }).pipe(Effect.scoped, Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
     "keeps live usage through stale enrichment and publishes subsequent probe failures",
     () =>
       Effect.scoped(
@@ -1270,5 +1315,480 @@ describe("makeManagedServerProvider", () => {
         assert.strictEqual(yield* Ref.get(checkCalls), 3);
       }),
     ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect(
+    "backs off unchanged periodic checks even when enrichSnapshot adds models or advisories",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const checkCalls = yield* Ref.make(0);
+          const enrichedModelSlug = yield* Ref.make("model-v1");
+          yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Ref.updateAndGet(checkCalls, (count) => count + 1).pipe(
+              Effect.map((count) => ({
+                ...refreshedSnapshot,
+                refreshing: true,
+                checkedAt: `2026-04-10T00:00:${String(count).padStart(2, "0")}.000Z`,
+              })),
+            ),
+            enrichSnapshot: ({ snapshot, publishSnapshot }) =>
+              Ref.get(enrichedModelSlug).pipe(
+                Effect.flatMap((slug) => {
+                  const { refreshing: _refreshing, ...rest } = snapshot;
+                  return publishSnapshot({
+                    ...rest,
+                    models: [
+                      { slug, name: slug, isCustom: false, capabilities: emptyCapabilities },
+                    ],
+                  });
+                }),
+              ),
+            refreshInterval: Duration.seconds(10),
+          }).pipe(Effect.provide(layerAlwaysRunTest));
+          const pass = (duration: Duration.Input) =>
+            TestClock.adjust(duration).pipe(Effect.andThen(Effect.yieldNow));
+
+          yield* Effect.yieldNow;
+          assert.strictEqual(yield* Ref.get(checkCalls), 1);
+
+          // 1st periodic check at +10s finds unchanged probed + enriched findings -> backs off to 20s.
+          yield* pass("10 seconds");
+          assert.strictEqual(yield* Ref.get(checkCalls), 2);
+          yield* pass("19 seconds");
+          assert.strictEqual(yield* Ref.get(checkCalls), 2);
+          yield* pass("1 second");
+          assert.strictEqual(yield* Ref.get(checkCalls), 3);
+
+          // A real model change published by enrichment resets back to the 10s interval.
+          yield* Ref.set(enrichedModelSlug, "model-v2");
+          yield* pass("40 seconds");
+          assert.strictEqual(yield* Ref.get(checkCalls), 4);
+          yield* pass("10 seconds");
+          assert.strictEqual(yield* Ref.get(checkCalls), 5);
+        }),
+      ).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "a joined check interrupted by an account change does not cancel a waiting refresh",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const firstStarted = yield* Deferred.make<void>();
+          const stop = yield* Deferred.make<void>();
+          const checks = yield* Ref.make(0);
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Ref.updateAndGet(checks, (n) => n + 1).pipe(
+              Effect.flatMap((n) =>
+                n === 1
+                  ? Deferred.succeed(firstStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(stop)),
+                      Effect.andThen(Effect.interrupt),
+                    )
+                  : Effect.succeed(refreshedSnapshotSecond),
+              ),
+            ),
+            refreshInterval: "1 hour",
+          });
+          yield* Deferred.await(firstStarted);
+          const waiter = yield* provider.refresh.pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.yieldNow;
+          assert.equal(yield* Ref.get(checks), 1);
+          yield* Deferred.succeed(stop, undefined);
+          assert.deepStrictEqual(yield* Fiber.join(waiter), refreshedSnapshotSecond);
+          assert.equal(yield* Ref.get(checks), 2);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect("closing one picker leaves the provider check available to another caller", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const calls = yield* Ref.make(0);
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.updateAndGet(calls, (n) => n + 1).pipe(
+            Effect.flatMap((n) =>
+              n === 1
+                ? Effect.succeed(initialSnapshot)
+                : Deferred.succeed(started, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.as(refreshedSnapshot),
+                  ),
+            ),
+          ),
+          refreshInterval: "1 hour",
+        });
+        yield* TestClock.adjust("1 millis");
+        const first = yield* provider.refresh.pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(started);
+        yield* Fiber.interrupt(first);
+        const settings = yield* provider.refresh.pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.succeed(release, undefined);
+        assert.deepStrictEqual(yield* Fiber.join(settings), refreshedSnapshot);
+        assert.equal(yield* Ref.get(calls), 2);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerAlwaysRunTest, TestClock.layer()))),
+  );
+
+  it.effect(
+    "a picker refresh gets a fresh check after a background probe, shared by concurrent clicks",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const calls = yield* Ref.make(0);
+          const started = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const nextStarted = yield* Deferred.make<void>();
+          const finish = yield* Deferred.make<void>();
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Ref.updateAndGet(calls, (n) => n + 1).pipe(
+              Effect.flatMap((n) => {
+                if (n === 1) return Effect.succeed(initialSnapshot);
+                if (n === 2)
+                  return Deferred.succeed(started, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.as(refreshedSnapshot),
+                  );
+                return Deferred.succeed(nextStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(finish)),
+                  Effect.as(refreshedSnapshotSecond),
+                );
+              }),
+            ),
+            refreshInterval: "1 hour",
+          });
+          yield* TestClock.adjust("1 millis");
+          const background = yield* provider.refreshBackground!.pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.await(started);
+          const alsoBackground = yield* provider.refreshBackground!.pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const click = yield* provider.refresh.pipe(Effect.forkChild({ startImmediately: true }));
+          const settings = yield* provider.refresh.pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          assert.equal(yield* Ref.get(calls), 2);
+          yield* Deferred.succeed(release, undefined);
+          assert.deepStrictEqual(yield* Fiber.join(background), refreshedSnapshot);
+          assert.deepStrictEqual(yield* Fiber.join(alsoBackground), refreshedSnapshot);
+          yield* TestClock.adjust("1 millis");
+          assert.isTrue(yield* Deferred.isDone(nextStarted));
+          yield* Deferred.succeed(finish, undefined);
+          assert.deepStrictEqual(yield* Fiber.join(click), refreshedSnapshotSecond);
+          assert.deepStrictEqual(yield* Fiber.join(settings), refreshedSnapshotSecond);
+          assert.equal(yield* Ref.get(calls), 3);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "coalesces concurrent refreshes at the same epoch and runs fresh after invalidation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const checkCalls = yield* Ref.make(0);
+          const firstStarted = yield* Deferred.make<void>();
+          const releaseFirst = yield* Deferred.make<void>();
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Ref.updateAndGet(checkCalls, (count) => count + 1).pipe(
+              Effect.flatMap((count) =>
+                count === 1
+                  ? Deferred.succeed(firstStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseFirst)),
+                      Effect.as(refreshedSnapshot),
+                    )
+                  : Effect.succeed(refreshedSnapshotSecond),
+              ),
+            ),
+            refreshInterval: "1 hour",
+          });
+
+          yield* Deferred.await(firstStarted);
+          const concurrentA = yield* provider.refresh.pipe(Effect.forkChild);
+          const concurrentB = yield* provider.refresh.pipe(Effect.forkChild);
+          yield* Effect.yieldNow;
+          assert.strictEqual(yield* Ref.get(checkCalls), 1);
+
+          // Invalidating while check #1 is in flight forces a waiter started afterward to re-probe.
+          yield* provider.invalidate!;
+          const postInvalidation = yield* provider.refresh.pipe(Effect.forkChild);
+          yield* Effect.yieldNow;
+
+          yield* Deferred.succeed(releaseFirst, undefined);
+          assert.deepStrictEqual(yield* Fiber.join(concurrentA), refreshedSnapshot);
+          assert.deepStrictEqual(yield* Fiber.join(concurrentB), refreshedSnapshot);
+          assert.deepStrictEqual(yield* Fiber.join(postInvalidation), refreshedSnapshotSecond);
+          assert.strictEqual(yield* Ref.get(checkCalls), 2);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "refreshUsageLimits awaits quota without re-running checkProvider or restarting enrichment",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const checkCalls = yield* Ref.make(0);
+          const enrichCalls = yield* Ref.make(0);
+          const usageCalls = yield* Ref.make(0);
+          const initialEnrichDone = yield* Deferred.make<void>();
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Ref.update(checkCalls, (n) => n + 1).pipe(Effect.as(refreshedSnapshot)),
+            enrichSnapshot: ({ publishSnapshot }) =>
+              Ref.update(enrichCalls, (n) => n + 1).pipe(
+                Effect.andThen(publishSnapshot(enrichedSnapshot)),
+                Effect.andThen(Deferred.succeed(initialEnrichDone, undefined).pipe(Effect.ignore)),
+              ),
+            checkUsageLimits: Ref.updateAndGet(usageCalls, (n) => n + 1).pipe(
+              Effect.map((call) => ({
+                checkedAt: `2026-04-10T00:0${call}:00.000Z`,
+                windows: [
+                  { id: "session", kind: "session", label: "Session", usedPercent: call * 10 },
+                ],
+              })),
+            ),
+            refreshInterval: Duration.seconds(10),
+          });
+
+          yield* Deferred.await(initialEnrichDone);
+          yield* Effect.yieldNow;
+          assert.strictEqual(yield* Ref.get(checkCalls), 1);
+          assert.strictEqual(yield* Ref.get(enrichCalls), 1);
+          assert.strictEqual(yield* Ref.get(usageCalls), 1);
+
+          const updated = yield* provider.refreshUsageLimits!;
+          assert.strictEqual(yield* Ref.get(checkCalls), 1);
+          assert.strictEqual(yield* Ref.get(enrichCalls), 1);
+          assert.strictEqual(yield* Ref.get(usageCalls), 2);
+          assert.strictEqual(updated.usageLimits?.windows[0]?.usedPercent, 20);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "refresh trace spans tell sources, callers and shared checks apart, naming nothing",
+    () =>
+      Effect.gen(function* () {
+        // The records the server's trace file would get, written nowhere.
+        const records: EffectTraceRecord[] = [];
+        const tracer = yield* makeLocalFileTracer({
+          filePath: "unused",
+          maxBytes: 1024,
+          maxFiles: 1,
+          batchWindowMs: 100,
+          sink: {
+            filePath: "unused",
+            push: (record) => {
+              if (record.type === "effect-span") records.push(record);
+            },
+            flush: Effect.void,
+            close: () => Effect.void,
+          },
+          // With its own sink, the tracer never touches the disk.
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, FileSystem.makeNoop({})),
+          Effect.provide(Path.layer),
+        );
+        const alphaId = ProviderInstanceId.make("synthetic-alpha-instance");
+        const betaId = ProviderInstanceId.make("synthetic-beta-instance");
+        const signInPath = "/synthetic-home/alpha-account/auth.json";
+        const alphaChecks = yield* Ref.make(0);
+        const betaChecks = yield* Ref.make(0);
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const signInFile = yield* Ref.make<WatchedSignInFile>({ size: 3, mtimeMs: 1_000 });
+            const fileSystem = FileSystem.makeNoop({
+              stat: () => Ref.get(signInFile).pipe(Effect.map(signInFileInfo)),
+            });
+            const startupStarted = yield* Deferred.make<void>();
+            const releaseStartup = yield* Deferred.make<void>();
+            const backgroundStarted = yield* Deferred.make<void>();
+            const releaseBackground = yield* Deferred.make<void>();
+            const signInChecked = yield* Deferred.make<void>();
+            const timerChecked = yield* Deferred.make<void>();
+            const betaRechecked = yield* Deferred.make<void>();
+            const hold = (started: Deferred.Deferred<void>, release: Deferred.Deferred<void>) =>
+              Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)));
+            const signal = (checked: Deferred.Deferred<void>) =>
+              Deferred.succeed(checked, undefined).pipe(Effect.asVoid);
+            const alpha = yield* makeManagedServerProvider<TestSettings>({
+              resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+              getSettings: Effect.succeed({ enabled: true }),
+              streamSettings: Stream.empty,
+              haveSettingsChanged: () => false,
+              initialSnapshot: () => Effect.succeed({ ...initialSnapshot, instanceId: alphaId }),
+              checkProvider: Ref.updateAndGet(alphaChecks, (n) => n + 1).pipe(
+                Effect.tap((n) =>
+                  n === 1
+                    ? hold(startupStarted, releaseStartup)
+                    : n === 2
+                      ? hold(backgroundStarted, releaseBackground)
+                      : signal(n === 4 ? signInChecked : timerChecked),
+                ),
+                Effect.as({
+                  ...refreshedSnapshot,
+                  instanceId: alphaId,
+                  driver: ProviderDriverKind.make("synthetic-alpha-driver"),
+                  auth: { status: "authenticated", email: "synthetic-alpha@example.test" },
+                  message: "synthetic alpha message",
+                } satisfies ServerProvider),
+              ),
+              refreshInterval: "10 minutes",
+              signInFiles: [signInPath],
+            }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+            yield* makeManagedServerProvider<TestSettings>({
+              resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+              getSettings: Effect.succeed({ enabled: true }),
+              streamSettings: Stream.empty,
+              haveSettingsChanged: () => false,
+              initialSnapshot: () => Effect.succeed({ ...initialSnapshot, instanceId: betaId }),
+              checkProvider: Ref.updateAndGet(betaChecks, (n) => n + 1).pipe(
+                Effect.tap((n) => (n === 2 ? signal(betaRechecked) : Effect.void)),
+                Effect.as({
+                  ...refreshedSnapshot,
+                  instanceId: betaId,
+                  driver: ProviderDriverKind.make("synthetic-beta-driver"),
+                  status: "error",
+                  message: "synthetic beta failure reading /synthetic-home/beta-account",
+                } satisfies ServerProvider),
+              ),
+              refreshInterval: "1 hour",
+            });
+            const pass = (duration: Duration.Input) =>
+              TestClock.adjust(duration).pipe(Effect.andThen(Effect.yieldNow));
+
+            // A picker refresh during startup shares its check.
+            yield* Deferred.await(startupStarted);
+            const sharesStartup = yield* alpha.refresh.pipe(
+              Effect.forkChild({ startImmediately: true }),
+            );
+            yield* Deferred.succeed(releaseStartup, undefined);
+            yield* Fiber.join(sharesStartup);
+
+            // Usage polls share one check; a click sits it out and runs its own.
+            const poll = yield* alpha.refreshBackground!.pipe(
+              Effect.forkChild({ startImmediately: true }),
+            );
+            yield* Deferred.await(backgroundStarted);
+            const secondPoll = yield* alpha.refreshBackground!.pipe(
+              Effect.forkChild({ startImmediately: true }),
+            );
+            const click = yield* alpha.refresh.pipe(Effect.forkChild({ startImmediately: true }));
+            yield* Deferred.succeed(releaseBackground, undefined);
+            yield* Fiber.join(poll);
+            yield* Fiber.join(secondPoll);
+            yield* Fiber.join(click);
+            assert.strictEqual(yield* Ref.get(alphaChecks), 3);
+
+            // Alpha's sign-in file changes, and beta, left in error, is checked again.
+            yield* Ref.set(signInFile, { size: 4, mtimeMs: 2_000 });
+            yield* pass("30 seconds");
+            yield* Deferred.await(signInChecked);
+            yield* pass("1 minute");
+            yield* Deferred.await(betaRechecked);
+
+            // Alpha's 10-minute timer, waiting out the sign-in check, fires once.
+            // Beta's next recheck waits 2 minutes, the one after that 10.
+            yield* pass("10 minutes");
+            yield* Deferred.await(timerChecked);
+            assert.strictEqual(yield* Ref.get(alphaChecks), 5);
+            assert.strictEqual(yield* Ref.get(betaChecks), 3);
+          }),
+        ).pipe(
+          Effect.provide(Layer.mergeAll(layerAlwaysRunTest, TestClock.layer())),
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(Tracer.Tracer, tracer),
+        );
+
+        // Synthetic ids, account, driver, path and messages reach no record.
+        assert.isAbove(records.length, 10);
+        assert.notInclude(JSON.stringify(records), "synthetic");
+
+        const refreshes = records.filter((record) => record.name === "refreshSnapshot");
+        const reasons = ["startup", "explicit", "background", "periodic", "recheck", "sign-in"];
+        for (const { attributes } of refreshes) {
+          assert.deepStrictEqual(
+            Object.keys(attributes)
+              .filter((key) => key.startsWith("provider."))
+              .sort(),
+            [
+              "provider.refresh.outcome",
+              "provider.refresh.probe",
+              "provider.refresh.reason",
+              "provider.refresh.slot",
+              "provider.refresh.waits",
+            ],
+          );
+          assert.include(reasons, attributes["provider.refresh.reason"]);
+          assert.include(["ran", "joined"], attributes["provider.refresh.outcome"]);
+          for (const key of ["slot", "probe", "waits"]) {
+            assert.isTrue(Number.isSafeInteger(attributes[`provider.refresh.${key}`]));
+          }
+        }
+        const slots = [...new Set(refreshes.map((r) => r.attributes["provider.refresh.slot"]))];
+        assert.strictEqual(slots.length, 2);
+        const bySlot = (slot: unknown) =>
+          refreshes
+            .filter((r) => r.attributes["provider.refresh.slot"] === slot)
+            .map(
+              ({ attributes }) =>
+                `${attributes["provider.refresh.probe"]} ${attributes["provider.refresh.reason"]} ${attributes["provider.refresh.outcome"]} waits=${attributes["provider.refresh.waits"]}`,
+            )
+            .sort();
+        const [first, second] = slots.map(bySlot);
+        const [alphaSpans, betaSpans] =
+          first!.length > second!.length ? [first, second] : [second, first];
+        // Probes number each source's own checks; a joined caller names the check it shared.
+        assert.deepStrictEqual(alphaSpans, [
+          "1 explicit joined waits=0",
+          "1 startup ran waits=0",
+          "2 background joined waits=0",
+          "2 background ran waits=0",
+          "3 explicit ran waits=1",
+          "4 sign-in ran waits=0",
+          "5 periodic ran waits=0",
+        ]);
+        assert.deepStrictEqual(betaSpans, [
+          "1 startup ran waits=0",
+          "2 recheck ran waits=0",
+          "3 recheck ran waits=0",
+        ]);
+      }),
   );
 });

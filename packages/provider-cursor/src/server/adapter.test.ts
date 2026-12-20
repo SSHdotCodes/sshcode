@@ -258,8 +258,11 @@ describe("CursorAdapterV2", () => {
         }
         // Keep injected MCP at agent creation so sends preserve Cursor's ambient servers.
         assert.isFalse(sentWithMcpOverride);
-        assert.include(sentPrompt, isSubagent ? "You are a subagent" : "you lead");
-        if (isSubagent) assert.notInclude(sentPrompt, "you lead");
+        assert.include(
+          sentPrompt,
+          isSubagent ? "You are a subagent" : "The user picked your model to lead",
+        );
+        if (isSubagent) assert.notInclude(sentPrompt, "The user picked your model to lead");
         const rows = events.filter((event) => event.type === "subagent.updated");
         assert.equal(rows[0]?.subagent.status, "running");
         assert.equal(rows[0]?.subagent.model, model ?? null);

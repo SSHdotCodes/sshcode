@@ -12,7 +12,10 @@ import { afterEach } from "vite-plus/test";
 export function useTempDirs(): (prefix: string) => string {
   const made: Array<string> = [];
   afterEach(() => {
-    for (const dir of made.splice(0)) NodeFS.rmSync(dir, { recursive: true, force: true });
+    for (const dir of made.splice(0)) {
+      // Git may still tidy up a repository in there after its command has returned.
+      NodeFS.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
   });
   return (prefix) => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), prefix));
